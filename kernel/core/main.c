@@ -32,6 +32,7 @@
 #include "vfs.h"
 #include "pdv.h"
 #include "pxe.h"
+#include "net.h"
 #include "p5_test.h"
 #include "splash.h"
 #include "ui_compat.h"
@@ -53,6 +54,7 @@ bool g_verbose_boot = false;
 volatile bool g_xp_boot_active = false;
 static int g_xp_step_frame = 0;
 static bool g_acpi_fault_test = false;
+bool g_net_smoke_requested;
 bool g_acpi_shutdown_test_requested = false;
 
 // --- Limine Protocol Requests (v8.x Standard) ---
@@ -656,6 +658,7 @@ void kmain(void) {
         settings_set_boot_mode(SETTINGS_BOOT_LIVE);
     }
     g_acpi_shutdown_test_requested = cmdline_contains("shutdown_test=1");
+    g_net_smoke_requested = cmdline_contains("net_smoke=1");
     g_acpi_fault_test = cmdline_contains("acpi_selftest=1") ||
                         g_acpi_shutdown_test_requested;
     acpi_set_uacpi_enabled(!cmdline_contains("disable_uacpi=1"));
@@ -767,6 +770,9 @@ void kmain(void) {
     device_tree_dump();
     log_printf("[P4A] PCI backend=%s, device(s)=%d, input drivers bound=%d.\n",
                pci_get_backend_name(), pci_get_device_count(), bound_drivers);
+
+    /* Bring up the built-in e1000 NIC and the lightweight IPv4 stack. */
+    net_init();
 
     // 17. P4b: Probe the full USB host-controller matrix and enumerate devices
     boot_progress_notify("Pixel Neko OS :: [17/23] Initializing USB Controllers...");

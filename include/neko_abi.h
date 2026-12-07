@@ -74,6 +74,29 @@
 #define NEKO_SYSCALL_FUTEX_WAIT    73
 #define NEKO_SYSCALL_FUTEX_WAKE    74
 
+/* Asynchronous IPv4 diagnostics and bounded TCP exchange (Ring 3). */
+#define NEKO_SYSCALL_NET_BEGIN      80
+#define NEKO_SYSCALL_NET_STATUS     81
+#define NEKO_SYSCALL_NET_READ       82
+#define NEKO_SYSCALL_NET_CLOSE      83
+#define NEKO_NET_PING               1
+#define NEKO_NET_DHCP               2
+#define NEKO_NET_RESOLVE            3
+#define NEKO_NET_TCP_PROBE          4
+#define NEKO_NET_TCP_EXCHANGE       5
+#define NEKO_NET_REQUEST_MAX        1024
+#define NEKO_NET_REPLY_MAX          65536
+#define NEKO_NET_READ_MAX           1024
+
+typedef struct {
+    uint32_t operation;
+    uint32_t ip;          /* IPv4 as 0xAABBCCDD for AA.BB.CC.DD. */
+    uint32_t port;
+    uint32_t timeout_ms;
+    uint32_t length;
+    char data[NEKO_NET_REQUEST_MAX];
+} neko_net_request_t;
+
 #define NEKO_EPERM                 1
 #define NEKO_ENOENT                2
 #define NEKO_ESRCH                 3

@@ -96,6 +96,8 @@ $(SDK_DIR)/crt/crt0_r0.o: $(SDK_DIR)/crt/crt0_r0.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 -o $@ $<
 
+$(SDK_DIR)/lib/obj_r3/runtime_r3.o: $(SDK_DIR)/../include/neko_abi.h
+
 $(SDK_DIR)/lib/obj_r3/%.o: $(SDK_DIR)/libpxe/%.c $(PXE_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(PXE_R3_CFLAGS) -c $< -o $@

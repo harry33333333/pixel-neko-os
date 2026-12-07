@@ -314,6 +314,7 @@ static void print_help_all(cmd_state_t* st, const char* topic) {
         "  [系统诊断]   VER, SYSINFO, DATE, TIME, FREE/MEM, CPU, PS/TASKLIST,\n"
         "               KILL/TASKKILL, TASKMGR, LSPCI, PDV, DMESG, LANG [ZH|EN],\n"
         "               BEEP [HZ] [MS], COLOR [ATTR], CLS/CLEAR\n"
+        "  [网络]       IPCONFIG/IFCONFIG, IPCONFIG /RENEW, NETSTAT, ARP, PING <IPv4|域名>, TCPTEST <IPv4|域名> <端口>\n"
         "  [存储/卷]    DRIVES/MOUNT, VOL, LABEL, FORMAT, EJECT\n"
         "  [批处理]     ECHO, SET, REM, PAUSE, IF, GOTO, FOR, CALL (.pat),\n"
         "               HELP, EXIT, SHUTDOWN, REBOOT\n"
@@ -325,10 +326,39 @@ static void print_help_all(cmd_state_t* st, const char* topic) {
         "  [System]     VER, SYSINFO, DATE, TIME, FREE/MEM, CPU, PS/TASKLIST,\n"
         "               KILL/TASKKILL, TASKMGR, LSPCI, PDV, DMESG, LANG [ZH|EN],\n"
         "               BEEP [HZ] [MS], COLOR [ATTR], CLS/CLEAR\n"
+        "  [Network]    IPCONFIG/IFCONFIG, IPCONFIG /RENEW, NETSTAT, ARP, PING <IPv4|hostname>, TCPTEST <IPv4|hostname> <port>\n"
         "  [Storage]    DRIVES/MOUNT, VOL, LABEL, FORMAT, EJECT\n"
         "  [Batch]      ECHO, SET, REM, PAUSE, IF, GOTO, FOR, CALL (.pat),\n"
         "               HELP, EXIT, SHUTDOWN, REBOOT\n"
         "  [Features]   UTF-8 CJK IME & paths, | pipes, > / >> redirect, Tab, *\n\n"));
+}
+
+static int parse_ipv4(const char* s, uint32_t* out) {
+    if (!s || !out) return -1;
+    uint32_t ip = 0;
+    int part = 0;
+    int digits = 0;
+    int parts = 0;
+    for (;;) {
+        char ch = *s++;
+        if (ch >= '0' && ch <= '9') {
+            part = part * 10 + (ch - '0');
+            if (part > 255) return -1;
+            digits = 1;
+        } else if (ch == '.' || ch == '\0') {
+            if (!digits || parts >= 4) return -1;
+            ip = (ip << 8) | (uint32_t)part;
+            parts++;
+            part = 0;
+            digits = 0;
+            if (ch == '\0') break;
+        } else {
+            return -1;
+        }
+    }
+    if (parts != 4) return -1;
+    *out = ip;
+    return 0;
 }
 
 int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw_tail) {
@@ -702,7 +732,10 @@ int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw
         strcasecmp(c, "cpu") == 0 || strcasecmp(c, "ps") == 0 ||
         strcasecmp(c, "tasklist") == 0 || strcasecmp(c, "lspci") == 0 ||
         strcasecmp(c, "pdv") == 0 || strcasecmp(c, "dmesg") == 0 ||
-        strcasecmp(c, "drives") == 0 || strcasecmp(c, "mount") == 0) {
+        strcasecmp(c, "drives") == 0 || strcasecmp(c, "mount") == 0 ||
+        strcasecmp(c, "net") == 0 || strcasecmp(c, "ipconfig") == 0 ||
+        strcasecmp(c, "ifconfig") == 0 || strcasecmp(c, "netstat") == 0 ||
+        strcasecmp(c, "arp") == 0) {
         const char* node = "\\PROC\\mem";
         if (strcasecmp(c, "cpu") == 0) node = "\\PROC\\cpu";
         else if (strcasecmp(c, "ps") == 0 || strcasecmp(c, "tasklist") == 0) node = "\\PROC\\list";
@@ -710,6 +743,19 @@ int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw
         else if (strcasecmp(c, "pdv") == 0) node = "\\PROC\\pdv";
         else if (strcasecmp(c, "dmesg") == 0) node = "\\PROC\\klog";
         else if (strcasecmp(c, "drives") == 0 || strcasecmp(c, "mount") == 0) node = "\\PROC\\mounts";
+        else if (strcasecmp(c, "net") == 0 || strcasecmp(c, "ipconfig") == 0 ||
+                 strcasecmp(c, "ifconfig") == 0 || strcasecmp(c, "netstat") == 0 ||
+                 strcasecmp(c, "arp") == 0) node = "\\PROC\\net";
+
+        if (argc >= 2 && strcasecmp(argv[1], "/renew") == 0) {
+            term_puts(st, CMD_TR(st, "正在请求 DHCP 地址...\n", "Requesting DHCP lease...\n"));
+            int rc = pxe_net_dhcp();
+            if (rc == 0) {
+                term_puts(st, CMD_TR(st, "DHCP 配置成功。\n", "DHCP configuration succeeded.\n"));
+            } else {
+                term_puts(st, CMD_TR(st, "DHCP 获取失败。\n", "DHCP request failed.\n"));
+            }
+        }
 
         pxe_dirent_t de;
         if (pxe_stat(node, &de) != 0) return 1;
@@ -720,6 +766,123 @@ int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw
         if (n > 0) { buf[n] = '\0'; term_puts(st, buf); }
         free(buf);
         return 0;
+    }
+    if (strcasecmp(c, "ping") == 0) {
+        if (argc < 2) {
+            term_puts(st, CMD_TR(st, "用法: PING <IPv4地址|主机名>\n",
+                                    "Usage: PING <IPv4 address|hostname>\n"));
+            return 1;
+        }
+        const char* target = argv[1];
+        uint32_t ip = 0;
+        int is_literal = (parse_ipv4(target, &ip) == 0);
+        if (!is_literal) {
+            term_printf(st, CMD_TR(st, "正在解析 %s ...\n", "Resolving %s ...\n"), target);
+            if (pxe_net_resolve(target, &ip) != 0 || ip == 0) {
+                term_printf(st, CMD_TR(st, "无法解析主机名: %s\n",
+                                           "DNS resolution failed: %s\n"), target);
+                return 1;
+            }
+        }
+
+        if (is_literal) {
+            term_printf(st, CMD_TR(st, "正在 Ping %s 具有 32 字节的数据:\n",
+                                       "Pinging %s with 32 bytes of data:\n"), target);
+        } else {
+            term_printf(st, CMD_TR(st, "正在 Ping %s [%u.%u.%u.%u] 具有 32 字节的数据:\n",
+                                       "Pinging %s [%u.%u.%u.%u] with 32 bytes of data:\n"),
+                        target,
+                        (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                        (ip >> 8) & 0xFF, ip & 0xFF);
+        }
+
+        const int ping_count = 4;
+        int sent = 0, received = 0;
+        int min_rtt = 0, max_rtt = 0, total_rtt = 0;
+        for (int i = 0; i < ping_count; i++) {
+            int rtt = pxe_net_ping(ip, 2000);
+            sent++;
+            if (rtt >= 0) {
+                received++;
+                if (received == 1 || rtt < min_rtt) min_rtt = rtt;
+                if (received == 1 || rtt > max_rtt) max_rtt = rtt;
+                total_rtt += rtt;
+                term_printf(st, CMD_TR(st, "来自 %u.%u.%u.%u 的回复: 时间=%dms\n",
+                                           "Reply from %u.%u.%u.%u: time=%dms\n"),
+                            (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                            (ip >> 8) & 0xFF, ip & 0xFF, rtt);
+            } else {
+                term_puts(st, CMD_TR(st, "请求超时。\n", "Request timed out.\n"));
+            }
+        }
+
+        term_puts(st, "\n");
+        term_printf(st, CMD_TR(st, "%u.%u.%u.%u 的 Ping 统计信息:\n",
+                                   "Ping statistics for %u.%u.%u.%u:\n"),
+                    (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                    (ip >> 8) & 0xFF, ip & 0xFF);
+
+        int lost = sent - received;
+        int loss_pct = sent > 0 ? (lost * 100 / sent) : 0;
+        term_printf(st, CMD_TR(st, "    数据包: 已发送 = %d，已接收 = %d，丢失 = %d (%d%% 丢失)，\n",
+                                   "    Packets: Sent = %d, Received = %d, Lost = %d (%d%% loss),\n"),
+                    sent, received, lost, loss_pct);
+
+        if (received > 0) {
+            term_printf(st, CMD_TR(st, "往返行程的估计时间(以毫秒为单位):\n",
+                                       "Approximate round trip times in milli-seconds:\n"));
+            term_printf(st, CMD_TR(st, "    最短 = %dms，最长 = %dms，平均 = %dms\n",
+                                       "    Minimum = %dms, Maximum = %dms, Average = %dms\n"),
+                        min_rtt, max_rtt, total_rtt / received);
+        }
+        return received > 0 ? 0 : 1;
+    }
+    if (strcasecmp(c, "tcptest") == 0 || strcasecmp(c, "tcpconnect") == 0) {
+        if (argc < 3) {
+            term_puts(st, CMD_TR(st, "用法: TCPTEST <IPv4|主机名> <端口>\n",
+                                    "Usage: TCPTEST <IPv4|hostname> <port>\n"));
+            return 1;
+        }
+        const char* target = argv[1];
+        uint32_t ip = 0;
+        if (parse_ipv4(target, &ip) != 0) {
+            term_printf(st, CMD_TR(st, "正在解析 %s ...\n", "Resolving %s ...\n"), target);
+            if (pxe_net_resolve(target, &ip) != 0 || ip == 0) {
+                term_printf(st, CMD_TR(st, "无法解析主机名: %s\n",
+                                           "DNS resolution failed: %s\n"), target);
+                return 1;
+            }
+        }
+
+        int port = 0;
+        const char* pp = argv[2];
+        while (*pp) {
+            if (*pp < '0' || *pp > '9') { port = 0; break; }
+            port = port * 10 + (*pp - '0');
+            if (port > 65535) { port = 0; break; }
+            pp++;
+        }
+        if (port <= 0 || port > 65535) {
+            term_puts(st, CMD_TR(st, "无效端口。\n", "Invalid port.\n"));
+            return 1;
+        }
+
+        term_printf(st, CMD_TR(st, "正在测试 TCP %s:%d ...\n",
+                                   "Testing TCP %s:%d ...\n"),
+                    target, port);
+        int rc = pxe_net_tcp_probe(ip, (uint16_t)port, 3000);
+        if (rc == 0) {
+            term_printf(st, CMD_TR(st, "TCP 连接成功: %u.%u.%u.%u:%d\n",
+                                       "TCP connection succeeded: %u.%u.%u.%u:%d\n"),
+                        (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                        (ip >> 8) & 0xFF, ip & 0xFF, port);
+            return 0;
+        }
+        term_printf(st, CMD_TR(st, "TCP 连接失败或超时: %u.%u.%u.%u:%d\n",
+                                   "TCP connection failed or timed out: %u.%u.%u.%u:%d\n"),
+                    (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                    (ip >> 8) & 0xFF, ip & 0xFF, port);
+        return 1;
     }
     if (strcasecmp(c, "kill") == 0 || strcasecmp(c, "taskkill") == 0) {
         const char* target = NULL;

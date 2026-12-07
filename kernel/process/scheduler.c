@@ -14,6 +14,7 @@
 #include "ui_compat.h"
 #include "power.h"
 #include "pxe.h"
+#include "net.h"
 #include "gfx_accel.h"
 
 extern void audio_poll(void);
@@ -30,6 +31,7 @@ static volatile bool g_idle_reported = false;
 static uint32_t g_ipi_rr_cursor = 1;
 static uint8_t g_ap_active_logged[SMP_MAX_CPUS];
 extern bool g_acpi_shutdown_test_requested;
+extern bool g_net_smoke_requested;
 
 void scheduler_init(void) {
     spin_lock_init(&g_sched_lock);
@@ -597,6 +599,7 @@ void scheduler_reap_zombies(void) {
         uint32_t freed_pid = rp->pid;
         kfree(rp);
         if (freed_pid != 0) {
+            net_release_owner(freed_pid);
             process_free_task_id(freed_pid);
         }
     }
@@ -612,7 +615,17 @@ void scheduler_compositor_entry(void) {
     for (;;) {
         usb_poll();
         audio_poll();
+        net_poll();
         ui_desktop_poll();
+        if (g_net_smoke_requested) {
+            net_info_t info;
+            net_get_info(&info);
+            if (info.ip) {
+                g_net_smoke_requested = false;
+                int rc = pxe_launch_builtin_app("browser.pxe", "http://10.0.2.100:8080/smoke", false);
+                log_printf("[NET TEST] Browser launch returned %d\n", rc);
+            }
+        }
         audio_poll();
         scheduler_reap_zombies();
 

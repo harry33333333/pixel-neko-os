@@ -10,6 +10,7 @@
 #include "string.h"
 #include "neko_abi.h"
 #include "pxe.h"
+#include "net.h"
 #include "wm.h"
 #include "speaker.h"
 #include "heap.h"
@@ -428,6 +429,40 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
 
         case NEKO_SYSCALL_WAITPID:
             result = syscall_waitpid(frame);
+            break;
+
+        case NEKO_SYSCALL_NET_BEGIN: {
+            neko_net_request_t request;
+            if (!process_copy_from_user(process, &request, frame->rdi, sizeof(request))) {
+                result = -NEKO_EFAULT;
+                break;
+            }
+            result = net_begin(process->pid, &request);
+            break;
+        }
+
+        case NEKO_SYSCALL_NET_STATUS: {
+            uint32_t value;
+            result = net_status(process->pid, (uint32_t)frame->rdi, &value);
+            if (result == 1 && !process_copy_to_user(process, frame->rsi, &value, sizeof(value)))
+                result = -NEKO_EFAULT;
+            break;
+        }
+
+        case NEKO_SYSCALL_NET_READ: {
+            uint8_t data[NEKO_NET_READ_MAX];
+            if (!frame->r10 || frame->r10 > sizeof(data) || frame->rsi > NEKO_NET_REPLY_MAX) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            result = net_read(process->pid, (uint32_t)frame->rdi, frame->rsi, data, frame->r10);
+            if (result > 0 && !process_copy_to_user(process, frame->rdx, data, (size_t)result))
+                result = -NEKO_EFAULT;
+            break;
+        }
+
+        case NEKO_SYSCALL_NET_CLOSE:
+            result = net_close(process->pid, (uint32_t)frame->rdi);
             break;
 
         case NEKO_SYSCALL_NMI_TEST:

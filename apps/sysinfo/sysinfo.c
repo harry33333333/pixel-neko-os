@@ -41,6 +41,7 @@ typedef struct {
     int drive_count;
     pxe_r0_pdv_info_t   pdv[MAX_PDV];
     int pdv_count;
+    char net_text[2048];
 
     char cpu_features[96];
     char notice[96];
@@ -54,14 +55,14 @@ typedef struct {
 } sysinfo_app_t;
 
 static const char* k_tab_names[TAB_COUNT] = {
-    "Overview", "PCI Bus", "USB", "Drives", "Drivers (.pdv)"
+    "Overview", "PCI", "USB", "Drives", "Drivers"
 };
 static const char* k_tab_names_zh[TAB_COUNT] = {
-    "概览", "PCI 总线", "USB 设备", "磁盘", "驱动 (.pdv)"
+    "概览", "PCI", "USB", "磁盘", "驱动"
 };
 
-static const int k_tab_x[TAB_COUNT] = { 8, 86, 160, 214, 286 };
-static const int k_tab_w[TAB_COUNT] = { 74, 70, 50, 68, 118 };
+static const int k_tab_x[TAB_COUNT] = { 8, 76, 124, 168, 234 };
+static const int k_tab_w[TAB_COUNT] = { 64, 44, 40, 62, 62 };
 
 static void query_cpu_features(char* out, size_t cap) {
     uint32_t max_leaf = 0, b = 0, c = 0, d = 0;
@@ -167,6 +168,12 @@ static void refresh_all(sysinfo_app_t* s) {
     s->pdv_count = (n > 0) ? n : 0;
     s->ime_phrases = pxe_get_ime_phrase_count();
 
+    memset(s->net_text, 0, sizeof(s->net_text));
+    n = pxe_read_file("\\PROC\\net", s->net_text, sizeof(s->net_text) - 1);
+    if (n > 0) {
+        s->net_text[n] = '\0';
+    }
+
     for (int t = 0; t < TAB_COUNT; t++) {
         int cnt = 0;
         if (t == TAB_PCI) cnt = s->pci_count;
@@ -203,6 +210,77 @@ static void draw_kv(const pxe_win_surface_t* surf, int x, int y,
                     const char* key, const char* val, uint8_t vcol) {
     pxe_draw_text_small(surf, x, y, key, PXE_COL_DARK_GRAY);
     pxe_draw_text_small(surf, x + 98, y, val, vcol);
+}
+
+static int net_value(const char* text, const char* key, char* out, size_t cap) {
+    if (!text || !key || !out || cap == 0) return 0;
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char* p = text;
+
+    while (*p) {
+        const char* line = p;
+        const char* eol = p;
+        while (*eol && *eol != '\n') eol++;
+
+        while (line < eol && (*line == ' ' || *line == '\t')) line++;
+        if ((size_t)(eol - line) > klen && strncmp(line, key, klen) == 0) {
+            const char* v = line + klen;
+            while (v < eol && (*v == ' ' || *v == '\t' || *v == ':')) v++;
+            size_t n = (size_t)(eol - v);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, v, n);
+            out[n] = '\0';
+            while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == ' ' || out[n - 1] == '\t')) {
+                out[--n] = '\0';
+            }
+            return 1;
+        }
+
+        p = *eol ? eol + 1 : eol;
+    }
+    return 0;
+}
+
+static int render_net_overview(const pxe_win_surface_t* surf, const sysinfo_app_t* s,
+                               int x, int y) {
+    char drv[24] = {0}, link[12] = {0}, mac[24] = {0};
+    char ip[24] = {0}, mask[24] = {0}, gw[24] = {0}, dns[24] = {0};
+    char nbuf[160];
+
+    (void)net_value(s->net_text, "Driver", drv, sizeof(drv));
+    (void)net_value(s->net_text, "Link", link, sizeof(link));
+    (void)net_value(s->net_text, "MAC", mac, sizeof(mac));
+    (void)net_value(s->net_text, "IPv4", ip, sizeof(ip));
+    (void)net_value(s->net_text, "Netmask", mask, sizeof(mask));
+    (void)net_value(s->net_text, "Gateway", gw, sizeof(gw));
+    (void)net_value(s->net_text, "DNS", dns, sizeof(dns));
+
+    if (!drv[0]) {
+        draw_kv(surf, x, y, s->zh ? "网络:" : "Network:",
+                s->zh ? "未检测到网卡" : "No network device",
+                PXE_COL_DARK_RED);
+        return 1;
+    }
+
+    int up = (link[0] == 'U' || link[0] == 'u');
+    snprintf(nbuf, sizeof(nbuf), "%s | %s %s | MAC %s",
+             drv, s->zh ? "链路" : "Link", link[0] ? link : "?",
+             mac[0] ? mac : "-");
+    char nclip[160];
+    utf8_clip_by_pixels(nbuf, surf->width - (x + 98) - 8, 1, nclip, sizeof(nclip));
+    draw_kv(surf, x, y, s->zh ? "网络:" : "Network:", nclip,
+            up ? PXE_COL_DARK_GREEN : PXE_COL_DARK_RED);
+
+    snprintf(nbuf, sizeof(nbuf), "%s/%s | GW %s | DNS %s",
+             ip[0] ? ip : "0.0.0.0",
+             mask[0] ? mask : "0.0.0.0",
+             gw[0] ? gw : "0.0.0.0",
+             dns[0] ? dns : "0.0.0.0");
+    utf8_clip_by_pixels(nbuf, surf->width - (x + 98) - 8, 1, nclip, sizeof(nclip));
+    draw_kv(surf, x, y + 16, "IPv4:", nclip,
+            ip[0] && strcmp(ip, "0.0.0.0") != 0 ? PXE_COL_DARK_GREEN : PXE_COL_DARK_RED);
+    return 2;
 }
 
 static void render_overview(const pxe_win_surface_t* surf, const sysinfo_app_t* s) {
@@ -308,19 +386,21 @@ static void render_overview(const pxe_win_surface_t* surf, const sysinfo_app_t* 
     }
 
     pxe_draw_hline(surf, x, y + 64, rw, PXE_COL_DARK_GRAY);
+    int dy = y + 74 + render_net_overview(surf, s, x, y + 74) * 16;
+
     snprintf(buf, sizeof(buf),
              s->zh ? "设备统计: %d PCI | %d USB | %d 磁盘 | %d PDV 驱动"
                    : "Devices: %d PCI | %d USB | %d Drives | %d PDV Drivers",
              s->pci_count, s->usb_count, s->drive_count, s->pdv_count);
-    pxe_draw_text_small(surf, x, y + 74, buf, PXE_COL_DARK_BLUE);
+    pxe_draw_text_small(surf, x, dy, buf, PXE_COL_DARK_BLUE);
     if (s->ime_phrases > 0) {
         snprintf(buf, sizeof(buf),
                  s->zh ? "完整 Rime 词库已加载 (%d 词组)"
                        : "Full Rime lexicon loaded (%d phrases)",
                  s->ime_phrases);
-        draw_kv(surf, x, y + 90, s->zh ? "拼音词库:" : "IME Dict:", buf, PXE_COL_DARK_GREEN);
+        draw_kv(surf, x, dy + 16, s->zh ? "拼音词库:" : "IME Dict:", buf, PXE_COL_DARK_GREEN);
     } else {
-        draw_kv(surf, x, y + 90, s->zh ? "拼音词库:" : "IME Dict:",
+        draw_kv(surf, x, dy + 16, s->zh ? "拼音词库:" : "IME Dict:",
                 s->zh ? "内置精简回退词库 (IME.PNY 未加载)"
                       : "Built-in core fallback lexicon (IME.PNY unavailable)",
                 PXE_COL_DARK_RED);
@@ -631,7 +711,8 @@ int main(int argc, char** argv) {
                     s->sb_dragging = 0;
                     break;
                 case PXE_EV_MOUSE_MOVE:
-                    if (s->sb_dragging && (ev.buttons & PXE_BTN_LEFT) && s->tab != TAB_OVERVIEW) {
+                    if (s->sb_dragging && (ev.buttons & PXE_BTN_LEFT) &&
+                        s->tab != TAB_OVERVIEW) {
                         int lx, ly, lw, lh, vis;
                         get_list_geom(&surf, s->tab, &lx, &ly, &lw, &lh, &vis);
                         int count = tab_item_count(s, s->tab);
