@@ -19,7 +19,7 @@
 #define RTL_REG_IDR0            0x00
 #define RTL_REG_MAR0            0x08
 #define RTL_REG_TSD0            0x10
-#define RTL_REG_TSAD0           0x14
+#define RTL_REG_TSAD0           0x20 /* TX DMA addresses follow four TSD registers. */
 #define RTL_REG_RBSTART         0x30
 #define RTL_REG_CR              0x37
 #define RTL_REG_CAPR            0x38
@@ -38,12 +38,11 @@
 #define RTL_CR_TE               0x04
 #define RTL_CR_BUFE             0x01
 
-#define RTL_RCR_AAP             0x00000001u
 #define RTL_RCR_APM             0x00000002u
-#define RTL_RCR_AM              0x00000004u
 #define RTL_RCR_AB              0x00000008u
 #define RTL_RCR_WRAP            0x00000080u
-#define RTL_RCR_8K              0x00000000u
+#define RTL_RCR_DMA_BURST       0x00000700u
+#define RTL_RCR_FIFO_THRESHOLD  0x0000e000u
 
 #define RTL_TCR_DEFAULT         0x03000700u
 
@@ -110,7 +109,8 @@ static void rtl8139_start_rx(void) {
     outl(g_io_base + RTL_REG_RBSTART, (uint32_t)g_rx_buffer.dma_addr);
     outw(g_io_base + RTL_REG_CAPR, (uint16_t)-16);
     outb(g_io_base + RTL_REG_CR, RTL_CR_RE | RTL_CR_TE);
-    outl(g_io_base + RTL_REG_RCR, RTL_RCR_APM | RTL_RCR_AB | RTL_RCR_WRAP | RTL_RCR_8K);
+    outl(g_io_base + RTL_REG_RCR, RTL_RCR_APM | RTL_RCR_AB | RTL_RCR_WRAP |
+                                RTL_RCR_DMA_BURST | RTL_RCR_FIFO_THRESHOLD);
 }
 
 static void rtl8139_restart_rx(void) {
@@ -174,7 +174,7 @@ int rtl8139_init(void) {
         dma_alloc(RTL_TX_COUNT * RTL_TX_BUFFER_SIZE, DMA_BIT_MASK(32),
                   PAGE_SIZE, &g_tx_buffers) != 0) {
         log_printf("[NET ] RTL8139 DMA allocation failed\n");
-        return -1;
+        goto free_dma;
     }
 
     memset(g_rx_buffer.virt, 0, RTL_RX_BUFFER_SIZE);
