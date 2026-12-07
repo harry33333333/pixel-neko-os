@@ -444,7 +444,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
         case NEKO_SYSCALL_NET_STATUS: {
             uint32_t value;
             result = net_status(process->pid, (uint32_t)frame->rdi, &value);
-            if (result == 1 && !process_copy_to_user(process, frame->rsi, &value, sizeof(value)))
+            if (result >= 0 && !process_copy_to_user(process, frame->rsi, &value, sizeof(value)))
                 result = -NEKO_EFAULT;
             break;
         }

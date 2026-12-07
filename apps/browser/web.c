@@ -169,12 +169,15 @@ static int decimal(const char* p, const char* end, size_t max, size_t* n) {
     return 0;
 }
 
-static int unchunk(char* start, char* end, size_t* out) {
+/* A validation pass must not change the receive buffer. Compact the chunks
+ * only after the terminating empty chunk and all trailers have arrived. */
+static int unchunk(char* start, char* end, size_t* out, int compact) {
     char* p = start;
     char* write = start;
     while (p < end) {
         char* stop = line_end(p, end);
-        if (!stop || stop == p || stop - p > 128) return -1;
+        if (!stop) return end - p <= 128 ? WEB_INCOMPLETE : WEB_INVALID;
+        if (stop == p || stop - p > 128) return WEB_INVALID;
         size_t n = 0;
         unsigned digits = 0;
         while (p < stop && *p != ';') {
@@ -182,40 +185,44 @@ static int unchunk(char* start, char* end, size_t* out) {
             unsigned d;
             if (digit(c)) d = (unsigned)(c - '0');
             else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
-            else return -1;
-            if (n > (65536u - d) / 16u) return -1;
+            else return WEB_INVALID;
+            if (n > (65536u - d) / 16u) return WEB_INVALID;
             n = n * 16 + d;
             ++digits;
         }
-        if (!digits) return -1;
+        if (!digits) return WEB_INVALID;
         p = stop + 2;
         if (!n) {
             for (unsigned i = 0; i < 64; ++i) {
                 stop = line_end(p, end);
-                if (!stop) return -1;
+                if (!stop) return WEB_INCOMPLETE;
                 if (stop == p) {
-                    if (stop + 2 != end) return -1;
+                    if (stop + 2 != end) return WEB_INVALID;
                     *out = (size_t)(write - start);
-                    return 0;
+                    return WEB_OK;
                 }
                 p = stop + 2;
             }
-            return -1;
+            return WEB_INVALID;
         }
-        if ((size_t)(end - p) < n + 2 || p[n] != '\r' || p[n + 1] != '\n') return -1;
-        memmove(write, p, n);
+        if ((size_t)(end - p) < n + 2) return WEB_INCOMPLETE;
+        if (p[n] != '\r' || p[n + 1] != '\n') return WEB_INVALID;
+        if (compact) memmove(write, p, n);
         write += n; p += n + 2;
     }
-    return -1;
+    return WEB_INCOMPLETE;
 }
 
-int web_http_parse(char* buffer, size_t size, web_response_t* out) {
+int web_http_parse(char* buffer, size_t size, int closed, web_response_t* out) {
     memset(out, 0, sizeof(*out));
-    if (!buffer || size < 16 || size > 65536) return WEB_INVALID;
+    if (!buffer || size > 65536) return WEB_INVALID;
+    int incomplete = closed || size == 65536 ? WEB_INVALID : WEB_INCOMPLETE;
+    if (size < 16) return incomplete;
     char* end = buffer + size;
     char* p = line_end(buffer, end);
     size_t code;
-    if (!p || p - buffer < 12 || (memcmp(buffer, "HTTP/1.0 ", 9) && memcmp(buffer, "HTTP/1.1 ", 9)) ||
+    if (!p) return size <= 8192 ? incomplete : WEB_INVALID;
+    if (p - buffer < 12 || (memcmp(buffer, "HTTP/1.0 ", 9) && memcmp(buffer, "HTTP/1.1 ", 9)) ||
         decimal(buffer + 9, buffer + 12, 599, &code) || code < 100 ||
         (p != buffer + 12 && buffer[12] != ' ')) return WEB_INVALID;
     out->status = (int)code;
@@ -224,7 +231,8 @@ int web_http_parse(char* buffer, size_t size, web_response_t* out) {
     p += 2;
     for (;;) {
         char* stop = line_end(p, end);
-        if (!stop || stop - buffer > 8192) return WEB_INVALID;
+        if (!stop) return size <= 8192 ? incomplete : WEB_INVALID;
+        if (stop - buffer > 8192) return WEB_INVALID;
         if (stop == p) { p += 2; break; }
         char* colon = p;
         while (colon < stop && *colon != ':') {
@@ -266,8 +274,15 @@ int web_http_parse(char* buffer, size_t size, web_response_t* out) {
     if (chunked && has_length) return WEB_INVALID;
     if (code < 200 || code == 304 || type == 2 || unsupported_encoding) return WEB_UNSUPPORTED;
     size_t length = (size_t)(end - p);
-    if (has_length && content_length != length) return WEB_INVALID;
-    if (chunked && unchunk(p, end, &length)) return WEB_INVALID;
+    if (has_length && length < content_length) return incomplete;
+    if (has_length && length > content_length) return WEB_INVALID;
+    if (chunked) {
+        int rc = unchunk(p, end, &length, 0);
+        if (rc == WEB_INCOMPLETE) return incomplete;
+        if (rc != WEB_OK || unchunk(p, end, &length, 1) != WEB_OK) return WEB_INVALID;
+    } else if (!has_length && !closed && code != 204) {
+        return incomplete;
+    }
     out->body = p;
     out->length = length;
     out->html = type == 1;

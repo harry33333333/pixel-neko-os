@@ -29,21 +29,26 @@ static void urls(void) {
 static void http(void) {
     web_response_t response;
     char normal[] = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nhey";
-    assert(web_http_parse(normal, sizeof(normal) - 1, &response) == WEB_OK);
+    assert(web_http_parse(normal, sizeof(normal) - 1, 1, &response) == WEB_OK);
     assert(response.status == 200 && response.length == 3 && !response.html && !memcmp(response.body, "hey", 3));
     char chunked[] = "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n"
                      "3\r\n<h1\r\n5;x=1\r\n>Test\r\n0\r\nX-Test: ok\r\n\r\n";
-    assert(web_http_parse(chunked, sizeof(chunked) - 1, &response) == WEB_OK);
+    char prefix[sizeof(chunked)];
+    memcpy(prefix, chunked, sizeof(prefix));
+    assert(web_http_parse(chunked, sizeof(chunked) - 6, 0, &response) == WEB_INCOMPLETE);
+    assert(!memcmp(chunked, prefix, sizeof(chunked)));
+    assert(web_http_parse(chunked, sizeof(chunked) - 1, 0, &response) == WEB_OK);
     assert(response.html && response.length == 8 && !memcmp(response.body, "<h1>Test", 8));
     char redirect[] = "HTTP/1.1 302 Found\r\nLocation: /another\r\nContent-Length: 0\r\n\r\n";
-    assert(web_http_parse(redirect, sizeof(redirect) - 1, &response) == WEB_REDIRECT);
+    assert(web_http_parse(redirect, sizeof(redirect) - 1, 1, &response) == WEB_REDIRECT);
     assert(!strcmp(response.location, "/another"));
     char incomplete[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi";
-    assert(web_http_parse(incomplete, sizeof(incomplete) - 1, &response) == WEB_INVALID);
+    assert(web_http_parse(incomplete, sizeof(incomplete) - 1, 0, &response) == WEB_INCOMPLETE);
+    assert(web_http_parse(incomplete, sizeof(incomplete) - 1, 1, &response) == WEB_INVALID);
     char compressed[] = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n";
-    assert(web_http_parse(compressed, sizeof(compressed) - 1, &response) == WEB_UNSUPPORTED);
+    assert(web_http_parse(compressed, sizeof(compressed) - 1, 1, &response) == WEB_UNSUPPORTED);
     char no_end[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
-    assert(web_http_parse(no_end, sizeof(no_end) - 1, &response) == WEB_INVALID);
+    assert(web_http_parse(no_end, sizeof(no_end) - 1, 1, &response) == WEB_INVALID);
 }
 
 static void layout(void) {

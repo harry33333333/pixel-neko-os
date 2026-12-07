@@ -195,6 +195,8 @@ void net_tcp_reset(void) {
     tcp.received = 0;
 }
 
+size_t net_tcp_received(void) { return tcp.received; }
+
 size_t net_tcp_read(size_t offset, void* dst, size_t cap) {
     if (offset >= tcp.received) return 0;
     if (cap > tcp.received - offset) cap = tcp.received - offset;
