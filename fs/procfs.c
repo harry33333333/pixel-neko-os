@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "heap.h"
 #include "log.h"
+#include "net.h"
 #include "pci.h"
 #include "pdv.h"
 #include "pmm.h"
@@ -304,6 +305,11 @@ char* procfs_generate_node(const char* rel_path, size_t* out_len) {
                      inf->provider);
             pb_append(&pb, line);
         }
+    } else if (proc_ieq(rel_path, "net")) {
+        size_t used = net_format_info(mem + pb.len, cap - pb.len);
+        if (used > 0 && pb.len + used < cap) {
+            pb.len += used;
+        }
     } else if (proc_ieq(rel_path, "klog")) {
         int cnt = log_get_count();
         for (int i = 0; i < cnt; i++) {
@@ -426,7 +432,7 @@ static void emit_proc_file(const char* name, size_t size,
 int procfs_list_dir(const char* rel_path, void (*callback)(const vfs_dirent_t*)) {
     if (!rel_path || !rel_path[0]) {
         static const char* k_nodes[] = {
-            "list", "mem", "cpu", "pci", "pdv", "klog", "mounts"
+            "list", "mem", "cpu", "pci", "pdv", "net", "klog", "mounts"
         };
         for (size_t i = 0; i < sizeof(k_nodes) / sizeof(k_nodes[0]); i++) {
             size_t sz = 0;

@@ -18,6 +18,7 @@ typedef struct vp_audio_dec vp_audio_dec_t;
 vp_audio_dec_t* vp_audio_dec_create(int codec,
                                     const uint8_t* dsi, size_t dsi_len,
                                     int sample_rate, int channels, int bits);
+int  vp_audio_dec_sample_rate(const vp_audio_dec_t* dec);
 void vp_audio_dec_destroy(vp_audio_dec_t* dec);
 void vp_audio_dec_reset(vp_audio_dec_t* dec);
 

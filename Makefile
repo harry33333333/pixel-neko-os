@@ -6,8 +6,8 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 351
-PIXEL_NEKO_BUILD_SUFFIX ?= b
+PIXEL_NEKO_BUILD_NUMBER ?= 355
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
@@ -102,6 +102,14 @@ C_SRCS   = kernel/core/main.c \
            drivers/storage/block.c \
            drivers/storage/ahci.c \
            drivers/storage/ata.c \
+           drivers/net/e1000.c \
+           drivers/net/rtl8139.c \
+           net/net_core.c \
+           net/ipv4.c \
+           net/udp.c \
+           net/dhcp.c \
+           net/dns.c \
+           net/tcp.c \
            drivers/storage/isadma.c \
            drivers/storage/storage.c \
            fs/part.c \
@@ -164,7 +172,7 @@ PXE_SDK_DEPS = sdk/pxe_app.mk \
 
 # Built-in Modular PXE Applications (*.pxe in APPS\)
 APPS_OUT_DIR = build/apps
-APPS_PXE_NAMES = about clock calc notepad cpanel cmd player vplayer viewer files sysinfo cpuz taskmgr install
+APPS_PXE_NAMES = about clock calc notepad cpanel cmd player vplayer browser viewer files sysinfo cpuz taskmgr install
 APPS_PXE_TARGETS = $(patsubst %,$(APPS_OUT_DIR)/%.pxe,$(APPS_PXE_NAMES))
 
 # Default games live in GAME\ so system applications and user games have
@@ -222,6 +230,8 @@ endef
 
 $(foreach app,$(APPS_PXE_NAMES),$(eval $(call BUILD_BUILTIN_APP,$(app))))
 
+$(APPS_OUT_DIR)/vplayer.pxe: apps/vplayer/third_party/miniaac/maac.h drivers/audio/minimp3.h
+
 $(GAMES_OUT_DIR)/puzzle.pxe: $(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
                              apps/puzzle/puzzle.c apps/puzzle/puzzle.pxi \
                              apps/puzzle/Makefile
@@ -240,6 +250,15 @@ $$(GAMES_OUT_DIR)/$(1).pxe: $$(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
 endef
 
 $(foreach game,solitaire gomoku aerochess 2048 minesweeper othello,$(eval $(call BUILD_GAME_APP,$(game))))
+
+# Generate the version header before objects that consume it, also under make -j.
+include/version.h: version
+	@test -f $@
+
+kernel/core/main.o kernel/process/pxe.o kernel/splash.o wm/wm.o: include/version.h
+
+$(filter net/%.o drivers/net/%.o,$(C_OBJS)): include/net.h include/net_internal.h include/neko_abi.h
+arch/x86_64/syscall.o kernel/process/scheduler.o fs/procfs.o: include/net.h include/neko_abi.h
 
 version:
 	@PIXEL_NEKO_BUILD_NUMBER=$(PIXEL_NEKO_BUILD_NUMBER) PIXEL_NEKO_BUILD_SUFFIX=$(PIXEL_NEKO_BUILD_SUFFIX) bash scripts/version_gen.sh

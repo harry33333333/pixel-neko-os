@@ -138,6 +138,8 @@ static const desktop_default_t g_defaults[] = {
       DESKTOP_TARGET_APP, false },
     { "Video Player.pnk", "Video Player", "\\APPS\\vplayer.pxe",
       DESKTOP_TARGET_APP, false },
+    { "Neko Browse.pnk", "Neko Browse", "\APPS\browser.pxe",
+      DESKTOP_TARGET_APP, false },
     { "Image Viewer.pnk", "Image Viewer", "\\APPS\\viewer.pxe",
       DESKTOP_TARGET_APP, false },
     { "Command Prompt.pnk", "Command Prompt", "\\APPS\\cmd.pxe",

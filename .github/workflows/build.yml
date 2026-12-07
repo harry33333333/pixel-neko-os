@@ -2,137 +2,117 @@ name: Build and Release OS ISO
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [main, master, 'release/**']
+    tags: ['v26A355a']
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.build.outputs.version }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate release source
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [[ -d apps/vplayer/third_party/faad2 ]] || git grep -qiE 'FAAD2|NeAACDec' -- apps/vplayer; then
+            printf '%s\n' 'Refusing to release while VPlayer contains or references FAAD2.' >&2
+            exit 1
+          fi
+      - name: Install cloud build and QEMU tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg
+      - name: Verify browser parsers
+        run: |
+          gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-builtin -fvisibility=hidden -no-pie \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Isdk/include -Iapps/browser scripts/test_browser.c \
+            apps/browser/web.c apps/browser/layout.c sdk/libpxe/str.c -o "$RUNNER_TEMP/test-browser"
+          "$RUNNER_TEMP/test-browser"
+      - name: Verify AAC-LC playback adapter
+        run: |
+          set -euo pipefail
+          for channels in 1 2; do
+            ffmpeg -hide_banner -loglevel error -f lavfi -i 'sine=frequency=1000:sample_rate=44100' \
+              -t 0.25 -ac "$channels" -c:a aac -profile:a aac_low -f adts "$RUNNER_TEMP/aac-${channels}.aac"
+          done
+          gcc -std=c11 -O2 -Iapps/vplayer scripts/test_vplayer_aac.c apps/vplayer/vplayer_audio.c \
+            -lm -o "$RUNNER_TEMP/test-aac"
+          "$RUNNER_TEMP/test-aac" "$RUNNER_TEMP/aac-1.aac" "$RUNNER_TEMP/aac-2.aac"
+      - name: Build ISO and release artifacts
+        id: build
+        run: |
+          set -euo pipefail
+          make iso 2>&1 | tee make.log
+          version=$(sed -nE 's/^#define OS_BUILD[[:space:]]+"([0-9]+[A-Z][0-9]+[a-z]?)"$/\1/p' include/version.h)
+          test -n "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            printf 'Version mismatch: build %s, tag %s\n' "$version" "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          nm -n bin/kernel.elf > kernel-symbols.txt
+          git archive --format=zip --output="pixel_neko_source_${version}.zip" HEAD
+          sha256sum "pixel-neko-os_${version}.iso" > "pixel-neko-os_${version}.iso.sha256"
+      - name: Boot network and browser smoke tests
+        run: |
+          bash scripts/make_iso.sh net-smoke
+          iso="pixel-neko-os_${{ steps.build.outputs.version }}-net-smoke-test.iso"
+          python3 scripts/qemu_network_smoke.py "$iso" e1000
+          python3 scripts/qemu_network_smoke.py "$iso" rtl8139
+      - name: Upload cloud logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-and-smoke-logs
+          path: |
+            make.log
+            qemu-network-*.log
+          if-no-files-found: ignore
+      - name: Upload tested release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixel-neko-os-${{ steps.build.outputs.version }}
+          path: |
+            pixel-neko-os_${{ steps.build.outputs.version }}.iso
+            pixel-neko-os_${{ steps.build.outputs.version }}.iso.sha256
+            pixel_neko_source_${{ steps.build.outputs.version }}.zip
+            kernel-symbols.txt
+          if-no-files-found: error
 
-    - name: Install build dependencies
-      run: |
-        export DEBIAN_FRONTEND=noninteractive
-        sudo apt-get update
-        sudo apt-get install -y gcc g++ nasm python3 xorriso mtools dosfstools dos2unix zip
-
-    - name: Ensure Unix line endings and script permissions
-      run: |
-        dos2unix Makefile boot/limine.conf boot/limine-installed.conf scripts/*.sh scripts/*.py sdk/ddk/pdv_driver.mk sdk/pxe_app.mk sdk/crt/*.ld sdk/crt/*.asm sdk/tools/*.py drivers/pdv/*/*.pdi sdk/examples/*/*.pxi sdk/examples/*/Makefile apps/*/*.pxi apps/*/Makefile games/*/*.pxi games/*/Makefile || \
-          sed -i 's/\r$//' Makefile boot/limine.conf boot/limine-installed.conf scripts/*.sh scripts/*.py sdk/ddk/pdv_driver.mk sdk/pxe_app.mk sdk/crt/*.ld sdk/crt/*.asm sdk/tools/*.py drivers/pdv/*/*.pdi sdk/examples/*/*.pxi sdk/examples/*/Makefile apps/*/*.pxi apps/*/Makefile games/*/*.pxi games/*/Makefile
-        chmod +x scripts/*.sh scripts/*.py sdk/tools/*.py
-
-    - name: Build Kernel and Hybrid ISO
-      run: |
-        set -o pipefail
-        make iso 2>&1 | tee make.log
-        VERSION=$(grep "OS_BUILD" include/version.h | head -1 | cut -d '"' -f 2)
-        if [ -z "$VERSION" ]; then
-          VERSION="26A351b"
-        fi
-        echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-        echo "TAG_NAME=v$VERSION" >> "$GITHUB_ENV"
-        nm -n bin/kernel.elf > kernel-symbols.txt
-        git archive --format=zip --output="pixel_neko_source_${VERSION}.zip" HEAD
-        sha256sum "pixel-neko-os_${VERSION}.iso" > "pixel-neko-os_${VERSION}.iso.sha256"
-
-    - name: Upload Build Log Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: make-build-log
-        path: make.log
-        if-no-files-found: ignore
-
-    - name: Upload Bootable ISO Artifact
-      if: success()
-      uses: actions/upload-artifact@v4
-      with:
-        name: pixel-neko-os-iso
-        path: |
-          pixel-neko-os_${{ env.VERSION }}.iso
-          pixel-neko-os_${{ env.VERSION }}.iso.sha256
-        if-no-files-found: error
-
-    - name: Upload Source and Debug Symbols Artifact
-      if: success()
-      uses: actions/upload-artifact@v4
-      with:
-        name: pixel-neko-source-and-symbols
-        path: |
-          pixel_neko_source_${{ env.VERSION }}.zip
-          kernel-symbols.txt
-        if-no-files-found: error
-
-    - name: Remove existing release and tag if re-publishing same version
-      if: >-
-        success() && github.event_name == 'push' &&
-        (github.ref == 'refs/heads/main' ||
-         github.ref == 'refs/heads/master')
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        gh release delete "${{ env.TAG_NAME }}" --cleanup-tag --yes 2>/dev/null || true
-        git push origin ":refs/tags/${{ env.TAG_NAME }}" 2>/dev/null || true
-
-    - name: Publish GitHub Pre-release
-      if: >-
-        success() && github.event_name == 'push' &&
-        (github.ref == 'refs/heads/main' ||
-         github.ref == 'refs/heads/master')
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: ${{ env.TAG_NAME }}
-        target_commitish: ${{ github.sha }}
-        name: "Pixel Neko OS ${{ env.TAG_NAME }} (PXE Executable & SDK Runtime)"
-        body: |
-          ## Pixel Neko OS ${{ env.TAG_NAME }} (Snow Neko)
-
-          > **Pre-release (Beta Phase 2)**: Dual-Ring Native `*.pxe` Executable Architecture, Window Compositor & SDK (`sdk/`).
-
-          ### Native PXE Architecture (`*.pxe`)
-          - Standardized `PXE\x01` container format (`pxe_format.h`), `.pxi` application manifests, IEEE 802.3 CRC32 verification, 16x16 icon resources, and `sdk/tools/mkpxe.py` packager.
-          - Dual-Ring ELF64 PIE loader (`kernel/process/pxe.c`):
-            - **Ring 3 (`PXE_RING_3`)**: W^X per-process page tables, dynamic heap (`sbrk`), `SYSCALL`/`IRET` runtime, and Mac System Bomb crash isolation dialog (`wm_notify_app_crash`).
-            - **Ring 0 (`PXE_RING_0`)**: High-half PIE slot loading (`0xFFFFFFFFC0000000`–`0xFFFFFFFFEFFFFFFF`), `g_pxe_ring0_api` dispatch table, and untrusted Ring 0 desktop confirmation prompt.
-          - Dynamic Window Compositor (`wm/wm.c`) supporting up to 32 PXE canvases (`PAL8` / `RGB32`), live resizing, top menu bar integration, and File Manager double-click `.pxe` launching.
-          - Native SDK (`sdk/pxe_app.mk`, `sdk/crt/`, `sdk/libpxe/`, `sdk/include/pxe/`) remains available for user applications without shipping the old Demo payload.
-          - New Ring 0 **Pixel CPU Detect** (`APPS\cpuz.pxe`) powered by a trimmed libcpuid 0.8.2 port, with CPU/cache/PCI/memory/graphics tabs and a raw-CPUID diagnostic report saved to a user-selected `*.TXT` path.
-          - Persistent Windows-style `Desktop\` storage with `.pnk` shortcuts, locked File Management/About shortcuts, protected `APPS\` system software, `.desktop-layout` icon positions, desktop folder creation/deletion, and a read-only Live Desktop.
-          - Real-hardware input/audio fix: removed blocking one-second Desktop FAT scans and ATAPI medium probes from the compositor hot path.
-          - Desktop hit testing now follows the live icon count, so CPU Detect, Sysinfo and other trailing shortcuts remain clickable.
-          - Live, installer, installed and recovery entries now all boot at `800x600x16`; Desktop mutations trigger one synchronized refresh without periodic disk polling.
-          - EDID/GOP/VBE mode discovery now feeds NVIDIA, ATI Mach64 and fallback framebuffer mode lists; ATI 2MB keeps `1024x768x16` and VMware retains its virtual mode catalog.
-          - Offline installer upgrade payload now ships `GAME\` with Puzzle, Solitaire, Gomoku and Aero Chess while preserving an existing Desktop during upgrades.
-
-          ### Release Assets
-          - **Bootable hybrid ISO**: `pixel-neko-os_${{ env.VERSION }}.iso`
-          - **ISO SHA-256**: `pixel-neko-os_${{ env.VERSION }}.iso.sha256`
-          - **Source archive**: `pixel_neko_source_${{ env.VERSION }}.zip`
-          - **Commit**: `${{ github.sha }}`
-
-          - Physical fixed-LFB GPUs no longer silently scale larger canvases: confirmed modes are persisted to Limine and applied as real scanout after restart, while hardware-modeset drivers remain immediate.
-          - ATI Mach64/Rage II and NVIDIA G72/G73 now program CRTC/PLL timings for real runtime resolution and color-depth switching using EDID detailed timings.
-          - Fixed-LFB and Intel fallback modes remain `800x600x16` / `1024x768x16`; any restart-required change now asks for confirmation and cancellation keeps the current mode.
-          - NVIDIA G7x now accesses the VGA CRTC through the BAR0 `0x601000` MMIO mirror, matching the PLL update and preventing out-of-range scanout on real hardware.
-          - Runtime modeset now resizes the dedicated PAT write-combining framebuffer window before compositor drawing, preventing post-switch page faults and panic resets.
-          - NVIDIA G7x now updates the PVIO Misc Output sync polarity and Sequencer state required by DMT modes; 1024x768 correctly switches from 800x600 positive sync to negative H/V sync.
-          - The G7x modeset path no longer puts the VGA Sequencer into reset, uses full 16-bit BAR0 PCIO port offsets (`0x03D4`/`0x03DA`) instead of 8-bit truncated offsets, and no longer rolls back solely because write-only CRTC pitch/pixel registers read back with board-specific masks.
-          - The notification-area speaker icon opens a Windows XP-style volume panel with a draggable slider and a separate mute button for `v26A262e`.
-        draft: false
-        prerelease: true
-        make_latest: false
-        files: |
-          pixel-neko-os_${{ env.VERSION }}.iso
-          pixel-neko-os_${{ env.VERSION }}.iso.sha256
-          pixel_neko_source_${{ env.VERSION }}.zip
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v26A355a'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pixel-neko-os-${{ needs.build.outputs.version }}
+          path: release-assets
+      - name: Publish pre-release from the tested tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          (cd release-assets && sha256sum -c "pixel-neko-os_${VERSION}.iso.sha256")
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
+            --title "Pixel Neko OS $GITHUB_REF_NAME (Snow Neko)" \
+            --notes-file docs/release-v26A355a.md \
+            "release-assets/pixel-neko-os_${VERSION}.iso" \
+            "release-assets/pixel-neko-os_${VERSION}.iso.sha256" \
+            "release-assets/pixel_neko_source_${VERSION}.zip"

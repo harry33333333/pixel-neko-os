@@ -2,8 +2,11 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A351b - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A355a - Codename Snow Neko)**
+>
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
+
+**v26A355a 网络预览：**QEMU e1000 / RTL8139、DHCPv4、DNS、PING 与基础 TCP。详见 [网络说明](docs/NETWORK.md)。
 
 ---
 
@@ -53,7 +56,8 @@ Pixel Neko OS 是一款兼具**现代 64 位内核架构（AMD64 / x86-64 长模
   - `notepad`（记事本）：完整接入 UTF-8 与拼音输入法（`PXE_KEY_UTF8`），支持中文编辑与滚轮浏览。
   - `cpanel`（控制面板）：配置屏幕分辨率/色深、桌面壁纸模式、顶栏时钟选项、系统音量及简体中文/英文界面语言。
   - `player`（媒体播放器）：支持 WAV、FLAC 与 MP3 解码播放与播放列表控制。
-  - `vplayer`（视频播放器，Ring 3 SMP）：集成 OpenH264、FAAD2 (AAC-LC) 与 minimp4，支持 1080p60 MP4/H.264 多线程视频解码与低延迟音画同步播放。
+  - `vplayer`（视频播放器，Ring 3 SMP）：集成 OpenH264、minimp4 与 0BSD 的 miniaac，支持最高 1080p60 MP4/H.264、单声道或双声道 AAC-LC 与低延迟音画同步。HE-AAC 和多声道 AAC 不在此版本支持范围内。
+  - `browser`（Neko Browse，Ring 3）：带地址栏、导航历史和滚动的静态 HTTP 浏览器；目前不支持 HTTPS、CSS 或 JavaScript，详见 [浏览器说明](docs/BROWSER.md)。
   - `viewer`（图片查看器）、`calc`（计算器）、`clock`（数字时钟）、`about`（关于本机）。
   - `cpuz`（Pixel CPU Detect，Ring 0）：基于裁剪版 libcpuid 0.8.2 的处理器、缓存、PCI 拓扑、内存、显卡检测工具，支持将完整诊断报告导出为 `*.TXT`。
   - `sysinfo`（系统信息，Ring 0）：查看系统资源、PCI/USB 设备及已加载 `.pdv` 驱动，支持手动加载与重扫 `PDEVICE\`。
@@ -88,18 +92,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A351b.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A355a.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A351b.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A355a.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A351b.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A355a.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。

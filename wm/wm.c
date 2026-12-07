@@ -22,6 +22,7 @@ static int rs_dir(int mx, int my, int wx, int wy, int ww, int wh);
 #include "scheduler.h"
 #include "neko_abi.h"
 #include "pxe.h"
+#include "net.h"
 #include "string.h"
 #include "power.h"
 #include "vfs.h"
@@ -62,6 +63,11 @@ static int icon_press_moved = 0;
 static int menu_open = 0, menu_index = -1;
 extern volatile int global_tick;
 static int input_event_tick = -1;
+static int g_net_hover = 0;
+static int g_net_last_present = -1;
+static int g_net_last_link = -1;
+static int g_net_last_zh = -1;
+static uint32_t g_net_last_ip = 0;
 static int last_click_icon = -1, last_s = -1;
 static int desktop_menu_mode;
 static int desktop_menu_item = -1;
@@ -341,6 +347,101 @@ static void notification_ime_span(int* out_x, int* out_width) {
     if (x < 18) x = 18;
     if (out_x) *out_x = x;
     if (out_width) *out_width = 36;
+}
+
+static void notification_net_span(int* out_x, int* out_width) {
+    int ime_x = 0;
+    notification_ime_span(&ime_x, NULL);
+    int x = ime_x - 46;
+    if (x < 18) x = 18;
+    if (out_x) *out_x = x;
+    if (out_width) *out_width = 40;
+}
+
+static void draw_net_globe(unsigned char* v, int cx, int cy, int r) {
+    if (r < 2) return;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d = dx * dx + dy * dy;
+            if (d <= r * r && d >= (r - 1) * (r - 1)) {
+                PUT_PIXEL(v, cx + dx, cy + dy, 1);
+            }
+        }
+    }
+    for (int dx = -r + 1; dx <= r - 1; dx++) {
+        if ((dx & 1) == 0) PUT_PIXEL(v, cx + dx, cy, 1);
+        if (dx == 0) {
+            for (int dy = -r + 1; dy <= r - 1; dy++) {
+                PUT_PIXEL(v, cx + dx, cy + dy, 1);
+            }
+        }
+    }
+}
+
+static void format_ipv4_text(uint32_t ip, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t pos = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i > 0 && pos + 1 < cap) out[pos++] = '.';
+        uint32_t v = (ip >> (24 - i * 8)) & 0xFFu;
+        char tmp[4];
+        int n = 0;
+        if (v == 0) {
+            tmp[n++] = '0';
+        } else {
+            while (v > 0 && n < (int)sizeof(tmp)) {
+                tmp[n++] = (char)('0' + (v % 10u));
+                v /= 10u;
+            }
+        }
+        while (n > 0 && pos + 1 < cap) out[pos++] = tmp[--n];
+    }
+    out[pos] = '\0';
+}
+
+static void draw_net_indicator(unsigned char* v) {
+    int x = 0, w = 0;
+    notification_net_span(&x, &w);
+
+    net_info_t info;
+    net_get_info(&info);
+    if (!info.present) return;
+
+    int icon_x = x + (w - 20) / 2;
+    int icon_y = 2;
+
+    if (info.link_up) {
+        /* Computer (left) + link cable + globe (right). */
+        for (int yy = 0; yy < 7; yy++) {
+            for (int xx = 0; xx < 8; xx++) {
+                if (yy == 0 || yy == 6 || xx == 0 || xx == 7) {
+                    PUT_PIXEL(v, icon_x + 1 + xx, icon_y + 4 + yy, 0);
+                }
+            }
+        }
+        for (int xx = 3; xx < 7; xx++) PUT_PIXEL(v, icon_x + xx, icon_y + 11, 0);
+        for (int xx = 4; xx < 6; xx++) PUT_PIXEL(v, icon_x + xx, icon_y + 12, 0);
+        for (int xx = 9; xx <= 11; xx++) PUT_PIXEL(v, icon_x + xx, icon_y + 8, 10);
+
+        /* Small globe grid. */
+        int cx = icon_x + 15;
+        int cy = icon_y + 8;
+        for (int dy = -4; dy <= 4; dy++) {
+            for (int dx = -4; dx <= 4; dx++) {
+                int d = dx * dx + dy * dy;
+                if (d <= 16 && d >= 9) PUT_PIXEL(v, cx + dx, cy + dy, 1);
+            }
+        }
+        for (int dx = -3; dx <= 3; dx++) PUT_PIXEL(v, cx + dx, cy, 1);
+        for (int dy = -3; dy <= 3; dy++) PUT_PIXEL(v, cx, cy + dy, 1);
+    } else {
+        /* Globe grid + red cross: network present but not connected. */
+        draw_net_globe(v, icon_x + 8, icon_y + 7, 6);
+        for (int i = 0; i < 5; i++) {
+            PUT_PIXEL(v, icon_x + 13 + i, icon_y + 9 + i, 12);
+            PUT_PIXEL(v, icon_x + 17 - i, icon_y + 9 + i, 12);
+        }
+    }
 }
 
 static void draw_ime_indicator(unsigned char* v) {
@@ -1459,6 +1560,56 @@ static void draw_menu_popup(unsigned char* v, int x, int y, int w, int h)
     }
 }
 
+static void draw_net_tooltip(unsigned char* v) {
+    if (!g_net_hover) return;
+
+    net_info_t info;
+    net_get_info(&info);
+    if (!info.present) return;
+
+    char line1[64];
+    char line2[64];
+    line2[0] = '\0';
+
+    if (info.link_up) {
+        strcpy(line1, WM_TR("网络已连接", "Network connected"));
+        if (info.ip != 0) {
+            strcpy(line2, "IPv4 ");
+            format_ipv4_text(info.ip, line2 + 5, sizeof(line2) - 5);
+        } else {
+            strcpy(line2, WM_TR("等待 DHCP 地址", "Waiting for DHCP"));
+        }
+    } else {
+        strcpy(line1, WM_TR("网络未连接", "Network not connected"));
+        strcpy(line2, WM_TR("网卡: ", "Adapter: "));
+        size_t used = strlen(line2);
+        if (used < sizeof(line2) - 1) {
+            strncpy(line2 + used, info.driver, sizeof(line2) - used - 1);
+            line2[sizeof(line2) - 1] = '\0';
+        }
+    }
+
+    int tw1 = font_text_width(line1);
+    int tw2 = line2[0] ? font_text_width(line2) : 0;
+    int text_w = tw1 > tw2 ? tw1 : tw2;
+    int box_w = text_w + 12;
+    if (box_w < 72) box_w = 72;
+    if (box_w > screen_w - 4) box_w = screen_w - 4;
+
+    int span_x = 0, span_w = 0;
+    notification_net_span(&span_x, &span_w);
+    int box_x = span_x + (span_w - box_w) / 2;
+    if (box_x < 2) box_x = 2;
+    if (box_x + box_w > screen_w - 2) box_x = screen_w - box_w - 2;
+
+    int box_h = line2[0] ? 42 : 26;
+    draw_menu_popup(v, box_x, 22, box_w, box_h);
+    font_draw_text(v, box_x + 6, 26, line1, 0);
+    if (line2[0]) {
+        font_draw_text(v, box_x + 6, 42, line2, 0);
+    }
+}
+
 static void draw_menubar(unsigned char* v)
 {
     bool install_mode = ui_install_mode_requested();
@@ -1567,6 +1718,7 @@ static void draw_menubar(unsigned char* v)
     int clock_length = format_clock_text(clock_text, sizeof(clock_text));
     int clock_x = screen_w - clock_length * 8 - 10;
     if (clock_x < 24) clock_x = 24;
+    draw_net_indicator(v);
     draw_ime_indicator(v);
     int volume_x = 0;
     notification_volume_span(&volume_x, NULL);
@@ -1579,6 +1731,7 @@ static void draw_menubar(unsigned char* v)
         font_draw_text(v, ox, 22, opened_msg, 0);
     }
     draw_volume_popup(v);
+    draw_net_tooltip(v);
 }
 
 extern int g_desktop_pattern;
@@ -2176,6 +2329,28 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     static int last_processed_tick = 0;
     int dt = global_tick - last_processed_tick;
     if (dt < 0) dt = 0;
+
+    net_info_t net_state;
+    net_get_info(&net_state);
+    int net_x = 0, net_w = 0;
+    notification_net_span(&net_x, &net_w);
+    int net_hover = net_state.present && my >= 0 && my < 20 &&
+                    mx >= net_x && mx < net_x + net_w;
+    int net_zh = settings_is_language_zh();
+    if (net_hover != g_net_hover ||
+        net_state.present != g_net_last_present ||
+        net_state.link_up != g_net_last_link ||
+        net_state.ip != g_net_last_ip ||
+        net_zh != g_net_last_zh) {
+        g_net_hover = net_hover;
+        g_net_last_present = net_state.present;
+        g_net_last_link = net_state.link_up;
+        g_net_last_ip = net_state.ip;
+        g_net_last_zh = net_zh;
+        redraw = 1;
+        need_mr = 1;
+    }
+
     if (dt > 0) {
         last_processed_tick = global_tick;
         if (opened_msg_timer > 0) {

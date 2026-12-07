@@ -4,35 +4,12 @@ PXE_RING := 3
 SDK_DIR  ?= ../../sdk
 
 OPENH264_DIR := third_party/openh264
-FAAD2_DIR    := third_party/faad2
 
 APP_SRCS := vplayer.c \
             vplayer_mp4.c \
             vplayer_audio.c \
             vplayer_yuv.c \
-            compat/libc_shim.c \
-            $(FAAD2_DIR)/libfaad/bits.c \
-            $(FAAD2_DIR)/libfaad/cfft.c \
-            $(FAAD2_DIR)/libfaad/common.c \
-            $(FAAD2_DIR)/libfaad/decoder.c \
-            $(FAAD2_DIR)/libfaad/drc.c \
-            $(FAAD2_DIR)/libfaad/error.c \
-            $(FAAD2_DIR)/libfaad/filtbank.c \
-            $(FAAD2_DIR)/libfaad/hcr.c \
-            $(FAAD2_DIR)/libfaad/huffman.c \
-            $(FAAD2_DIR)/libfaad/ic_predict.c \
-            $(FAAD2_DIR)/libfaad/is.c \
-            $(FAAD2_DIR)/libfaad/lt_predict.c \
-            $(FAAD2_DIR)/libfaad/mdct.c \
-            $(FAAD2_DIR)/libfaad/mp4.c \
-            $(FAAD2_DIR)/libfaad/ms.c \
-            $(FAAD2_DIR)/libfaad/output.c \
-            $(FAAD2_DIR)/libfaad/pns.c \
-            $(FAAD2_DIR)/libfaad/pulse.c \
-            $(FAAD2_DIR)/libfaad/rvlc.c \
-            $(FAAD2_DIR)/libfaad/specrec.c \
-            $(FAAD2_DIR)/libfaad/syntax.c \
-            $(FAAD2_DIR)/libfaad/tns.c
+            compat/libc_shim.c
 
 APP_CXX_SRCS := compat/cxx_shim.cpp \
                 vplayer_h264.cpp \
@@ -87,15 +64,7 @@ APP_ASM_SRCS := $(OPENH264_DIR)/codec/common/x86/cpuid.asm \
                 $(OPENH264_DIR)/codec/decoder/core/x86/dct.asm \
                 $(OPENH264_DIR)/codec/decoder/core/x86/intra_pred.asm
 
-EXTRA_CFLAGS := -isystem compat \
-                -I$(FAAD2_DIR)/include -I$(FAAD2_DIR)/libfaad \
-                -Ithird_party/minimp4 \
-                -DFIXED_POINT -DLC_ONLY_DECODER -DDISABLE_SBR \
-                -DHAVE_INTTYPES_H=1 -DHAVE_MEMCPY=1 -DHAVE_STRING_H=1 \
-                -DHAVE_STRINGS_H=1 -DHAVE_SYS_STAT_H=1 -DHAVE_SYS_TYPES_H=1 \
-                -DPACKAGE_VERSION=\"2.11.1\" \
-                -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
-                -Wno-unused-variable -Wno-implicit-fallthrough -Wno-pointer-sign
+EXTRA_CFLAGS := -isystem compat -Ithird_party/minimp4
 
 EXTRA_CXXFLAGS := -std=gnu++11 -w \
                   -isystem compat \
@@ -108,3 +77,5 @@ EXTRA_CXXFLAGS := -std=gnu++11 -w \
 EXTRA_ASMFLAGS := -DUNIX64 -DHAVE_AVX2 -I$(OPENH264_DIR)/codec/common/x86/
 
 include $(SDK_DIR)/pxe_app.mk
+
+$(OBJ_DIR)/vplayer_audio.o: third_party/miniaac/maac.h ../../drivers/audio/minimp3.h

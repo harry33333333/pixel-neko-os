@@ -127,6 +127,7 @@ typedef struct {
     uint64_t          aud_last_played_us;
     uint64_t          aud_last_sample_ns;
     int               audio_stream_opened;
+    vp_audio_dec_t*   audio_decoder;
     uint64_t          cur_pos_us;
 
     /* Buffering metrics */
@@ -456,13 +457,7 @@ static void* io_thread_fn(void* arg) {
 
 static void* demux_audio_thread_fn(void* arg) {
     vplayer_t* vp = (vplayer_t*)arg;
-    vp_audio_dec_t* adec = NULL;
-    if (vp->index.has_audio) {
-        adec = vp_audio_dec_create(vp->index.audio_codec,
-                                   vp->index.audio_dsi, vp->index.audio_dsi_len,
-                                   vp->index.audio_rate, vp->index.audio_channels,
-                                   vp->index.audio_bits);
-    }
+    vp_audio_dec_t* adec = vp->audio_decoder;
 
     int16_t pcm_buf[8192 * 2];
     uint32_t cur_serial = vp->seek_serial;
@@ -574,7 +569,6 @@ static void* demux_audio_thread_fn(void* arg) {
         }
     }
 
-    if (adec) vp_audio_dec_destroy(adec);
     return NULL;
 }
 
@@ -710,7 +704,7 @@ static void* video_decode_thread_fn(void* arg) {
  * ========================================================================= */
 
 static void vp_stop_pipeline(vplayer_t* vp) {
-    if (vp->threads_active) {
+    if (vp->t_io || vp->t_demux || vp->t_vdec) {
         vp->stop_threads = 1;
         vp->buffering = 0;
         pxe_mutex_lock(&vp->sring.mtx);
@@ -726,9 +720,10 @@ static void vp_stop_pipeline(vplayer_t* vp) {
         pxe_cond_broadcast(&vp->fring.not_full);
         pxe_mutex_unlock(&vp->fring.mtx);
 
-        pxe_thread_join(vp->t_io, NULL);
-        pxe_thread_join(vp->t_demux, NULL);
-        pxe_thread_join(vp->t_vdec, NULL);
+        if (vp->t_io) pxe_thread_join(vp->t_io, NULL);
+        if (vp->t_demux) pxe_thread_join(vp->t_demux, NULL);
+        if (vp->t_vdec) pxe_thread_join(vp->t_vdec, NULL);
+        vp->t_io = vp->t_demux = vp->t_vdec = 0;
         vp->threads_active = 0;
     }
 
@@ -736,6 +731,9 @@ static void vp_stop_pipeline(vplayer_t* vp) {
         pxe_audio_stop();
         vp->audio_stream_opened = 0;
     }
+
+    vp_audio_dec_destroy(vp->audio_decoder);
+    vp->audio_decoder = NULL;
 
     vpq_flush(&vp->vpq);
     fring_flush(&vp->fring);
@@ -874,10 +872,15 @@ static void vp_open_file(vplayer_t* vp, const char* path) {
     vpq_init(&vp->vpq);
     fring_init(&vp->fring, fring_slots);
 
-    /* Open low-latency kernel PCM audio stream if audio track present */
+    /* Only select the PCM master clock after accepting the audio config. */
     if (vp->index.has_audio && vp->has_audio_hw) {
-        int rate = vp->index.audio_rate > 0 ? vp->index.audio_rate : 44100;
-        if (pxe_audio_stream_open(rate, 2, 16, 1) >= 0) {
+        vp->audio_decoder = vp_audio_dec_create(vp->index.audio_codec,
+                                                vp->index.audio_dsi, vp->index.audio_dsi_len,
+                                                vp->index.audio_rate, vp->index.audio_channels,
+                                                vp->index.audio_bits);
+        if (!vp->audio_decoder) {
+            pxe_notify_banner(VP_TR(vp, "音轨不受支持，将仅播放视频", "Audio unavailable; playing video only"));
+        } else if (pxe_audio_stream_open(vp_audio_dec_sample_rate(vp->audio_decoder), 2, 16, 1) >= 0) {
             vp->audio_stream_opened = 1;
         }
     }

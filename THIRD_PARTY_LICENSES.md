@@ -12,7 +12,7 @@
 | `apps/cpuz/libcpuid/*` | libcpuid | `master (0.8.2 snapshot, 2026-11-17)` | `libcpuid/*` | Copyright 2008 Veselin Georgiev and contributors | BSD-2-Clause | 裁剪 Windows/Linux 驱动、MSR 与 ARM 后端；增加 freestanding PXE libc shim、静态线程错误变量和无亲和性 Ring 0 构建 |
 | `apps/vplayer/third_party/minimp4/*` | minimp4 | `master` | `minimp4.h` | Public Domain / CC0 1.0 | CC0-1.0 | 用于 Ring 3 视频播放器 MP4/MOV 解封装与 64 位偏移索引解析 |
 | `apps/vplayer/third_party/openh264/*` | Cisco OpenH264 | `master` | `codec/{api,common,decoder}/*` | Copyright (c) 2013, Cisco Systems | BSD-2-Clause | 裁剪仅保留 H.264 解码器与 x86-64 NASM SIMD 汇编，通过 freestanding PXE libc/pthread/C++ shim 运行于 Ring 3 |
-| `apps/vplayer/third_party/faad2/*` | FAAD2 | `master` | `include/neaacdec.h`, `libfaad/*` | Copyright (c) Nero AG | GPL-2.0 | 以定点 AAC-LC 模式 (`FIXED_POINT` + `LC_ONLY_DECODER`) 编译为 Ring 3 视频播放器音频解码模块 |
+| `apps/vplayer/third_party/miniaac/maac.h` | [miniaac 1.0.1](https://buffering.party/software/miniaac/) | [vgmstream r2168, `d9875b1fff307e4759dfb85e49e3d5e6fb196f7c`](https://github.com/vgmstream/vgmstream/blob/d9875b1fff307e4759dfb85e49e3d5e6fb196f7c/src/coding/libs/maac.h) | `src/coding/libs/maac.h` | John Regan | 0BSD | 上游头文件未修改，仅引入此文件。支持单声道和双声道 AAC-LC；许可证同时打包到 `system/MAACLIC.TXT`。 |
 
 ### 1.2 FreeBSD 设计与规范参考（非第三方源码）
 
@@ -35,6 +35,7 @@ FreeBSD 源代码衍生；这些文件不应作为 FreeBSD 移植代码或 BSD-2
 - **GCC / Clang**：GPLv3 / Apache 2.0 with LLVM Exception。仅作为交叉构建工具，生成的目标代码不具传染性。
 - **NASM**：BSD-2-Clause。
 - **xorriso**：GPLv3。仅用于宿主制作 ISO 镜像，工具源码不进入系统运行时。
+- **FFmpeg**：仅由 Actions 在宿主生成 AAC-LC 测试音频，不进入目标代码或发布镜像。
 
 ## 4. Display timing reference implementations
 

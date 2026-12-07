@@ -120,6 +120,72 @@ int pxe_waitpid(int pid, int* out_status) {
     return (int)_pxe_syscall2(NEKO_SYSCALL_WAITPID, (long)pid, (long)out_status);
 }
 
+_Static_assert(PXE_NET_REQUEST_MAX == NEKO_NET_REQUEST_MAX, "network request ABI");
+_Static_assert(PXE_NET_REPLY_MAX == NEKO_NET_REPLY_MAX, "network reply ABI");
+
+static int net_begin_request(uint32_t op, uint32_t ip, uint16_t port,
+                             int timeout, const void* data, size_t len) {
+    if (timeout < 0 || len > NEKO_NET_REQUEST_MAX || (len && !data)) return -NEKO_EINVAL;
+    neko_net_request_t request = { .operation = op, .ip = ip, .port = port,
+        .timeout_ms = (uint32_t)timeout, .length = (uint32_t)len };
+    if (len) memcpy(request.data, data, len);
+    return (int)_pxe_syscall1(NEKO_SYSCALL_NET_BEGIN, (long)&request);
+}
+
+int pxe_net_poll(int handle, uint32_t* value) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_NET_STATUS, handle, (long)value);
+}
+
+int pxe_net_read(int handle, size_t offset, void* dst, size_t cap) {
+    if (cap > NEKO_NET_READ_MAX) cap = NEKO_NET_READ_MAX;
+    if (!cap) return 0;
+    return (int)_pxe_syscall4(NEKO_SYSCALL_NET_READ, handle, (long)offset, (long)dst, (long)cap);
+}
+
+void pxe_net_close(int handle) {
+    (void)_pxe_syscall1(NEKO_SYSCALL_NET_CLOSE, handle);
+}
+
+static int net_wait_request(int handle, uint32_t* value) {
+    if (handle < 0) return handle;
+    int status;
+    while (!(status = pxe_net_poll(handle, value))) pxe_sleep_ms(10);
+    pxe_net_close(handle);
+    return status == 1 ? 0 : status;
+}
+
+int pxe_net_ping(uint32_t ip, int timeout_ms) {
+    uint32_t value;
+    int rc = net_wait_request(net_begin_request(NEKO_NET_PING, ip, 0, timeout_ms, NULL, 0), &value);
+    return rc < 0 ? rc : (int)value;
+}
+
+int pxe_net_dhcp(void) {
+    uint32_t value;
+    return net_wait_request(net_begin_request(NEKO_NET_DHCP, 0, 0, 4500, NULL, 0), &value);
+}
+
+int pxe_net_resolve_begin(const char* name) {
+    if (!name) return -NEKO_EINVAL;
+    size_t len = 0;
+    while (len <= 254 && name[len]) ++len;
+    if (!len || len > 254) return -NEKO_EINVAL;
+    return net_begin_request(NEKO_NET_RESOLVE, 0, 0, 4500, name, len);
+}
+
+int pxe_net_resolve(const char* name, uint32_t* out_ip) {
+    return net_wait_request(pxe_net_resolve_begin(name), out_ip);
+}
+
+int pxe_net_tcp_probe(uint32_t ip, uint16_t port, int timeout_ms) {
+    uint32_t value;
+    return net_wait_request(net_begin_request(NEKO_NET_TCP_PROBE, ip, port, timeout_ms, NULL, 0), &value);
+}
+
+int pxe_net_exchange_begin(uint32_t ip, uint16_t port, const void* data, size_t len) {
+    return net_begin_request(NEKO_NET_TCP_EXCHANGE, ip, port, 10000, data, len);
+}
+
 void pxe_debug_log(const char* msg) {
     if (!msg) return;
     (void)_pxe_syscall3(NEKO_SYSCALL_WRITE, 1, (long)msg, (long)strlen(msg));

@@ -9,7 +9,8 @@ cd "${ROOT_DIR}"
 TEST_KIND="${1:-}"
 if [ -n "${TEST_KIND}" ] &&
    [ "${TEST_KIND}" != "acpi-uacpi" ] &&
-   [ "${TEST_KIND}" != "acpi-fallback" ]; then
+   [ "${TEST_KIND}" != "acpi-fallback" ] &&
+   [ "${TEST_KIND}" != "net-smoke" ]; then
     echo "Unknown ISO test kind: ${TEST_KIND}" >&2
     exit 2
 fi
@@ -21,7 +22,8 @@ fi
 
 BUILD_ID=$(grep "OS_BUILD" include/version.h | head -1 | cut -d '"' -f 2)
 if [ -z "$BUILD_ID" ]; then
-    BUILD_ID="26A351b"
+    printf '%s\n' 'Missing OS_BUILD in include/version.h' >&2
+    exit 1
 fi
 
 ISO_NAME="pixel-neko-os_${BUILD_ID}.iso"
@@ -69,7 +71,7 @@ cp "${GAME_FILES[@]}" iso_root/GAME/
 cp "${GAME_FILES[@]}" iso_root/payload/GAME/
 
 # Copy modular built-in system applications (*.pxe in APPS\) for Live CD and offline installer payload
-REQUIRED_APPS=(about clock calc notepad cpanel cmd player vplayer viewer files sysinfo cpuz taskmgr install)
+REQUIRED_APPS=(about clock calc notepad cpanel cmd player vplayer browser viewer files sysinfo cpuz taskmgr install)
 for app_name in "${REQUIRED_APPS[@]}"; do
     app_pxe="build/apps/${app_name}.pxe"
     if [ ! -f "${app_pxe}" ]; then
@@ -91,7 +93,11 @@ cp boot/limine/limine-bios-cd.bin iso_root/boot/limine/
 cp boot/limine/limine-uefi-cd.bin iso_root/boot/limine/
 cp boot/limine/BOOTX64.EFI iso_root/EFI/BOOT/BOOTX64.EFI
 
-if [ -n "${TEST_KIND}" ]; then
+if [ "${TEST_KIND}" = "net-smoke" ]; then
+    sed -i 's/^timeout: .*/timeout: 1/; s/mode=live loglevel=debug$/mode=live loglevel=debug net_smoke=1/' \
+        iso_root/boot/limine.conf
+    cp iso_root/boot/limine.conf iso_root/boot/limine/limine.conf
+elif [ -n "${TEST_KIND}" ]; then
     sed -i \
         's/mode=\(live\|install\)/mode=\1 shutdown_test=1/' \
         iso_root/boot/limine.conf
@@ -111,6 +117,10 @@ cp boot/limine/BOOTX64.EFI iso_root/payload/EFI/BOOT/BOOTX64.EFI
 cp boot/limine-installed.conf iso_root/payload/system/limine-installed.conf
 cp LICENSE iso_root/payload/system/LICENSE.TXT
 cp THIRD_PARTY_LICENSES.md iso_root/payload/system/THIRDPARTY.TXT
+for sysdir in iso_root/system iso_root/payload/system; do
+    cp apps/vplayer/third_party/openh264/LICENSE "$sysdir/H264LIC.TXT"
+    cp apps/vplayer/third_party/miniaac/LICENSE "$sysdir/MAACLIC.TXT"
+done
 cp README.md iso_root/payload/system/README.TXT
 if [ -f "system/FONT_CJK.FNT" ]; then
     cp system/FONT_CJK.FNT iso_root/system/FONT_CJK.FNT
@@ -131,7 +141,7 @@ Static system executable: boot/kernel.elf
 Loadable hardware drivers: PDEVICE/*.pdv
 Default games: GAME/*.pxe (puzzle, solitaire, gomoku, aerochess, 2048, minesweeper, othello)
 Persistent desktop: Desktop/*.pnk and Desktop/.desktop-layout
-System PXE applications: APPS/*.pxe (about, clock, calc, notepad, cpanel, player, vplayer, viewer, files, sysinfo, cpuz, taskmgr, install)
+System PXE applications: APPS/*.pxe (about, clock, calc, notepad, cpanel, player, vplayer, browser, viewer, files, sysinfo, cpuz, taskmgr, install)
 UEFI boot executable: EFI/BOOT/BOOTX64.EFI
 BIOS Limine stage 2: boot/limine/limine-bios.sys
 Boot configuration: boot/limine.conf
@@ -144,7 +154,7 @@ Loadable PDV drivers in PDEVICE/:
 - Storage: fdc.pdv
 
 Built-in PXE applications in APPS/:
-- Ring 3: about.pxe, clock.pxe, calc.pxe, notepad.pxe, cpanel.pxe, player.pxe, vplayer.pxe, viewer.pxe, files.pxe
+- Ring 3: about.pxe, clock.pxe, calc.pxe, notepad.pxe, cpanel.pxe, player.pxe, vplayer.pxe, browser.pxe, viewer.pxe, files.pxe
 - Ring 0: sysinfo.pxe, cpuz.pxe, taskmgr.pxe, install.pxe
 
 Default games in GAME/:

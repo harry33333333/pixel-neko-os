@@ -12,6 +12,22 @@ uint64_t pxe_get_ticks(void);
 uint64_t pxe_get_time_ns(void);
 int      pxe_spawn(const char* path, int argc, const char* const* argv);
 int      pxe_waitpid(int pid, int* out_status);
+
+/* IPv4 is encoded as 0xAABBCCDD for AA.BB.CC.DD. Ring 3 only. */
+int      pxe_net_ping(uint32_t ip, int timeout_ms);
+int      pxe_net_dhcp(void);
+int      pxe_net_resolve(const char* name, uint32_t* out_ip);
+int      pxe_net_tcp_probe(uint32_t ip, uint16_t port, int timeout_ms);
+#define PXE_NET_REQUEST_MAX 1024u
+#define PXE_NET_REPLY_MAX   65536u
+/* Start an asynchronous one-shot DNS lookup or TCP exchange; returns a handle or negative errno.
+ * poll: 0 pending, 1 done (value = IP or reply bytes), negative errno for failure.
+ * close releases the result or cancels it. One network job may be active system-wide. */
+int      pxe_net_resolve_begin(const char* name);
+int      pxe_net_exchange_begin(uint32_t ip, uint16_t port, const void* data, size_t len);
+int      pxe_net_poll(int handle, uint32_t* value);
+int      pxe_net_read(int handle, size_t offset, void* dst, size_t cap);
+void     pxe_net_close(int handle);
 void     pxe_debug_log(const char* msg);
 
 int      pxe_get_rtc_time(pxe_rtc_time_t* out);
