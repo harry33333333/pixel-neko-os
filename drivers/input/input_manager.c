@@ -77,6 +77,7 @@ uint64_t input_get_dropped_count(void) {
     return g_dropped_count;
 }
 
+static void input_log_event(const input_event_t* event) __attribute__((unused));
 static void input_log_event(const input_event_t* event) {
     if (!log_is_full_mode() && event->type == INPUT_MOUSE_MOVE &&
         event->dx == 0 && event->dy == 0) {
@@ -115,7 +116,7 @@ void input_emit_key(uint32_t code, bool pressed) {
         .type = pressed ? INPUT_KEY_DOWN : INPUT_KEY_UP,
         .code = code
     };
-    if (input_push_event(&event)) input_log_event(&event);
+    (void)input_push_event(&event);
 }
 
 void input_emit_mouse_move(int32_t dx, int32_t dy,
@@ -127,7 +128,7 @@ void input_emit_mouse_move(int32_t dx, int32_t dy,
         .is_absolute = false,
         .buttons = buttons
     };
-    if (input_push_event(&move)) input_log_event(&move);
+    (void)input_push_event(&move);
 
     if (wheel != 0) {
         input_event_t scroll = {
@@ -135,7 +136,7 @@ void input_emit_mouse_move(int32_t dx, int32_t dy,
             .buttons = buttons,
             .wheel = wheel
         };
-        if (input_push_event(&scroll)) input_log_event(&scroll);
+        (void)input_push_event(&scroll);
     }
 }
 
@@ -151,7 +152,7 @@ void input_emit_mouse_abs(int32_t abs_x, int32_t abs_y,
         .is_absolute = true,
         .buttons = buttons
     };
-    if (input_push_event(&move)) input_log_event(&move);
+    (void)input_push_event(&move);
 
     if (wheel != 0) {
         input_event_t scroll = {
@@ -159,7 +160,7 @@ void input_emit_mouse_abs(int32_t abs_x, int32_t abs_y,
             .buttons = buttons,
             .wheel = wheel
         };
-        if (input_push_event(&scroll)) input_log_event(&scroll);
+        (void)input_push_event(&scroll);
     }
 }
 
@@ -168,5 +169,5 @@ void input_emit_mouse_button(uint32_t buttons) {
         .type = INPUT_MOUSE_BUTTON,
         .buttons = buttons
     };
-    if (input_push_event(&event)) input_log_event(&event);
+    (void)input_push_event(&event);
 }
