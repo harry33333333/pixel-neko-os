@@ -27,7 +27,7 @@ void usb_recursive_unlock(usb_recursive_lock_t* lock) {
 
 void* usb_map_mmio(uint64_t physical, size_t size) {
     if (!physical || !size || g_hhdm.hhdm_offset == 0) return NULL;
-    uint64_t virtual_base = g_hhdm.hhdm_offset + (physical & PAGE_MASK);
+    uint64_t virtual_base = g_hhdm.hhdm_offset + physical;
     uint64_t end = (physical + size + PAGE_SIZE - 1) & PAGE_MASK;
     uint64_t page = physical & PAGE_MASK;
     while (page < end) {

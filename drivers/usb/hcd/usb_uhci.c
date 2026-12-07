@@ -563,6 +563,7 @@ static int uhci_port_reset(usb_hci_t* hci, uint8_t port) {
 static void uhci_poll(usb_hci_t* hci) {
     uhci_controller_t* c = hci->priv;
     if (!c) return;
+    uhci_ensure_running(c, false);
     for (uint8_t port = 1; port <= 2; port++) {
         uint16_t reg = c->io_base + (port == 1 ? 0x10 : 0x12);
         uint32_t bit = 1u << (port - 1);

@@ -3,7 +3,7 @@ name: Build and Release OS ISO
 on:
   push:
     branches: [main, master, 'release/**']
-    tags: ['v26A355c']
+    tags: ['v26A355d']
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -92,7 +92,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v26A355c'
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v26A355d'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -113,7 +113,7 @@ jobs:
           (cd release-assets && sha256sum -c "pixel-neko-os_${VERSION}.iso.sha256")
           gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --latest=false \
             --title "Pixel Neko OS $GITHUB_REF_NAME (Snow Neko)" \
-            --notes-file docs/release-v26A355c.md \
+            --notes-file docs/release-v26A355d.md \
             "release-assets/pixel-neko-os_${VERSION}.iso" \
             "release-assets/pixel-neko-os_${VERSION}.iso.sha256" \
             "release-assets/pixel_neko_source_${VERSION}.zip"

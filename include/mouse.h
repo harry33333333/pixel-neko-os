@@ -14,6 +14,7 @@ typedef struct {
 } mouse_button_event_t;
 
 void mouse_init(void);
+void ps2_poll(void);
 void mouse_handle_byte(uint8_t byte);
 void mouse_get(int* x, int* y, int* buttons);
 int mouse_take_button_event(mouse_button_event_t* event);

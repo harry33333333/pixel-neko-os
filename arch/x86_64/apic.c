@@ -150,6 +150,14 @@ void apic_enable_pci_gsi(uint8_t gsi, uint16_t flags) {
                gsi, 32u + gsi, flags);
 }
 
+void apic_mask_isa_irq(uint8_t irq_line) {
+    if (irq_line >= 16) return;
+    uint32_t gsi = acpi_remap_irq(irq_line);
+    uint16_t flags = acpi_get_irq_flags(irq_line);
+    uint8_t bsp_id = (uint8_t)(g_per_cpus[0].lapic_id & 0xFFu);
+    ioapic_set_entry((uint8_t)gsi, (uint8_t)(32u + irq_line), bsp_id, flags, true);
+}
+
 static void apic_timer_handler(trap_frame_t* frame) {
     (void)frame;
     if (this_cpu_id() == 0) {

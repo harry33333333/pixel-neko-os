@@ -8,6 +8,7 @@
 #include "keyboard.h"
 #include "log.h"
 #include "mm.h"
+#include "mouse.h"
 #include "pmm.h"
 #include "port.h"
 #include "scheduler.h"
@@ -629,6 +630,7 @@ void ui_desktop_poll(void) {
     }
     log_disk_poll();
     timer_update();
+    ps2_poll();
 
     int prev_mx = g_cursor_saved_x;
     int prev_my = g_cursor_saved_y;

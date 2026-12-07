@@ -1,4 +1,5 @@
 #include "mouse.h"
+#include "apic.h"
 #include "keyboard.h"
 #include "input.h"
 #include "device.h"
@@ -25,6 +26,7 @@ static int g_mouse_speed = 2;
 static bool g_mouse_ready = false;
 static bool g_controller_ready = false;
 static bool g_wheel_enabled = false;
+static volatile bool g_ps2_mouse_polling = false;
 static mouse_button_event_t g_legacy_events[32];
 static volatile uint32_t g_legacy_head = 0;
 static volatile uint32_t g_legacy_tail = 0;
@@ -227,7 +229,29 @@ static void irq1_handler(trap_frame_t* frame) {
 
 static void irq12_handler(trap_frame_t* frame) {
     (void)frame;
+    static uint64_t s_last_tick = 0;
+    static uint32_t s_tick_irqs = 0;
+    uint64_t now = apic_get_ticks();
+    if (now != s_last_tick) {
+        s_last_tick = now;
+        s_tick_irqs = 0;
+    }
+    s_tick_irqs++;
     ps2_irq_handler();
+    if (s_tick_irqs >= 128u && !g_ps2_mouse_polling) {
+        apic_mask_isa_irq(12);
+        g_ps2_mouse_polling = true;
+    }
+}
+
+void ps2_poll(void) {
+    if (!g_ps2_mouse_polling) return;
+    uint64_t flags = 0;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    ps2_irq_handler();
+    if (flags & (1ULL << 9)) {
+        __asm__ volatile ("sti" : : : "memory");
+    }
 }
 
 static bool ps2_driver_match(const device_t* device) {
