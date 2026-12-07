@@ -44,6 +44,13 @@ static const pdv_kernel_api_t* g_kapi;
 #define NV_RAMDAC_PLL_SEL_REG  0x0000050CU
 #define NV_RAMDAC_PLL_B_REG    0x00000578U
 #define NV_RAMDAC_GENERAL_REG  0x00000600U
+#define NV_RAMDAC_GENERAL_PIXMIX    (3U << 4)
+#define NV_RAMDAC_GENERAL_VGA_SEL   (1U << 8)
+#define NV_RAMDAC_GENERAL_RGB565    (1U << 12)
+#define NV_RAMDAC_GENERAL_BPC_8     (1U << 20)
+#define NV_RAMDAC_GENERAL_PIPE_MASK (3U << 28)
+#define NV_RAMDAC_GENERAL_PIPE_LONG (2U << 28)
+#define NV_RAMDAC_630_REG      0x00000630U
 
 static const unsigned char g_nv_crtc_state_regs[] = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09,
@@ -623,6 +630,18 @@ static void nvidia_load_linear_palette(void) {
               nvidia_ramdac_read(NV_RAMDAC_GENERAL_REG), r255, g255, b255);
 }
 
+static void nvidia_nv43_program_color(int rgb565) {
+    unsigned int gen = nvidia_ramdac_read(NV_RAMDAC_GENERAL_REG);
+    gen &= ~(NV_RAMDAC_GENERAL_PIPE_MASK | NV_RAMDAC_GENERAL_RGB565);
+    gen |= NV_RAMDAC_GENERAL_PIXMIX | NV_RAMDAC_GENERAL_VGA_SEL |
+           NV_RAMDAC_GENERAL_BPC_8 | NV_RAMDAC_GENERAL_PIPE_LONG;
+    if (rgb565) gen |= NV_RAMDAC_GENERAL_RGB565;
+    nvidia_ramdac_write(NV_RAMDAC_GENERAL_REG, gen);
+    /* As in Nouveau's legacy display init, disable the green/test mode. */
+    nvidia_ramdac_write(NV_RAMDAC_630_REG, 0U);
+    nvidia_load_linear_palette();
+}
+
 static int nvidia_calc_vpll(uint32_t target_khz, uint32_t ref_khz,
                             uint32_t* out_pll) {
     if (!target_khz || !ref_khz || !out_pll || target_khz > 400000U) {
@@ -827,18 +846,22 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     unsigned int repaint0 = (((unsigned int)pitch / 8U) & 0x700U) >> 3;
     unsigned int repaint1 = w < 1280 ? 0x04U : 0x00U;
     unsigned int pixel_mode = pixel_depth > 2U ? 3U : pixel_depth;
+    int nv43 = g_pci->device == PCI_DEV_6600LE_NV43_B;
 
     nv_vga_write(0x19, (unsigned char)repaint0);
     nv_vga_write(0x1a, (unsigned char)repaint1);
-    nv_vga_write(0x1b, 128U);
+    /* NV43 display FIFO: 2 KiB, 512-byte burst, low watermark
+     * (2048 - 512) / 8. CR47 bit 0 extends the watermark in CR20. */
+    nv_vga_write(0x1b, nv43 ? 0x04U : 128U);
     nv_vga_write(0x1c, (unsigned char)(nv_vga_read(0x1c) & ~0x20U));
-    nv_vga_write(0x20, (unsigned char)0x80U);
+    nv_vga_write(0x20, nv43 ? 0xC0U : 0x80U);
     nv_vga_write(0x25, (unsigned char)screen_value);
-    nv_vga_write(0x28, (unsigned char)((nv_vga_read(0x28) & 0x80U) | pixel_mode));
+    nv_vga_write(0x28, (unsigned char)((nv_vga_read(0x28) &
+                                       (nv43 ? 0xFCU : 0x80U)) | pixel_mode));
     nv_vga_write(0x2d, (unsigned char)horiz_value);
     nv_vga_write(0x39, 0xFFU);
     nv_vga_write(0x41, (unsigned char)extra_value);
-    nv_vga_write(0x47, 0x04U);
+    nv_vga_write(0x47, nv43 ? (unsigned char)(nv_vga_read(0x47) & ~1U) : 0x04U);
     nv_vga_write(0x11, (unsigned char)((vert_end & 0x0F) | 0xA0U));
 
     nvidia_pcrtc_write(NV_CRTC_PITCH_REG, (unsigned int)pitch);
@@ -893,12 +916,14 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         nvidia_ramdac0_write(NV_RAMDAC_PLL_B_REG, 0x80000401U);
         nvidia_ramdac0_write(0x0000057CU, 0x80000401U);
     }
-    unsigned int general = bpp == 16 ? 0x00101130U : 0x00100130U;
-    unsigned int new_gen = g_is_nv4x ? ((old_gen & ~0x00101130U) | general) : general;
-    nvidia_ramdac_write(NV_RAMDAC_GENERAL_REG, new_gen);
-    klog_info("[NV  ] RAMDAC pre 404=0x%08x 608=0x%08x gen=0x%08x->0x%08x",
-              old_404, old_608, old_gen, new_gen);
-    nvidia_load_linear_palette();
+    if (!nv43) {
+        unsigned int general = bpp == 16 ? 0x00101130U : 0x00100130U;
+        unsigned int new_gen = g_is_nv4x ? ((old_gen & ~0x00101130U) | general) : general;
+        nvidia_ramdac_write(NV_RAMDAC_GENERAL_REG, new_gen);
+        klog_info("[NV  ] RAMDAC pre 404=0x%08x 608=0x%08x gen=0x%08x->0x%08x",
+                  old_404, old_608, old_gen, new_gen);
+        nvidia_load_linear_palette();
+    }
     nvidia_write_graphics(0, 0x00U);
     nvidia_write_graphics(1, 0x00U);
     nvidia_write_graphics(2, 0x00U);
@@ -925,6 +950,7 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     unsigned char read_h_high = nv_vga_read(0x2d);
     unsigned char read_pitch = nv_vga_read(0x13);
     unsigned char read_pixel = nv_vga_read(0x28);
+    if (nv43) read_pixel &= 0x03U;
     klog_info("[NV  ] CRTC readback h_total=0x%02x(expect 0x%02x) "
               "h_high=0x%02x(expect 0x%02x) pitch=0x%02x(expect 0x%02x) "
               "pixel=0x%02x(expect 0x%02x)",
@@ -945,6 +971,10 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     if (read_pitch != (unsigned char)(pitch / 8) ||
         read_pixel != (unsigned char)pixel_mode) {
         klog_info("[NV  ] CRTC advisory mismatch ignored (pitch/pixel)");
+    }
+    if (nv43) {
+        /* Leave the firmware/previous LUT intact if the modeset rolled back. */
+        nvidia_nv43_program_color(bpp == 16);
     }
 
     pdv_fb_surface_t new_surface = surface;
@@ -1381,6 +1411,12 @@ static int nvidia_g7x_probe(void) {
             }
         } else if (g_bar1 && nvidia_framebuffer_in_bar(
                           surf.framebuffer_phys, bar_size)) {
+            /* The core can keep the VBE mode without calling set_mode_ex().
+             * Initialize true color on the boot head without changing its timing. */
+            if (dev->device == PCI_DEV_6600LE_NV43_B &&
+                (surf.bpp == 16 || surf.bpp == 24 || surf.bpp == 32)) {
+                nvidia_nv43_program_color(surf.bpp == 16 && surf.green_mask_size == 6);
+            }
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready (BAR1)"
                                  : "G7x CRTC/VPLL hardware modeset ready (BAR1)";
         } else {
