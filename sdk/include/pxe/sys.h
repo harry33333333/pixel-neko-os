@@ -21,7 +21,8 @@ int      pxe_net_tcp_probe(uint32_t ip, uint16_t port, int timeout_ms);
 #define PXE_NET_REQUEST_MAX 1024u
 #define PXE_NET_REPLY_MAX   65536u
 /* Start an asynchronous one-shot DNS lookup or TCP exchange; returns a handle or negative errno.
- * poll: 0 pending, 1 done (value = IP or reply bytes), negative errno for failure.
+ * poll: 0 pending, 1 done, negative errno for failure. While pending, value is
+ * readable reply bytes for TCP (0 for DNS). On success, it is the reply size or IP.
  * close releases the result or cancels it. One network job may be active system-wide. */
 int      pxe_net_resolve_begin(const char* name);
 int      pxe_net_exchange_begin(uint32_t ip, uint16_t port, const void* data, size_t len);

@@ -55,6 +55,7 @@ void net_tcp_start(uint64_t now);
 void net_tcp_tick(uint64_t now);
 void net_tcp_input(uint32_t src, uint32_t dst, const void* packet, size_t len);
 void net_tcp_reset(void);
+size_t net_tcp_received(void);
 size_t net_tcp_read(size_t offset, void* dst, size_t cap);
 
 #endif

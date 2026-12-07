@@ -179,7 +179,8 @@ int net_begin(uint64_t owner, const neko_net_request_t* req) {
 int net_status(uint64_t owner, uint32_t handle, uint32_t* value) {
     uint64_t flags = spin_lock_irqsave(&net_lock);
     int rc = same_job(owner, handle) ? net_job.status : -NEKO_ENOENT;
-    if (rc == 1) *value = net_job.value;
+    if (rc >= 0) *value = net_job.request.operation == NEKO_NET_TCP_EXCHANGE
+        ? (uint32_t)net_tcp_received() : net_job.value;
     spin_unlock_irqrestore(&net_lock, flags);
     return rc;
 }
@@ -187,7 +188,7 @@ int net_status(uint64_t owner, uint32_t handle, uint32_t* value) {
 int net_read(uint64_t owner, uint32_t handle, size_t offset, void* dst, size_t cap) {
     uint64_t flags = spin_lock_irqsave(&net_lock);
     int rc = -NEKO_ENOENT;
-    if (same_job(owner, handle) && net_job.status == 1 &&
+    if (same_job(owner, handle) && net_job.status >= 0 &&
         net_job.request.operation == NEKO_NET_TCP_EXCHANGE) {
         rc = (int)net_tcp_read(offset, dst, cap);
     }

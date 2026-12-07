@@ -31,7 +31,7 @@ jobs:
       - name: Install cloud build and QEMU tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg
+          sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg tcpdump
       - name: Verify browser parsers
         run: |
           gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-builtin -fvisibility=hidden -no-pie \
@@ -78,6 +78,7 @@ jobs:
           path: |
             make.log
             qemu-network-*.log
+            qemu-network-*.pcap
           if-no-files-found: ignore
       - name: Upload tested release assets
         uses: actions/upload-artifact@v4

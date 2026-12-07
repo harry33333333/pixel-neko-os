@@ -24,10 +24,10 @@ typedef struct {
     char location[WEB_URL_CAP];
 } web_response_t;
 
-enum { WEB_OK, WEB_INVALID, WEB_UNSUPPORTED, WEB_REDIRECT };
+enum { WEB_OK, WEB_INVALID, WEB_UNSUPPORTED, WEB_REDIRECT, WEB_INCOMPLETE };
 int web_url_parse(const char* address, web_url_t* out);
 int web_follow(const web_url_t* current, const char* ref, char out[WEB_URL_CAP]);
-int web_http_parse(char* buffer, size_t size, web_response_t* out);
+int web_http_parse(char* buffer, size_t size, int closed, web_response_t* out);
 
 #define WEB_STYLE_HEADING 1u
 #define WEB_STYLE_MONO 2u

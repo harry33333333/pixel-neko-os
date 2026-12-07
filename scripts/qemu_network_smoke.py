@@ -38,6 +38,7 @@ class Handler(BaseHTTPRequestHandler):
 def run(iso, nic):
     logfile = Path(f"qemu-network-{nic}-serial.log")
     console = Path(f"qemu-network-{nic}-console.log")
+    capture = Path(f"qemu-network-{nic}.pcap")
     logfile.write_bytes(b"")
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.request_seen = threading.Event()
@@ -50,6 +51,7 @@ def run(iso, nic):
                 "-boot", "order=d", "-cdrom", str(iso), "-serial", f"file:{logfile}",
                 "-netdev", f"user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:8080-tcp:127.0.0.1:{server.server_port}",
                 "-device", f"{nic},netdev=n0",
+                "-object", f"filter-dump,id=trace,netdev=n0,file={capture}",
             ]
             with console.open("wb") as stderr, subprocess.Popen(args, stdout=stderr, stderr=stderr) as qemu:
                 try:
@@ -69,6 +71,14 @@ def run(iso, nic):
         finally:
             server.shutdown()
             thread.join()
+    if capture.is_file():
+        try:
+            packets = subprocess.run(['tcpdump', '-nn', '-r', str(capture)], capture_output=True,
+                                     text=True, timeout=5, check=False).stdout.splitlines()
+            print('Packet capture:')
+            print(*packets[:8], '...', *packets[-20:], sep=chr(10))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     raise RuntimeError(f"{nic} did not render the fixture\n{console.read_text(errors='replace')}\n"
                        f"{logfile.read_text(errors='replace')[-10000:]}")
 

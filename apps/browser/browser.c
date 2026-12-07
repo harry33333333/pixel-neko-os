@@ -37,7 +37,7 @@ struct browser {
     web_page_t page;
     char wire[PXE_NET_REPLY_MAX];
     const char* body;
-    size_t length;
+    size_t length, received;
     int html;
 };
 
@@ -88,6 +88,10 @@ static void cancel(void) {
 }
 
 static void failure(int rc) {
+    char diagnostic[96];
+    snprintf(diagnostic, sizeof(diagnostic), "[BROWSE] Network request failed: %d (%u bytes)",
+             rc, (unsigned)b.received);
+    pxe_debug_log(diagnostic);
     cancel();
     switch (rc) {
         case -11: message("Network is busy. Try again after DHCP or the current request finishes."); break;
@@ -107,6 +111,7 @@ static void open_connection(uint32_t ip) {
         "Accept: text/html, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         b.url.target, authority);
     if (n <= 0 || (size_t)n >= sizeof(request)) { message("The URL is too long."); return; }
+    b.received = 0;
     b.handle = pxe_net_exchange_begin(ip, b.url.port, request, (size_t)n);
     if (b.handle < 0) { failure(b.handle); return; }
     b.phase = 2;
@@ -158,18 +163,22 @@ static void go_history(int delta) {
 static void network_tick(void) {
     uint32_t result;
     int rc = pxe_net_poll(b.handle, &result);
-    if (rc == 0) return;
-    if (rc != 1) { failure(rc); return; }
-    if (b.phase == 1) { cancel(); open_connection(result); return; }
-    if (result > sizeof(b.wire)) { failure(-28); return; }
-    for (size_t offset = 0; offset < result;) {
-        int n = pxe_net_read(b.handle, offset, b.wire + offset, result - offset);
-        if (n <= 0) { failure(n); return; }
-        offset += (size_t)n;
+    if (rc < 0) { failure(rc); return; }
+    if (b.phase == 1) {
+        if (rc == 1) { cancel(); open_connection(result); }
+        return;
     }
-    cancel();
+    if (result > sizeof(b.wire)) { failure(-28); return; }
+    if (!rc && result == b.received) return;
+    for (; b.received < result;) {
+        int n = pxe_net_read(b.handle, b.received, b.wire + b.received, result - b.received);
+        if (n <= 0) { failure(n); return; }
+        b.received += (size_t)n;
+    }
     web_response_t response;
-    rc = web_http_parse(b.wire, result, &response);
+    rc = web_http_parse(b.wire, b.received, rc == 1, &response);
+    if (rc == WEB_INCOMPLETE) return;
+    cancel();
     if (rc == WEB_REDIRECT) {
         char dest[WEB_URL_CAP];
         if (++b.redirects > 5) message("Too many HTTP redirects.");
@@ -178,6 +187,7 @@ static void network_tick(void) {
     } else if (rc == WEB_UNSUPPORTED) {
         message("Only uncompressed HTML and plain text can be displayed.");
     } else if (rc != WEB_OK) {
+        pxe_debug_log("[BROWSE] Invalid or incomplete HTTP response");
         message("The server returned an invalid or incomplete HTTP response.");
     } else {
         char status[80];
