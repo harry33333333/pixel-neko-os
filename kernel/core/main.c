@@ -762,20 +762,10 @@ void kmain(void) {
     bus_register("root", BUS_TYPE_ROOT);
     pci_scan_all();
 
-    // 16. P4a.3: Initialize the unified input queue and PS/2 fallback devices
-    boot_progress_notify("Pixel Neko OS :: [16/23] Probing PS/2 & Input Devices...");
+    // 16. P4b: Probe the full USB host-controller matrix and release BIOS/SMM legacy ownership
+    // before initializing PS/2, so USB legacy handoff cannot reset the 8042 controller state.
+    boot_progress_notify("Pixel Neko OS :: [16/23] Initializing USB Controllers...");
     input_manager_init();
-    ps2_input_init();
-    int bound_drivers = driver_probe_all();
-    device_tree_dump();
-    log_printf("[P4A] PCI backend=%s, device(s)=%d, input drivers bound=%d.\n",
-               pci_get_backend_name(), pci_get_device_count(), bound_drivers);
-
-    /* Bring up the built-in e1000 NIC and the lightweight IPv4 stack. */
-    net_init();
-
-    // 17. P4b: Probe the full USB host-controller matrix and enumerate devices
-    boot_progress_notify("Pixel Neko OS :: [17/23] Initializing USB Controllers...");
     blkdev_init();
     boot_screen_tick();
     usb_init();
@@ -788,6 +778,17 @@ void kmain(void) {
                usb_get_hci_count(), usb_get_device_count(),
                usb_host_controller_summary(),
                usb_hid_keyboard_count(), usb_hid_mouse_count());
+
+    // 17. P4a.3: Probe PS/2 fallback devices after USB legacy handoff completes
+    boot_progress_notify("Pixel Neko OS :: [17/23] Probing PS/2 & Input Devices...");
+    ps2_input_init();
+    int bound_drivers = driver_probe_all();
+    device_tree_dump();
+    log_printf("[P4A] PCI backend=%s, device(s)=%d, input drivers bound=%d.\n",
+               pci_get_backend_name(), pci_get_device_count(), bound_drivers);
+
+    /* Bring up the built-in e1000 NIC and the lightweight IPv4 stack. */
+    net_init();
 
     boot_progress_notify("Pixel Neko OS :: [18/23] Probing Storage & Volumes...");
     storage_init();

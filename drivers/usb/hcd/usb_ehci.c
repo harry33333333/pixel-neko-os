@@ -458,7 +458,7 @@ static int ehci_port_reset(usb_hci_t* hci, uint8_t port) {
                       value & EHCI_PORT_RWC);
     usb_delay_ms(50);
     value = ehci_reg_read(c, reg);
-    ehci_write_portsc(c, reg, value & ~EHCI_PORT_RESET,
+    ehci_write_portsc(c, reg, (value & ~EHCI_PORT_RESET) | EHCI_PORT_POWER,
                       value & EHCI_PORT_RWC);
     for (int i = 0; i < 100; i++) {
         value = ehci_reg_read(c, reg);
@@ -467,7 +467,7 @@ static int ehci_port_reset(usb_hci_t* hci, uint8_t port) {
     }
     usb_delay_ms(20);
     value = ehci_reg_read(c, reg);
-    ehci_write_portsc(c, reg, value, value & EHCI_PORT_RWC);
+    ehci_write_portsc(c, reg, value | EHCI_PORT_POWER, value & EHCI_PORT_RWC);
     return (value & EHCI_PORT_ENABLED) ? USB_SPEED_HIGH : USB_SPEED_UNKNOWN;
 }
 
@@ -478,12 +478,21 @@ static void ehci_poll(usb_hci_t* hci) {
         uint32_t reg = c->operational + 0x44 + 4u * (port - 1);
         uint32_t bit = 1u << (port - 1);
         uint32_t value = ehci_reg_read(c, reg);
+        if (value & EHCI_PORT_OWNER) {
+            /* Port owned by physical companion controller (UHCI/OHCI); never write PORTSC */
+            if (c->ports_seen & bit) {
+                usb_disconnect_port(hci, port);
+                c->ports_seen &= ~bit;
+            }
+            c->retry_tick[port - 1] = 0;
+            continue;
+        }
         if (value & EHCI_PORT_RWC) {
-            ehci_write_portsc(c, reg, value, value & EHCI_PORT_RWC);
+            ehci_write_portsc(c, reg, value | EHCI_PORT_POWER, value & EHCI_PORT_RWC);
         }
         bool connected = (value & EHCI_PORT_CONNECT) != 0;
-        if (!connected || (value & EHCI_PORT_OWNER)) {
-            if ((c->ports_seen & bit) && !connected) {
+        if (!connected) {
+            if (c->ports_seen & bit) {
                 usb_disconnect_port(hci, port);
                 c->ports_seen &= ~bit;
             }

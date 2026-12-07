@@ -150,12 +150,20 @@ void apic_enable_pci_gsi(uint8_t gsi, uint16_t flags) {
                gsi, 32u + gsi, flags);
 }
 
-void apic_mask_isa_irq(uint8_t irq_line) {
+static void apic_set_isa_irq_masked(uint8_t irq_line, bool masked) {
     if (irq_line >= 16) return;
     uint32_t gsi = acpi_remap_irq(irq_line);
     uint16_t flags = acpi_get_irq_flags(irq_line);
     uint8_t bsp_id = (uint8_t)(g_per_cpus[0].lapic_id & 0xFFu);
-    ioapic_set_entry((uint8_t)gsi, (uint8_t)(32u + irq_line), bsp_id, flags, true);
+    ioapic_set_entry((uint8_t)gsi, (uint8_t)(32u + irq_line), bsp_id, flags, masked);
+}
+
+void apic_mask_isa_irq(uint8_t irq_line) {
+    apic_set_isa_irq_masked(irq_line, true);
+}
+
+void apic_unmask_isa_irq(uint8_t irq_line) {
+    apic_set_isa_irq_masked(irq_line, false);
 }
 
 static void apic_timer_handler(trap_frame_t* frame) {
@@ -329,13 +337,13 @@ void apic_init(void) {
 
     uint32_t kbd_gsi = acpi_remap_irq(1);
     uint16_t kbd_flags = acpi_get_irq_flags(1);
-    ioapic_set_entry((uint8_t)kbd_gsi, 33, bsp_id, kbd_flags, false);
-    log_printf("[APIC] Routed IRQ 1 (Keyboard) to GSI %u, Vector 33\n", kbd_gsi);
+    ioapic_set_entry((uint8_t)kbd_gsi, 33, bsp_id, kbd_flags, true);
+    log_printf("[APIC] Routed IRQ 1 (Keyboard) to GSI %u, Vector 33 (masked until PS/2 ready)\n", kbd_gsi);
 
     uint32_t mouse_gsi = acpi_remap_irq(12);
     uint16_t mouse_flags = acpi_get_irq_flags(12);
-    ioapic_set_entry((uint8_t)mouse_gsi, 44, bsp_id, mouse_flags, false);
-    log_printf("[APIC] Routed IRQ 12 (Mouse) to GSI %u, Vector 44\n", mouse_gsi);
+    ioapic_set_entry((uint8_t)mouse_gsi, 44, bsp_id, mouse_flags, true);
+    log_printf("[APIC] Routed IRQ 12 (Mouse) to GSI %u, Vector 44 (masked until PS/2 ready)\n", mouse_gsi);
 
     acpi_set_apic_mode();
     log_printf("[APIC] Modern Interrupt Subsystem (LAPIC/IOAPIC) initialized successfully.\n");

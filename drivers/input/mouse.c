@@ -19,6 +19,7 @@ extern int screen_h;
 static uint8_t g_packet[4];
 static uint32_t g_packet_index = 0;
 static uint32_t g_packet_size = 3;
+static uint32_t g_sync_fail_count = 0;
 static int g_mouse_x = 0;
 static int g_mouse_y = 0;
 static uint32_t g_buttons = 0;
@@ -122,8 +123,10 @@ void mouse_init(void) {
     g_mouse_y = (int)g_main_surface.height / 2;
     g_packet_index = 0;
     g_packet_size = 3;
+    g_sync_fail_count = 0;
     g_buttons = 0;
     g_wheel_enabled = false;
+    g_ps2_mouse_polling = false;
     g_mouse_speed = 2;
 
     ps2_drain();
@@ -173,12 +176,21 @@ void mouse_init(void) {
 void mouse_handle_byte(uint8_t byte) {
     if (g_packet_index == 0 && ((byte & 0x08u) == 0 ||
                                 (byte & 0xC0u) != 0)) {
+        g_sync_fail_count++;
+        if (g_wheel_enabled && g_sync_fail_count >= 8u) {
+            /* Fall back to standard 3-byte PS/2 packets if firmware/SMM reset IntelliMouse mode */
+            g_wheel_enabled = false;
+            g_packet_size = 3;
+            g_packet_index = 0;
+            g_sync_fail_count = 0;
+        }
         return;
     }
 
     g_packet[g_packet_index++] = byte;
     if (g_packet_index < g_packet_size) return;
     g_packet_index = 0;
+    g_sync_fail_count = 0;
 
     uint32_t old_buttons = g_buttons;
     g_buttons = g_packet[0] & 0x07u;
@@ -227,6 +239,19 @@ static void irq1_handler(trap_frame_t* frame) {
     ps2_irq_handler();
 }
 
+static void ps2_disable_aux_irq(void) {
+    ps2_drain();
+    uint8_t config = 0;
+    if (ps2_command(0x20) && ps2_read_data(&config)) {
+        uint8_t updated = (uint8_t)(config & ~0x02u);
+        if (ps2_command(0x60)) {
+            (void)ps2_write_data(updated);
+        }
+    }
+    ps2_drain();
+    g_packet_index = 0;
+}
+
 static void irq12_handler(trap_frame_t* frame) {
     (void)frame;
     static uint64_t s_last_tick = 0;
@@ -240,6 +265,7 @@ static void irq12_handler(trap_frame_t* frame) {
     ps2_irq_handler();
     if (s_tick_irqs >= 128u && !g_ps2_mouse_polling) {
         apic_mask_isa_irq(12);
+        ps2_disable_aux_irq();
         g_ps2_mouse_polling = true;
     }
 }
@@ -261,11 +287,17 @@ static bool ps2_driver_match(const device_t* device) {
 static int ps2_driver_probe(device_t* device) {
     (void)device;
     mouse_init();
+    ps2_drain();
+    g_packet_index = 0;
     if (!g_mouse_ready && !g_controller_ready) {
         log_printf("[PS2 ] Running in conservative firmware-emulation mode.\n");
     }
     irq_install_handler(1, irq1_handler);
     irq_install_handler(12, irq12_handler);
+    apic_unmask_isa_irq(1);
+    if (!g_ps2_mouse_polling) {
+        apic_unmask_isa_irq(12);
+    }
     return 0;
 }
 

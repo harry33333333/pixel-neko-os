@@ -14,13 +14,16 @@
 #define UHCI_CMD_RUN      0x0001
 #define UHCI_CMD_RESET    0x0002
 #define UHCI_CMD_GRESET   0x0004
+#define UHCI_CMD_CF       0x0040
 #define UHCI_CMD_MAXPACK  0x0080
+#define UHCI_CMD_ACTIVE   (UHCI_CMD_RUN | UHCI_CMD_CF | UHCI_CMD_MAXPACK)
 #define UHCI_STS_HALTED   0x0020
 
 #define UHCI_PORT_CONNECT  0x0001
 #define UHCI_PORT_CONN_CHG 0x0002
 #define UHCI_PORT_ENABLED  0x0004
 #define UHCI_PORT_EN_CHG   0x0008
+#define UHCI_PORT_RESUME   0x0040
 #define UHCI_PORT_LOW      0x0100
 #define UHCI_PORT_RESET    0x0200
 #define UHCI_PORT_SUSPEND  0x1000
@@ -78,6 +81,7 @@ typedef struct {
     uhci_dma_t* mem;
     uint32_t ports_seen;
     uint64_t retry_tick[2];
+    uint64_t last_diag_tick;
 } uhci_controller_t;
 
 static uhci_controller_t g_uhci[UHCI_MAX_CONTROLLERS];
@@ -112,36 +116,47 @@ static bool uhci_stop(uhci_controller_t* c, uint16_t* saved_command) {
     return true;
 }
 
+static void uhci_diag_log(uhci_controller_t* c, const char* msg,
+                          uint8_t port, uint16_t cmd, uint16_t sts,
+                          uint16_t portsc) {
+    uint64_t now = apic_get_ticks() + 1u;
+    if (c->last_diag_tick != 0 && (now - c->last_diag_tick) < 100u) return;
+    c->last_diag_tick = now;
+    if (port) {
+        log_printf("[UHCI] %s port=%u io=0x%04x cmd=0x%04x sts=0x%04x portsc=0x%04x\n",
+                   msg, port, c->io_base, cmd, sts, portsc);
+    } else {
+        log_printf("[UHCI] %s io=0x%04x cmd=0x%04x sts=0x%04x p1=0x%04x p2=0x%04x\n",
+                   msg, c->io_base, cmd, sts,
+                   inw(c->io_base + 0x10), inw(c->io_base + 0x12));
+    }
+}
+
 static void uhci_rebuild(uhci_controller_t* c) {
-    uint16_t command = 0;
-    bool was_running = uhci_stop(c, &command);
-    uhci_qh_t* first = NULL;
-    uhci_qh_t* previous = NULL;
+    /*
+     * Hot-update the QH schedule without stopping UHCI_CMD_RUN: stopping the
+     * host controller halts 1ms SOF/Keep-Alive generation and causes Low-Speed
+     * devices to enter USB Suspend after 3ms.
+     */
+    uhci_qh_t* slots[UHCI_MAX_INTR_SLOTS];
+    int count = 0;
     for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
-        uhci_intr_t* slot = &c->mem->interrupts[i];
-        if (!slot->used) continue;
-        slot->qh.head = 1;
-        if (previous) previous->head = uhci_link_qh(c, &slot->qh);
-        else first = &slot->qh;
-        previous = &slot->qh;
+        if (c->mem->interrupts[i].used) {
+            slots[count++] = &c->mem->interrupts[i].qh;
+        }
     }
     /* UHCI 1.1 schedule order: Periodic Interrupt QHs -> Async Control/Bulk QH */
     c->mem->control_qh.head = 1;
-    if (previous) {
-        previous->head = uhci_link_qh(c, &c->mem->control_qh);
-    } else {
-        first = &c->mem->control_qh;
-    }
-    uint32_t root_link = uhci_link_qh(c, first);
-    for (int i = 0; i < 1024; i++) {
-        c->mem->frame_list[i] = root_link;
+    uint32_t next_link = uhci_link_qh(c, &c->mem->control_qh);
+    for (int i = count - 1; i >= 0; i--) {
+        slots[i]->head = next_link;
+        next_link = uhci_link_qh(c, slots[i]);
     }
     dma_sync_for_device(&c->dma);
-    if (was_running) {
-        uint16_t sts = inw(c->io_base + 0x02);
-        if (sts & 0x003Eu) outw(c->io_base + 0x02, (uint16_t)(sts & 0x003Eu));
-        outw(c->io_base, (uint16_t)((command & ~0x0018u) | UHCI_CMD_RUN | UHCI_CMD_MAXPACK));
+    for (int i = 0; i < 1024; i++) {
+        c->mem->frame_list[i] = next_link;
     }
+    dma_sync_for_device(&c->dma);
 }
 
 static void uhci_ensure_running(uhci_controller_t* c, bool force_kick) {
@@ -151,15 +166,18 @@ static void uhci_ensure_running(uhci_controller_t* c, bool force_kick) {
     }
     uint16_t cmd = inw(c->io_base);
     if (force_kick || (sts & UHCI_STS_HALTED) || !(cmd & UHCI_CMD_RUN)) {
+        uhci_diag_log(c, force_kick ? "kick" : "halted/stopped recover",
+                      0, cmd, sts, 0);
         uint16_t saved = 0;
         (void)uhci_stop(c, &saved);
         outw(c->io_base + 0x02, 0x003Eu);
         outl(c->io_base + 0x08, uhci_phys(c, c->mem->frame_list));
         outw(c->io_base + 0x06, (uint16_t)(inw(c->io_base + 0x06) & 0x03FFu));
         dma_sync_for_device(&c->dma);
-        outw(c->io_base, UHCI_CMD_RUN | UHCI_CMD_MAXPACK);
-    } else if ((cmd & 0x0018u) || !(cmd & UHCI_CMD_MAXPACK)) {
-        outw(c->io_base, (uint16_t)((cmd & ~0x0018u) | UHCI_CMD_RUN | UHCI_CMD_MAXPACK));
+        outw(c->io_base, UHCI_CMD_ACTIVE);
+    } else if ((cmd & 0x0018u) || (cmd & UHCI_CMD_ACTIVE) != UHCI_CMD_ACTIVE) {
+        uhci_diag_log(c, "normalize USBCMD", 0, cmd, sts, 0);
+        outw(c->io_base, (uint16_t)((cmd & ~0x0018u) | UHCI_CMD_ACTIVE));
     }
 }
 
@@ -183,12 +201,10 @@ static void uhci_release_intr_slot(uhci_controller_t* controller,
                                    uhci_intr_t* slot) {
     if (!controller || !slot || !slot->used) return;
     if (slot->endpoint) slot->endpoint->hcd_priv = NULL;
-    uint16_t command = 0;
-    bool was_running = uhci_stop(controller, &command);
-    memset(slot, 0, sizeof(*slot));
-    dma_sync_for_device(&controller->dma);
+    slot->used = false;
     uhci_rebuild(controller);
-    if (was_running) outw(controller->io_base, (uint16_t)(command | UHCI_CMD_RUN));
+    usb_delay_ms(2);
+    memset(slot, 0, sizeof(*slot));
     dma_sync_for_device(&controller->dma);
 }
 
@@ -511,22 +527,31 @@ static int uhci_bulk(usb_hci_t* hci, usb_device_t* device,
 static void uhci_device_release(usb_hci_t* hci, usb_device_t* device) {
     uhci_controller_t* c = hci->priv;
     if (!c || !device) return;
-    uint16_t command = 0;
-    bool was_running = uhci_stop(c, &command);
+    bool cleared[UHCI_MAX_INTR_SLOTS];
+    bool any = false;
     for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
+        cleared[i] = false;
         if (c->mem->interrupts[i].used &&
             c->mem->interrupts[i].device == device) {
             if (c->mem->interrupts[i].endpoint) {
                 c->mem->interrupts[i].endpoint->hcd_priv = NULL;
             }
-            memset(&c->mem->interrupts[i], 0,
-                   sizeof(c->mem->interrupts[i]));
+            c->mem->interrupts[i].used = false;
+            cleared[i] = true;
+            any = true;
         }
     }
-    dma_sync_for_device(&c->dma);
     uhci_rebuild(c);
-    if (was_running) outw(c->io_base, (uint16_t)(command | UHCI_CMD_RUN));
-    dma_sync_for_device(&c->dma);
+    if (any) {
+        usb_delay_ms(2);
+        for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
+            if (cleared[i]) {
+                memset(&c->mem->interrupts[i], 0,
+                       sizeof(c->mem->interrupts[i]));
+            }
+        }
+        dma_sync_for_device(&c->dma);
+    }
 }
 
 static int uhci_port_reset(usb_hci_t* hci, uint8_t port) {
@@ -569,7 +594,8 @@ static void uhci_poll(usb_hci_t* hci) {
         uint32_t bit = 1u << (port - 1);
         uint16_t status = inw(reg);
         if (status & UHCI_PORT_CHANGES) {
-            outw(reg, (uint16_t)((status & ~UHCI_PORT_SUSPEND) | UHCI_PORT_CHANGES));
+            outw(reg, status);
+            status = inw(reg);
         }
         if (!(status & UHCI_PORT_CONNECT)) {
             if (c->ports_seen & bit) {
@@ -579,7 +605,32 @@ static void uhci_poll(usb_hci_t* hci) {
             c->retry_tick[port - 1] = 0;
             continue;
         }
-        if (c->ports_seen & bit) continue;
+        if (c->ports_seen & bit) {
+            if (status & UHCI_PORT_SUSPEND) {
+                uhci_diag_log(c, "port suspended", port,
+                              inw(c->io_base), inw(c->io_base + 0x02), status);
+                /* Force exit suspend: drive Resume for 20ms then clear Resume/Suspend */
+                outw(reg, (uint16_t)((status & ~UHCI_PORT_CHANGES) | UHCI_PORT_RESUME));
+                usb_delay_ms(20);
+                outw(reg, (uint16_t)((status & ~(UHCI_PORT_SUSPEND | UHCI_PORT_RESUME | UHCI_PORT_CHANGES)) | UHCI_PORT_ENABLED));
+                usb_delay_ms(2);
+                if (!(inw(reg) & UHCI_PORT_ENABLED)) {
+                    usb_disconnect_port(hci, port);
+                    c->ports_seen &= ~bit;
+                }
+            } else if (!(status & UHCI_PORT_ENABLED)) {
+                uhci_diag_log(c, "port disabled", port,
+                              inw(c->io_base), inw(c->io_base + 0x02), status);
+                /* Port unexpectedly disabled: re-enable; re-enumerate if failed */
+                outw(reg, (uint16_t)((status & ~(UHCI_PORT_SUSPEND | UHCI_PORT_CHANGES)) | UHCI_PORT_ENABLED));
+                usb_delay_ms(2);
+                if (!(inw(reg) & UHCI_PORT_ENABLED)) {
+                    usb_disconnect_port(hci, port);
+                    c->ports_seen &= ~bit;
+                }
+            }
+            continue;
+        }
         if (c->retry_tick[port - 1] > apic_get_ticks()) continue;
         uint8_t speed = (uint8_t)uhci_port_reset(hci, port);
         if (speed) {
@@ -657,7 +708,7 @@ int uhci_probe(const pci_device_t* device) {
     }
     outl(c->io_base + 0x08, frame_phys);
     outw(c->io_base + 0x06, 0);
-    outw(c->io_base, UHCI_CMD_RUN | UHCI_CMD_MAXPACK);
+    outw(c->io_base, UHCI_CMD_ACTIVE);
     usb_delay_ms(10);
     if (inw(c->io_base + 0x02) & UHCI_STS_HALTED) {
         log_printf("[UHCI] Controller remained halted\n");
