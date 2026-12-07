@@ -258,8 +258,7 @@ static void draw(void) {
                        right - 28, 0, label, sizeof(label));
     pxe_draw_text(s, 12, footer + 4, label, MUTED);
     if (pxe_win_present(b.wid) >= 0 && b.log_render) {
-        pxe_debug_log("[BROWSE] HTTP HTML rendered
-");
+        pxe_debug_log("[BROWSE] HTTP HTML rendered");
         b.log_render = 0;
     }
     b.dirty = 0;

@@ -66,7 +66,8 @@ static int g_ready;
 static void rtl8139_delay_ms(unsigned int ms) {
     uint64_t start = cpu_monotonic_ns();
     uint64_t wait = (uint64_t)ms * 1000000ULL;
-    while (cpu_monotonic_ns() - start < wait) {
+    /* Before interrupts are enabled, the fallback APIC clock may not tick. */
+    for (unsigned int spin = 0; spin < ms * 100000u && cpu_monotonic_ns() - start < wait; ++spin) {
         __asm__ __volatile__("pause");
     }
 }
