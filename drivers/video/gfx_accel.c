@@ -30,6 +30,7 @@ static const char* g_fallback_reason = "Fallback LFB (firmware mode table)";
 static const char* g_generic_vga_name = "Limine Linear Framebuffer";
 static unsigned int g_generic_vram_bytes = 0;
 static int g_current_refresh_hz = 60;
+static bool g_lfb_draw_pending;
 
 static int gfx_is_valid_std_bpp(int bpp) {
     return (bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32);
@@ -671,12 +672,14 @@ void gfx_accel_set_mode(int w, int h, int bpp) {
 
 void gfx_accel_fill_rect(int x, int y, int w, int h, unsigned int color) {
     if (g_active_drv && g_active_drv->fill_rect) {
+        if (gfx_accel_is_hardware_2d_active()) g_lfb_draw_pending = true;
         g_active_drv->fill_rect(x, y, w, h, color);
     }
 }
 
 void gfx_accel_screen_blt(int sx, int sy, int dx, int dy, int w, int h) {
     if (g_active_drv && g_active_drv->screen_blt) {
+        if (gfx_accel_is_hardware_2d_active()) g_lfb_draw_pending = true;
         g_active_drv->screen_blt(sx, sy, dx, dy, w, h);
     }
 }
@@ -693,6 +696,13 @@ void gfx_accel_sync(void) {
     } else {
         boot_framebuffer_flush();
     }
+    g_lfb_draw_pending = false;
+}
+
+void gfx_accel_sync_before_cpu_write(void) {
+    /* Ordinary present_rect updates do not enqueue LFB draws. Avoid
+     * flushing presentation-only FIFOs for every compositor rectangle. */
+    if (g_lfb_draw_pending) gfx_accel_sync();
 }
 
 int gfx_accel_has_hardware_cursor(void) {

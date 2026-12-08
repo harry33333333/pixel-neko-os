@@ -1,4 +1,5 @@
 #include <pdv/ddk.h>
+#include "../../../include/ui_cursor_shape.h"
 
 static const pdv_kernel_api_t* g_kapi;
 
@@ -51,6 +52,82 @@ static const pdv_kernel_api_t* g_kapi;
 #define NV_RAMDAC_GENERAL_PIPE_MASK (3U << 28)
 #define NV_RAMDAC_GENERAL_PIPE_LONG (2U << 28)
 #define NV_RAMDAC_630_REG      0x00000630U
+
+/* NV43 only: register layout cross-checked with X.Org nv and Envytools. */
+#define NV43_PMC_ENABLE          0x00000200U
+#define NV43_2D_ENGINES          ((1U << 8) | (1U << 12)) /* PFIFO | PGRAPH */
+#define NV43_PFIFO_INTR          0x00002100U
+#define NV43_PFIFO_CACHES        0x00002500U
+#define NV43_PFIFO_PUSH          0x00003200U
+#define NV43_PFIFO_CACHE_STATUS  0x00003214U
+#define NV43_PFIFO_CACHE_EMPTY   (1U << 4)
+#define NV43_PFIFO_DMA_PUSH      0x00003220U
+#define NV43_PFIFO_PULL          0x00003250U
+#define NV43_PGRAPH_INTR         0x00400100U
+#define NV43_PGRAPH_STATUS       0x00400700U
+#define NV43_PGRAPH_FIFO         0x00400720U
+#define NV43_PFB_TILE            0x00100600U
+#define NV43_PFB_TILE_COUNT      12U
+#define NV43_PCRTC_CURSOR_CFG    0x0810U
+#define NV43_CURSOR_ARGB64       0x04011100U
+#define NV43_RAMDAC_CURSOR_POS   0x0300U
+
+#define NV43_PRAMIN              0x00710000U
+#define NV43_PRAMIN_MAP_SIZE     0x00003000U
+#define NV43_USER                0x00800000U
+#define NV43_USER_PUT            0x40U
+#define NV43_USER_GET            0x44U
+#define NV43_RAMIN_RESERVE       0x00100000U
+#define NV43_CMD_BYTES           0x8000U
+#define NV43_CMD_WORDS           (NV43_CMD_BYTES / 4U)
+#define NV43_CMD_PAD             8U
+#define NV43_CURSOR_SIDE         64U
+#define NV43_CURSOR_BYTES        (NV43_CURSOR_SIDE * NV43_CURSOR_SIDE * 4U)
+#define NV43_SCRATCH_BYTES       0x1000U
+#define NV43_WORK_BYTES          (NV43_SCRATCH_BYTES + NV43_CURSOR_BYTES + NV43_CMD_BYTES)
+
+#define NV43_DMA_VRAM_INST       0x1200U
+#define NV43_DMA_RING_INST       0x1213U
+#define NV43_HANDLE_SURF         0x80000010U
+#define NV43_HANDLE_CLIP         0x80000013U
+#define NV43_HANDLE_BLT          0x80000015U
+#define NV43_HANDLE_GDI          0x80000016U
+#define NV43_SUB_SURF            0U
+#define NV43_SUB_CLIP            3U
+#define NV43_SUB_BLT             5U
+#define NV43_SUB_GDI             6U
+#define NV43_PACKET(sub, method, count) (((count) << 18) | ((sub) << 13) | (method))
+#define NV43_SURF_RGB565         0x04U
+#define NV43_SURF_XRGB8888       0x06U
+#define NV43_SURF_ARGB8888       0x0AU
+
+_Static_assert((NV43_DMA_RING_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
+               "NV43 PRAMIN mapping must include the pushbuffer DMA descriptor");
+
+typedef struct {
+    int eligible;
+    int faulted;
+    int engine_ready;
+    int mode_bpp;
+    int cursor_ready;
+    int cursor_visible;
+    int cursor_x;
+    int cursor_y;
+    uint32_t vram_bytes;
+    uint32_t work_off;
+    volatile uint32_t* scratch;
+    volatile uint32_t* cursor;
+    volatile uint32_t* ring;
+    volatile uint32_t* pramin;
+    volatile uint8_t* user;
+    uint32_t put;
+    int pending;
+    uint32_t surface_off;
+    uint32_t surface_pitch;
+    uint32_t surface_format;
+} nv43_state_t;
+
+static nv43_state_t g_nv43;
 
 static const unsigned char g_nv_crtc_state_regs[] = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09,
@@ -681,6 +758,8 @@ static int nvidia_calc_vpll(uint32_t target_khz, uint32_t ref_khz,
            best_error <= target_khz / 100U + 500U;
 }
 
+#include "nv43_2d.inc"
+
 static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
                                   const pdv_display_timing_t* in_timing) {
     if (refresh_hz <= 0) refresh_hz = 60;
@@ -728,6 +807,8 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         surface.framebuffer_phys - g_bar1 + frame_bytes > g_bar1_size) {
         return 0;
     }
+    /* NV43 work pages and RAMIN must not become part of a WC scanout. */
+    if (!nv43_scanout_allowed(surface.framebuffer_phys - g_bar1, frame_bytes)) return 0;
     unsigned char* mapped =
         (unsigned char*)g_kapi->mmio_map_wc(surface.framebuffer_phys,
                                             (size_t)frame_bytes);
@@ -772,6 +853,10 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         return 0;
     }
 
+    if (g_nv43.eligible) {
+        (void)nv43_wait_idle();
+        g_kapi->fb_flush();
+    }
     nvidia_mode_state_t saved;
     nvidia_save_mode_state(&saved);
     nv_vga_write(0x1F, 0x57U);
@@ -1003,6 +1088,7 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     }
     g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset active"
                          : "G7x CRTC/VPLL hardware modeset active";
+    nv43_configure_mode(&new_surface);
     return 1;
 }
 
@@ -1108,6 +1194,12 @@ static int nvidia_g7x_enable_vblank_irq(void (*cb)(void)) {
 static int nvidia_g7x_flip_scanout(uint64_t fb_offset_bytes) {
     if (!g_active || !g_regs || g_is_pascal_nvdisplay) return 0;
     if (g_bar1_size > 0 && fb_offset_bytes >= g_bar1_size) return 0;
+    if (g_nv43.eligible) {
+        if (!nv43_scanout_allowed(fb_offset_bytes,
+                                  (uint64_t)g_cur_pitch * (uint32_t)g_cur_h)) return 0;
+        (void)nv43_wait_idle();
+        g_kapi->fb_flush();
+    }
     nvidia_pcrtc_write(NV_CRTC_START_REG, (unsigned int)fb_offset_bytes);
     return 1;
 }
@@ -1179,6 +1271,7 @@ static int nvidia_g7x_probe(void) {
     g_regs = 0;
     g_head = 0;
     g_primary_7300gt = 0;
+    g_nv43 = (nv43_state_t){0};
     g_status = "NVIDIA PCIe device not found";
 
     unsigned char* cur_lfb = g_kapi->fb_get_lfb();
@@ -1387,7 +1480,14 @@ static int nvidia_g7x_probe(void) {
             }
         }
 
-        unsigned int hw_vram = nvidia_probe_hw_vram(g_bar0, g_is_pascal_nvdisplay, vram);
+        /* Never initialize engines using only a PCI ID or guessed VRAM size. */
+        g_nv43.eligible = g_bar0 && g_regs && dev->bar[0].size >= 0x00700000ULL &&
+                          g_chip_arch == 0x043U &&
+                          (dev->device == PCI_DEV_6600LE_NV43_A ||
+                           dev->device == PCI_DEV_6600LE_NV43_B);
+        unsigned int hw_vram = nvidia_probe_hw_vram(g_bar0, g_is_pascal_nvdisplay,
+                                                     g_nv43.eligible ? 0 : vram);
+        if (g_nv43.eligible) g_nv43.vram_bytes = hw_vram;
         g_vram_size = hw_vram ? hw_vram : (vram ? vram : (unsigned int)bar_size);
         g_boot_w = (surf.width >= PDV_DISPLAY_MIN_WIDTH) ? (int)surf.width : sw;
         g_boot_h = (surf.height >= PDV_DISPLAY_MIN_HEIGHT) ? (int)surf.height : sh;
@@ -1419,6 +1519,7 @@ static int nvidia_g7x_probe(void) {
             }
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready (BAR1)"
                                  : "G7x CRTC/VPLL hardware modeset ready (BAR1)";
+            nv43_configure_mode(&surf);
         } else {
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready"
                                  : "G7x CRTC/VPLL hardware modeset ready";
@@ -1436,7 +1537,25 @@ static int nvidia_g7x_probe(void) {
 }
 
 static int nvidia_g7x_is_active(void) { return g_active; }
-static int nvidia_g7x_is_2d_active(void) { return 0; }
+static int nvidia_g7x_is_2d_active(void) { return g_active && g_nv43.mode_bpp; }
+static int nvidia_g7x_has_hw_cursor(void) { return g_active && g_nv43.cursor_ready; }
+
+static int nvidia_g7x_set_cursor(int x, int y, int visible) {
+    if (!nvidia_g7x_has_hw_cursor()) return 0;
+    visible = !!visible;
+    if (visible && ((unsigned int)x > 0xFFFFU || (unsigned int)y > 0xFFFFU)) return 0;
+    if (visible != g_nv43.cursor_visible) {
+        /* Write the address bits along with enable, then latch via RAMDAC. */
+        uint32_t off = g_nv43.work_off + NV43_SCRATCH_BYTES;
+        nv_vga_write(0x31, (uint8_t)(((off >> 11) << 2) | (unsigned int)visible));
+        g_nv43.cursor_visible = visible;
+        nv43_cursor_position(x, y);
+    } else if (visible && (x != g_nv43.cursor_x || y != g_nv43.cursor_y)) {
+        nv43_cursor_position(x, y);
+    }
+    return 1;
+}
+
 static const char* nvidia_g7x_get_name(void) { return g_name; }
 static const char* nvidia_g7x_get_status(void) { return g_status; }
 static unsigned int nvidia_g7x_get_vram_size(void) { return g_vram_size; }
@@ -1446,6 +1565,20 @@ static void nvidia_g7x_present_rect(int x, int y, int width, int height) {
     (void)y;
     (void)width;
     (void)height;
+}
+
+/* Clip both endpoints through the same interval without signed overflow. */
+static int nv43_clip_axis(int* a, int* b, int* count, int limit) {
+    int64_t lo = 0, hi = *count;
+    if (-(int64_t)*a > lo) lo = -(int64_t)*a;
+    if (-(int64_t)*b > lo) lo = -(int64_t)*b;
+    if ((int64_t)limit - *a < hi) hi = (int64_t)limit - *a;
+    if ((int64_t)limit - *b < hi) hi = (int64_t)limit - *b;
+    if (hi <= lo) return 0;
+    *a = (int)(*a + lo);
+    *b = (int)(*b + lo);
+    *count = (int)(hi - lo);
+    return 1;
 }
 
 static void nvidia_g7x_fill_rect(int x, int y, int width, int height,
@@ -1458,11 +1591,28 @@ static void nvidia_g7x_fill_rect(int x, int y, int width, int height,
     pdv_fb_surface_t surf;
     g_kapi->fb_get_surface(&surf);
 
-    if (x < 0) { width += x; x = 0; }
-    if (y < 0) { height += y; y = 0; }
-    if (x + width > sw) width = sw - x;
-    if (y + height > sh) height = sh - y;
-    if (width <= 0 || height <= 0) return;
+    if (g_nv43.eligible) {
+        if (sw <= 0 || sh <= 0 || !surf.bpp || surf.bpp > 32) return;
+        if (surf.width < (uint32_t)sw) sw = (int)surf.width;
+        if (surf.height < (uint32_t)sh) sh = (int)surf.height;
+        sbpp = (int)surf.bpp;
+        int sx = x, sy = y;
+        if (!nv43_clip_axis(&sx, &x, &width, sw) ||
+            !nv43_clip_axis(&sy, &y, &height, sh)) return;
+        /* GDI accepts XRGB only. Preserve nonzero high bytes via CPU. */
+        if (nv43_draw_layout_matches(&surf, sw, sh, sbpp) &&
+            (sbpp == 16 || !(color & 0xFF000000U)) &&
+            nv43_set_surface(g_nv43.surface_off, surf.pitch,
+                             sbpp == 16 ? NV43_SURF_RGB565 : NV43_SURF_XRGB8888) &&
+            nv43_emit_fill(x, y, width, height, sbpp == 16 ? (uint16_t)color : color)) return;
+        (void)nv43_wait_idle();
+    } else {
+        if (x < 0) { width += x; x = 0; }
+        if (y < 0) { height += y; y = 0; }
+        if (x + width > sw) width = sw - x;
+        if (y + height > sh) height = sh - y;
+        if (width <= 0 || height <= 0) return;
+    }
 
     unsigned int bytes = nvidia_bytes_per_pixel(sbpp);
     for (int row = y; row < y + height; row++) {
@@ -1499,15 +1649,29 @@ static void nvidia_g7x_screen_blt(int sx, int sy, int dx, int dy,
     pdv_fb_surface_t surf;
     g_kapi->fb_get_surface(&surf);
 
-    if (sx < 0) { width += sx; dx -= sx; sx = 0; }
-    if (sy < 0) { height += sy; dy -= sy; sy = 0; }
-    if (dx < 0) { width += dx; sx -= dx; dx = 0; }
-    if (dy < 0) { height += dy; sy -= dy; dy = 0; }
-    if (sx + width > sw) width = sw - sx;
-    if (sy + height > sh) height = sh - sy;
-    if (dx + width > sw) width = sw - dx;
-    if (dy + height > sh) height = sh - dy;
-    if (width <= 0 || height <= 0) return;
+    if (g_nv43.eligible) {
+        if (sw <= 0 || sh <= 0 || !surf.bpp || surf.bpp > 32) return;
+        if (surf.width < (uint32_t)sw) sw = (int)surf.width;
+        if (surf.height < (uint32_t)sh) sh = (int)surf.height;
+        sbpp = (int)surf.bpp;
+        if (!nv43_clip_axis(&sx, &dx, &width, sw) ||
+            !nv43_clip_axis(&sy, &dy, &height, sh)) return;
+        if (nv43_draw_layout_matches(&surf, sw, sh, sbpp) &&
+            nv43_set_surface(g_nv43.surface_off, surf.pitch,
+                             sbpp == 16 ? NV43_SURF_RGB565 : NV43_SURF_ARGB8888) &&
+            nv43_emit_blt(sx, sy, dx, dy, width, height)) return;
+        (void)nv43_wait_idle();
+    } else {
+        if (sx < 0) { width += sx; dx -= sx; sx = 0; }
+        if (sy < 0) { height += sy; dy -= sy; sy = 0; }
+        if (dx < 0) { width += dx; sx -= dx; dx = 0; }
+        if (dy < 0) { height += dy; sy -= dy; dy = 0; }
+        if (sx + width > sw) width = sw - sx;
+        if (sy + height > sh) height = sh - sy;
+        if (dx + width > sw) width = sw - dx;
+        if (dy + height > sh) height = sh - dy;
+        if (width <= 0 || height <= 0) return;
+    }
 
     unsigned int bytes = nvidia_bytes_per_pixel(sbpp);
     int row = height - 1;
@@ -1526,11 +1690,16 @@ static void nvidia_g7x_screen_blt(int sx, int sy, int dx, int dy,
             cur_lfb + (size_t)(dy + row) * surf.pitch +
             (size_t)dx * bytes;
         int count = width * (int)bytes;
-        for (int i = 0; i < count; i++) destination[i] = source[i];
+        if (g_nv43.eligible && dy == sy && dx > sx && dx - sx < width) {
+            for (int i = count; i > 0; --i) destination[i - 1] = source[i - 1];
+        } else {
+            for (int i = 0; i < count; i++) destination[i] = source[i];
+        }
     }
 }
 
 static void nvidia_g7x_sync(void) {
+    (void)nv43_wait_idle();
     g_kapi->fb_flush();
 }
 
@@ -1553,8 +1722,8 @@ static pdv_display_driver_t g_nvg7x_drv = {
     .screen_blt             = nvidia_g7x_screen_blt,
     .present_rect           = nvidia_g7x_present_rect,
     .sync                   = nvidia_g7x_sync,
-    .has_hw_cursor          = 0,
-    .set_cursor             = 0,
+    .has_hw_cursor          = nvidia_g7x_has_hw_cursor,
+    .set_cursor             = nvidia_g7x_set_cursor,
     .get_mode_count         = nvidia_g7x_get_mode_count,
     .get_mode               = nvidia_g7x_get_mode,
     .get_max_width          = nvidia_g7x_get_max_width,

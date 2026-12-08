@@ -41,8 +41,10 @@ FreeBSD 源代码衍生；这些文件不应作为 FreeBSD 移植代码或 BSD-2
 
 The ATI Mach64 CRTC/PLL and NVIDIA G7x PCRTC/VPLL register sequences were
 implemented against the X.Org `xf86-video-mach64` and `xf86-video-nv` reference
-drivers. The Pixel Neko implementations are reduced freestanding code and do
-not link either X.Org driver.
+drivers. The NV43 2D engine and ARGB cursor also reference `xf86-video-nv`
+for chip initialization and [Envytools](https://github.com/envytools/envytools)
+(MIT) for register and method definitions. The Pixel Neko implementations are
+freestanding and do not link either X.Org driver or Envytools.
 
 - `xf86-video-mach64`: Copyright 1997-2004 Marc Aurele La France; Copyright
   1999-2000 ATI Technologies Inc., Precision Insight, Inc. and VA Linux

@@ -140,6 +140,10 @@ void gfx_accel_sync(void) {
     boot_framebuffer_flush();
 }
 
+void gfx_accel_sync_before_cpu_write(void) {
+    /* The compatibility backend does not queue GPU draws. */
+}
+
 int gfx_accel_has_hardware_cursor(void) {
     return 0;
 }

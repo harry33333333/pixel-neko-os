@@ -13,15 +13,13 @@
 #include "scheduler.h"
 #include "string.h"
 #include "timer.h"
+#include "ui_cursor_shape.h"
 #include "vfs.h"
 #include "wm.h"
 
 #define UI_MIN_WIDTH 640
 #define UI_MIN_HEIGHT 480
 #define UI_BOOT_FALLBACK_BYTES (1024U * 768U * 2U)
-
-#define CURSOR_W 12
-#define CURSOR_H 17
 
 int screen_w;
 int screen_h;
@@ -52,6 +50,7 @@ static int g_cursor_saved_x = -1;
 static int g_cursor_saved_y = -1;
 static bool g_cursor_saved_valid = false;
 static bool g_cursor_invalidated = false;
+static bool g_hw_cursor_active;
 
 static bool g_drag_box_saved = false;
 static int g_drag_bx = 0;
@@ -305,6 +304,7 @@ void copy_rect_to_lfb(const unsigned char* source, int x, int y,
     if (hw_w <= 0 || hw_h <= 0) return;
 
     lfb = (unsigned char*)g_main_surface.framebuffer_virt;
+    gfx_accel_sync_before_cpu_write();
     if (screen_w == hw_w && screen_h == hw_h) {
         if (ui_lfb_matches_bpp(screen_bpp)) {
             uint32_t bpp_bytes = (uint32_t)(screen_bpp / 8);
@@ -391,6 +391,7 @@ bool copy_direct_surface_to_lfb(const void* src_pixels, int src_pitch, uint32_t 
     }
 
     lfb = (unsigned char*)g_main_surface.framebuffer_virt;
+    gfx_accel_sync_before_cpu_write();
     uint8_t* dst_base =
         lfb + (size_t)dst_y * (size_t)g_main_surface.pitch + (size_t)dst_x * bpp_bytes;
     const uint8_t* src_base =
@@ -468,6 +469,24 @@ static void ui_sync_drag_box_to_lfb(const unsigned char* surface,
     }
 }
 
+static void ui_select_cursor_mode(void) {
+    /* Scaled compatibility desktops retain the software cursor so the
+     * hotspot and the shape are transformed together with the backbuffer. */
+    bool use_hw = screen_w == (int)g_main_surface.width &&
+                  screen_h == (int)g_main_surface.height &&
+                  gfx_accel_has_hardware_cursor();
+    if (!use_hw && g_hw_cursor_active) (void)gfx_accel_set_cursor(0, 0, 0);
+    g_hw_cursor_active = use_hw;
+}
+
+static bool ui_update_hardware_cursor(void) {
+    if (!g_hw_cursor_active) return false;
+    if (gfx_accel_set_cursor(g_mouse_x, g_mouse_y, 1)) return true;
+    (void)gfx_accel_set_cursor(0, 0, 0);
+    g_hw_cursor_active = false;
+    return false;
+}
+
 bool set_resolution_ex(int width, int height, int bpp) {
     if (width < UI_MIN_WIDTH) width = UI_MIN_WIDTH;
     if (height < UI_MIN_HEIGHT) height = UI_MIN_HEIGHT;
@@ -533,6 +552,10 @@ bool set_resolution_ex(int width, int height, int bpp) {
     if (g_mouse_y < 0) g_mouse_y = 0;
 
     mouse_invalidate();
+    if (g_started) {
+        ui_select_cursor_mode();
+        (void)ui_update_hardware_cursor();
+    }
     memset(backbuffer, 0, (size_t)need_bytes);
     wm_on_resolution_change(screen_w, screen_h);
     return true;
@@ -543,26 +566,7 @@ void set_resolution(int width, int height, int bpp) {
 }
 
 static void ui_draw_cursor(unsigned char* surface) {
-    static const char* cursor[CURSOR_H] = {
-        "X",
-        "XX",
-        "X.X",
-        "X..X",
-        "X...X",
-        "X....X",
-        "X.....X",
-        "X......X",
-        "X.......X",
-        "X........X",
-        "X.....XXXXX",
-        "X..X..X",
-        "X.X X..X",
-        "XX  X..X",
-        "X    X..X",
-        "     X..X",
-        "      XX"
-    };
-    if (!surface) return;
+    if (ui_update_hardware_cursor() || !surface) return;
     if (g_cursor_saved_valid) {
         mouse_reset(surface);
     }
@@ -583,12 +587,12 @@ static void ui_draw_cursor(unsigned char* surface) {
     for (int row = 0; row < CURSOR_H; row++) {
         int py = g_mouse_y + row;
         if (py < 0 || py >= screen_h) continue;
-        for (int column = 0; cursor[row][column]; column++) {
+        for (int column = 0; ui_cursor_shape[row][column]; column++) {
             int px = g_mouse_x + column;
             if (px < 0 || px >= screen_w) continue;
-            if (cursor[row][column] == 'X') {
+            if (ui_cursor_shape[row][column] == 'X') {
                 PUT_PIXEL(surface, px, py, 0);
-            } else if (cursor[row][column] == '.') {
+            } else if (ui_cursor_shape[row][column] == '.') {
                 PUT_PIXEL(surface, px, py, 15);
             }
         }
@@ -602,6 +606,7 @@ void mouse_draw(unsigned char* surface) {
 void ui_desktop_start(void) {
     if (g_started) return;
     gfx_accel_init();
+    ui_select_cursor_mode();
     audio_init();
     wm_init();
     wm_draw(backbuffer);
@@ -666,6 +671,7 @@ void ui_desktop_poll_pointer(void) {
         ui_queue_motion(&event);
     }
 
+    if (ui_update_hardware_cursor()) return;
     if (!g_cursor_saved_valid ||
         (g_cursor_saved_x == g_mouse_x && g_cursor_saved_y == g_mouse_y)) return;
     mouse_reset(backbuffer);
@@ -764,13 +770,14 @@ void ui_desktop_poll(void) {
                                          bw != prev_bw || bh != prev_bh));
 
     bool full_sync = g_cursor_invalidated || (wm_need_mouse_reset() != 0);
-    bool moved = (!had_cursor) || (g_mouse_x != prev_mx) || (g_mouse_y != prev_my);
+    bool use_hw_cursor = ui_update_hardware_cursor();
+    bool moved = !use_hw_cursor && ((!had_cursor) || (g_mouse_x != prev_mx) || (g_mouse_y != prev_my));
 
     if (!full_sync) {
         if (had_drag_box && (box_changed || moved)) {
             ui_sync_drag_box_to_lfb(backbuffer, prev_bx, prev_by, prev_bw, prev_bh);
         }
-        if ((moved || box_changed) && had_cursor) {
+        if (!use_hw_cursor && (moved || box_changed) && had_cursor) {
             copy_rect_to_lfb(backbuffer, prev_mx, prev_my, CURSOR_W, CURSOR_H);
         }
     }
@@ -784,7 +791,7 @@ void ui_desktop_poll(void) {
         g_drag_bh = bh;
     }
 
-    ui_draw_cursor(backbuffer);
+    if (!use_hw_cursor) ui_draw_cursor(backbuffer);
 
     if (full_sync) {
         int dx, dy, dw, dh;
@@ -798,7 +805,7 @@ void ui_desktop_poll(void) {
         if (has_drag_box && (box_changed || moved)) {
             ui_sync_drag_box_to_lfb(backbuffer, bx, by, bw, bh);
         }
-        if (moved || box_changed) {
+        if (!use_hw_cursor && (moved || box_changed)) {
             copy_rect_to_lfb(backbuffer, g_mouse_x, g_mouse_y, CURSOR_W, CURSOR_H);
         }
     }

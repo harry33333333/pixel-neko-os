@@ -6,8 +6,8 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 355
-PIXEL_NEKO_BUILD_SUFFIX ?= f
+PIXEL_NEKO_BUILD_NUMBER ?= 356
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
@@ -307,6 +307,9 @@ $$(PDV_OUT_DIR)/$(1).pdv: drivers/pdv/$(1)/$(1).pdi $$(PDV_OUT_DIR)/$(1).rel.o s
 endef
 
 $(foreach drv,$(PDV_DRIVERS),$(eval $(call BUILD_PDV_DRIVER,$(drv))))
+
+$(PDV_OUT_DIR)/nvg7x.o: drivers/pdv/nvg7x/nv43_2d.inc include/ui_cursor_shape.h
+kernel/ui_compat.o: include/ui_cursor_shape.h
 
 LDFLAGS ?= -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -T link64.ld
 

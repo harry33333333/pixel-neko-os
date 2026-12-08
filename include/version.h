@@ -4,10 +4,10 @@
 #define OS_NAME         "Pixel Neko OS"
 #define OS_CODENAME     "Snow Neko"
 #define OS_TRAIN        "26A"
-#define OS_BUILD        "26A355f"
+#define OS_BUILD        "26A356a"
 #define OS_VERSION      "2.0-alpha"
-#define OS_BUILD_DATE   "2026-12-08 03:43:51 UTC"
-#define OS_FULL_STRING  "Pixel Neko OS (Darwin 26A355f - Codename Snow Neko)"
+#define OS_BUILD_DATE   "2026-12-08 09:23:23 UTC"
+#define OS_FULL_STRING  "Pixel Neko OS (Darwin 26A356a - Codename Snow Neko)"
 #define KERNEL_BUILD    OS_BUILD
 
 #endif /* _VERSION_H */

@@ -31,6 +31,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg tcpdump
+      - name: Verify NV43 driver logic
+        run: |
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-pie -no-pie \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Isdk/ddk/include scripts/test_nv43.c -o "$RUNNER_TEMP/test-nv43"
+          "$RUNNER_TEMP/test-nv43"
       - name: Verify browser parsers
         run: |
           gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-builtin -fvisibility=hidden -no-pie \

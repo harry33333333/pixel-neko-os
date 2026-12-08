@@ -51,6 +51,7 @@ void         gfx_accel_fill_rect(int x, int y, int w, int h, unsigned int color)
 void         gfx_accel_screen_blt(int sx, int sy, int dx, int dy, int w, int h);
 void         gfx_accel_present_rect(int x, int y, int w, int h);
 void         gfx_accel_sync(void);
+void         gfx_accel_sync_before_cpu_write(void);
 int          gfx_accel_has_hardware_cursor(void);
 int          gfx_accel_set_cursor(int x, int y, int visible);
 
