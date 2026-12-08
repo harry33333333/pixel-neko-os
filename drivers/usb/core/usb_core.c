@@ -670,6 +670,9 @@ void usb_poll(void) {
         if (g_hcis[i] && g_hcis[i]->poll) g_hcis[i]->poll(g_hcis[i]);
     }
     usb_hub_poll();
+}
+
+void usb_poll_hid_only(void) {
     usb_hid_poll();
 }
 

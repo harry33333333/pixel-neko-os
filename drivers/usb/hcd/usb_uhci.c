@@ -2,6 +2,7 @@
 #include "usb_core.h"
 #include "usb_compat.h"
 #include "apic.h"
+#include "cpu.h"
 #include "dma.h"
 #include "log.h"
 #include "port.h"
@@ -10,6 +11,8 @@
 #define UHCI_MAX_CONTROLLERS 4
 #define UHCI_MAX_INTR_SLOTS  12
 #define UHCI_MAX_DATA_TDS    64
+#define UHCI_INTR_TD_COUNT   8
+#define UHCI_PERIODIC_LEVELS 4  /* 1, 2, 4 and 8 ms */
 
 #define UHCI_CMD_RUN      0x0001
 #define UHCI_CMD_RESET    0x0002
@@ -57,13 +60,19 @@ typedef struct {
     usb_device_t* device;
     usb_endpoint_t* endpoint;
     int req_length;
+    uint64_t reusable_at_ns;
+    uint8_t head;
+    uint8_t period_level;
     uhci_qh_t qh;
-    uhci_td_t td;
-    uint8_t buffer[64] __attribute__((aligned(16)));
+    uhci_td_t tds[UHCI_INTR_TD_COUNT];
+    uint8_t buffers[UHCI_INTR_TD_COUNT][64] __attribute__((aligned(16)));
 } uhci_intr_t;
+
+_Static_assert(UHCI_INTR_TD_COUNT % 2 == 0, "UHCI TD queue uses alternating data toggles");
 
 typedef struct {
     uint32_t frame_list[1024] __attribute__((aligned(4096)));
+    uhci_qh_t periodic_qhs[UHCI_PERIODIC_LEVELS];
     uhci_qh_t control_qh;
     uhci_td_t setup_td;
     uhci_td_t data_tds[UHCI_MAX_DATA_TDS];
@@ -81,14 +90,12 @@ typedef struct {
     uhci_dma_t* mem;
     uint32_t ports_seen;
     uint64_t retry_tick[2];
+    uint64_t next_port_poll_tick;
     uint64_t last_diag_tick;
 } uhci_controller_t;
 
 static uhci_controller_t g_uhci[UHCI_MAX_CONTROLLERS];
 static uint32_t g_uhci_count = 0;
-
-static void uhci_release_intr_slot(uhci_controller_t* controller,
-                                   uhci_intr_t* slot);
 
 static uint32_t uhci_phys(uhci_controller_t* c, const void* pointer) {
     return (uint32_t)(c->dma.phys_addr +
@@ -133,30 +140,45 @@ static void uhci_diag_log(uhci_controller_t* c, const char* msg,
 }
 
 static void uhci_rebuild(uhci_controller_t* c) {
-    /*
-     * Hot-update the QH schedule without stopping UHCI_CMD_RUN: stopping the
-     * host controller halts 1ms SOF/Keep-Alive generation and causes Low-Speed
-     * devices to enter USB Suspend after 3ms.
-     */
-    uhci_qh_t* slots[UHCI_MAX_INTR_SLOTS];
-    int count = 0;
-    for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
-        if (c->mem->interrupts[i].used) {
-            slots[count++] = &c->mem->interrupts[i].qh;
-        }
-    }
-    /* UHCI 1.1 schedule order: Periodic Interrupt QHs -> Async Control/Bulk QH */
-    c->mem->control_qh.head = 1;
+    /* Each periodic tier leads into the next faster tier and then the async
+       QH. The frame list stays fixed; only horizontal links are updated. */
     uint32_t next_link = uhci_link_qh(c, &c->mem->control_qh);
-    for (int i = count - 1; i >= 0; i--) {
-        slots[i]->head = next_link;
-        next_link = uhci_link_qh(c, slots[i]);
+    for (int level = 0; level < UHCI_PERIODIC_LEVELS; level++) {
+        for (int i = UHCI_MAX_INTR_SLOTS - 1; i >= 0; i--) {
+            uhci_intr_t* slot = &c->mem->interrupts[i];
+            if (!slot->used || slot->period_level != level) continue;
+            slot->qh.head = next_link;
+            next_link = uhci_link_qh(c, &slot->qh);
+        }
+        c->mem->periodic_qhs[level].head = next_link;
+        next_link = uhci_link_qh(c, &c->mem->periodic_qhs[level]);
     }
+    /* Keep RUN set so low-speed devices continue seeing USB Keep-Alive. */
     dma_sync_for_device(&c->dma);
-    for (int i = 0; i < 1024; i++) {
-        c->mem->frame_list[i] = next_link;
+}
+
+static uint8_t uhci_period_level(unsigned int interval) {
+    uint8_t level = 0;
+    while (level + 1 < UHCI_PERIODIC_LEVELS && (2u << level) <= interval) {
+        level++;
     }
-    dma_sync_for_device(&c->dma);
+    return level;
+}
+
+static void uhci_init_schedule(uhci_controller_t* c) {
+    c->mem->control_qh.head = 1;
+    c->mem->control_qh.element = 1;
+    for (int i = 0; i < UHCI_PERIODIC_LEVELS; i++) {
+        c->mem->periodic_qhs[i].element = 1;
+    }
+    for (unsigned int i = 0; i < 1024; i++) {
+        uint8_t level = 0;
+        while (level + 1 < UHCI_PERIODIC_LEVELS && !(i & ((2u << level) - 1u))) {
+            level++;
+        }
+        c->mem->frame_list[i] = uhci_link_qh(c, &c->mem->periodic_qhs[level]);
+    }
+    uhci_rebuild(c);
 }
 
 static void uhci_ensure_running(uhci_controller_t* c, bool force_kick) {
@@ -197,15 +219,13 @@ static void uhci_program_td(uhci_controller_t* c, uhci_td_t* td,
     (void)c;
 }
 
-static void uhci_release_intr_slot(uhci_controller_t* controller,
-                                   uhci_intr_t* slot) {
-    if (!controller || !slot || !slot->used) return;
-    if (slot->endpoint) slot->endpoint->hcd_priv = NULL;
+static void uhci_release_intr_slot(uhci_controller_t* c, uhci_intr_t* slot) {
+    /* Leave descriptors intact for two USB frames after unlinking: the
+       controller may still be walking the old schedule. Do not sleep here. */
+    slot->endpoint->hcd_priv = NULL;
     slot->used = false;
-    uhci_rebuild(controller);
-    usb_delay_ms(2);
-    memset(slot, 0, sizeof(*slot));
-    dma_sync_for_device(&controller->dma);
+    uhci_rebuild(c);
+    slot->reusable_at_ns = cpu_monotonic_ns() + 2000000ULL;
 }
 
 static int uhci_control(usb_hci_t* hci, usb_device_t* device,
@@ -351,76 +371,121 @@ static int uhci_control(usb_hci_t* hci, usb_device_t* device,
     return result;
 }
 
+static uint32_t uhci_intr_td_ptr(uhci_controller_t* c, uhci_intr_t* slot,
+                                 unsigned int index) {
+    /* Breadth-first link: visit each interrupt endpoint once per frame. */
+    return uhci_phys(c, &slot->tds[index]);
+}
+
+static void uhci_arm_intr_td(uhci_controller_t* c, uhci_intr_t* slot,
+                             unsigned int index, bool toggle, uint32_t link) {
+    usb_device_t* dev = slot->device;
+    uhci_td_t* td = &slot->tds[index];
+    /* Each TD is a separate report. A short packet must advance the QH. */
+    uhci_program_td(c, td, 0x69, dev->address, slot->endpoint->number,
+                    toggle, dev->speed == USB_SPEED_LOW, false,
+                    uhci_phys(c, slot->buffers[index]), slot->req_length);
+    td->link = link;
+}
+
+static void uhci_resume_intr_queue(uhci_controller_t* c, uhci_intr_t* slot) {
+    if (!(slot->qh.element & 1u)) return;
+    /* The HC may have already fetched the old tail's terminator when
+       software appended a TD. Restart at the first unconsumed active TD. */
+    for (unsigned int k = 0; k < UHCI_INTR_TD_COUNT; k++) {
+        unsigned int index = (slot->head + k) % UHCI_INTR_TD_COUNT;
+        uint32_t status = slot->tds[index].control;
+        if (status & UHCI_TD_ACTIVE) {
+            slot->qh.element = uhci_intr_td_ptr(c, slot, index);
+            dma_sync_for_device(&c->dma);
+            break;
+        }
+        if (status & UHCI_TD_ERROR) break;
+    }
+}
+
 static int uhci_intr_in(usb_hci_t* hci, usb_device_t* device,
                         usb_endpoint_t* endpoint, void* data, int length) {
     uhci_controller_t* c = hci->priv;
     if (!c || !device || !endpoint || !data || length <= 0) return -1;
-    int xfer_len = length > 64 ? 64 : length;
-    if (endpoint->max_packet > 0 && xfer_len > (int)endpoint->max_packet) {
-        xfer_len = (int)endpoint->max_packet;
-    }
 
     uhci_intr_t* slot = endpoint->hcd_priv;
-    if (!slot || !slot->used) {
+    if (!slot) {
+        uint64_t now = cpu_monotonic_ns();
         for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
-            if (!c->mem->interrupts[i].used) {
-                slot = &c->mem->interrupts[i];
+            uhci_intr_t* candidate = &c->mem->interrupts[i];
+            if (!candidate->used && now >= candidate->reusable_at_ns) {
+                slot = candidate;
                 break;
             }
         }
         if (!slot) return -1;
+        bool low_speed = device->speed == USB_SPEED_LOW;
+        int xfer_len = length > 64 ? 64 : length;
+        if (endpoint->max_packet && xfer_len > (int)endpoint->max_packet) {
+            xfer_len = (int)endpoint->max_packet;
+        }
         memset(slot, 0, sizeof(*slot));
         slot->used = true;
         slot->device = device;
         slot->endpoint = endpoint;
         slot->req_length = xfer_len;
+        slot->period_level = uhci_period_level(endpoint->interval ? endpoint->interval :
+                                              (low_speed ? 8u : 1u));
         endpoint->hcd_priv = slot;
-        uint32_t phys = uhci_phys(c, slot->buffer);
-        uhci_program_td(c, &slot->td, 0x69, device->address,
-                        endpoint->number, endpoint->toggle,
-                        device->speed == USB_SPEED_LOW, true, phys,
-                        xfer_len);
-        slot->td.link = 1;
-        slot->qh.element = uhci_phys(c, &slot->td) & ~0x0Fu;
-        uhci_rebuild(c);
-        dma_sync_for_device(&c->dma);
-    }
-
-    dma_sync_for_cpu(&c->dma);
-    uint32_t status = slot->td.control;
-    if (status & UHCI_TD_ACTIVE) return 0;
-    if (status & UHCI_TD_ERROR) {
-        if (status & UHCI_TD_STALLED) {
-            log_printf("[UHCI] interrupt endpoint 0x%02x stalled\n",
-                       endpoint->address);
-            uhci_release_intr_slot(c, slot);
-            return -1;
+        for (unsigned int i = 0; i < UHCI_INTR_TD_COUNT; i++) {
+            uint32_t link = i + 1 < UHCI_INTR_TD_COUNT ?
+                            uhci_intr_td_ptr(c, slot, i + 1) : 1u;
+            uhci_arm_intr_td(c, slot, i, endpoint->toggle ^ (i & 1u), link);
         }
-        /* Recover from transient CRC/bitstuff error */
-        uint32_t phys = uhci_phys(c, slot->buffer);
-        uhci_program_td(c, &slot->td, 0x69, device->address,
-                        endpoint->number, endpoint->toggle,
-                        device->speed == USB_SPEED_LOW, true, phys,
-                        slot->req_length);
-        slot->td.link = 1;
-        slot->qh.element = uhci_phys(c, &slot->td) & ~0x0Fu;
+        slot->qh.element = uhci_intr_td_ptr(c, slot, 0);
         dma_sync_for_device(&c->dma);
+        uhci_rebuild(c);
         return 0;
     }
 
+    dma_sync_for_cpu(&c->dma);
+    unsigned int head = slot->head;
+    uhci_td_t* td = &slot->tds[head];
+    uint32_t status = td->control;
+    if (status & UHCI_TD_ACTIVE) {
+        uhci_resume_intr_queue(c, slot);
+        return 0;
+    }
+    if (status & UHCI_TD_ERROR) {
+        if (status & UHCI_TD_STALLED) {
+            if (log_is_full_mode()) {
+                uhci_diag_log(c, "interrupt endpoint stalled", 0,
+                              inw(c->io_base), inw(c->io_base + 0x02), 0);
+            }
+            uhci_release_intr_slot(c, slot);
+            return -1;
+        }
+        /* A failed transaction leaves the QH at this TD and does not
+           consume its toggle. Retry it in place; preserve all later TDs. */
+        td->control = UHCI_TD_ACTIVE | (3u << 27) | (status & (1u << 26));
+        dma_sync_for_device(&c->dma);
+        uhci_resume_intr_queue(c, slot);
+        return 0;
+    }
+
+    /* The HC writes TD status before advancing the QH element. Wait for
+       both before recycling a descriptor into the back of the queue. */
+    if ((slot->qh.element & ~0x0Fu) == uhci_intr_td_ptr(c, slot, head)) return 0;
     int actual = (int)((status + 1u) & 0x7FFu);
+    if (actual > slot->req_length) actual = slot->req_length;
     if (actual > length) actual = length;
-    if (actual > 64) actual = 64;
-    if (actual > 0) memcpy(data, slot->buffer, (size_t)actual);
-    endpoint->toggle ^= 1;
-    uint32_t phys = uhci_phys(c, slot->buffer);
-    uhci_program_td(c, &slot->td, 0x69, device->address,
-                    endpoint->number, endpoint->toggle,
-                    device->speed == USB_SPEED_LOW, true, phys,
-                    slot->req_length);
-    slot->td.link = 1;
-    slot->qh.element = uhci_phys(c, &slot->td) & ~0x0Fu;
+    if (actual > 0) memcpy(data, slot->buffers[head], (size_t)actual);
+
+    unsigned int tail = (head + UHCI_INTR_TD_COUNT - 1u) % UHCI_INTR_TD_COUNT;
+    endpoint->toggle ^= 1u;
+    uhci_arm_intr_td(c, slot, head,
+                     endpoint->toggle ^ ((UHCI_INTR_TD_COUNT - 1u) & 1u), 1u);
     dma_sync_for_device(&c->dma);
+    slot->tds[tail].link = uhci_intr_td_ptr(c, slot, head);
+    slot->head = (head + 1u) % UHCI_INTR_TD_COUNT;
+    dma_sync_for_device(&c->dma);
+    uhci_resume_intr_queue(c, slot);
     return actual;
 }
 
@@ -527,30 +592,11 @@ static int uhci_bulk(usb_hci_t* hci, usb_device_t* device,
 static void uhci_device_release(usb_hci_t* hci, usb_device_t* device) {
     uhci_controller_t* c = hci->priv;
     if (!c || !device) return;
-    bool cleared[UHCI_MAX_INTR_SLOTS];
-    bool any = false;
     for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
-        cleared[i] = false;
-        if (c->mem->interrupts[i].used &&
-            c->mem->interrupts[i].device == device) {
-            if (c->mem->interrupts[i].endpoint) {
-                c->mem->interrupts[i].endpoint->hcd_priv = NULL;
-            }
-            c->mem->interrupts[i].used = false;
-            cleared[i] = true;
-            any = true;
+        uhci_intr_t* slot = &c->mem->interrupts[i];
+        if (slot->used && slot->device == device) {
+            uhci_release_intr_slot(c, slot);
         }
-    }
-    uhci_rebuild(c);
-    if (any) {
-        usb_delay_ms(2);
-        for (int i = 0; i < UHCI_MAX_INTR_SLOTS; i++) {
-            if (cleared[i]) {
-                memset(&c->mem->interrupts[i], 0,
-                       sizeof(c->mem->interrupts[i]));
-            }
-        }
-        dma_sync_for_device(&c->dma);
     }
 }
 
@@ -589,6 +635,10 @@ static void uhci_poll(usb_hci_t* hci) {
     uhci_controller_t* c = hci->priv;
     if (!c) return;
     uhci_ensure_running(c, false);
+    /* Allow the initial boot probes before the APIC ticks are running. */
+    uint64_t now = apic_get_ticks();
+    if (now && now < c->next_port_poll_tick) return;
+    c->next_port_poll_tick = now + 5u;
     for (uint8_t port = 1; port <= 2; port++) {
         uint16_t reg = c->io_base + (port == 1 ? 0x10 : 0x12);
         uint32_t bit = 1u << (port - 1);
@@ -698,9 +748,7 @@ int uhci_probe(const pci_device_t* device) {
     outb(c->io_base + 0x0C, 0x40);
 
     memset(c->mem, 0, sizeof(*c->mem));
-    c->mem->control_qh.head = 1;
-    c->mem->control_qh.element = 1;
-    uhci_rebuild(c);
+    uhci_init_schedule(c);
     uint32_t frame_phys = uhci_phys(c, c->mem->frame_list);
     if (frame_phys & 0xFFF) {
         log_printf("[UHCI] Frame list is not 4KB aligned\n");

@@ -8,7 +8,6 @@
 #include "keyboard.h"
 #include "log.h"
 #include "mm.h"
-#include "mouse.h"
 #include "pmm.h"
 #include "port.h"
 #include "scheduler.h"
@@ -41,6 +40,10 @@ int usable_ram_mb;
 static int g_mouse_x;
 static int g_mouse_y;
 static uint32_t g_mouse_buttons;
+static bool g_motion_pending;
+static uint64_t g_motion_tick;
+static bool g_deferred_input_valid;
+static input_event_t g_deferred_input;
 static bool g_started;
 static bool g_install_mode;
 
@@ -179,6 +182,8 @@ void ui_compat_init(void) {
     g_mouse_y = screen_h / 2;
     g_cursor_saved_valid = false;
     g_cursor_invalidated = false;
+    g_motion_pending = false;
+    g_deferred_input_valid = false;
     g_started = false;
 }
 
@@ -605,21 +610,70 @@ void ui_desktop_start(void) {
     g_started = true;
 }
 
-static void ui_update_pointer(input_event_t* event) {
-    if (event->type == INPUT_MOUSE_MOVE) {
-        if (event->is_absolute) {
-            g_mouse_x = event->abs_x;
-            g_mouse_y = event->abs_y;
-        } else {
-            g_mouse_x += event->dx;
-            g_mouse_y += event->dy;
-        }
-        if (g_mouse_x < 0) g_mouse_x = 0;
-        if (g_mouse_y < 0) g_mouse_y = 0;
-        if (g_mouse_x >= screen_w) g_mouse_x = screen_w - 1;
-        if (g_mouse_y >= screen_h) g_mouse_y = screen_h - 1;
-        g_mouse_buttons = event->buttons;
+static void ui_update_pointer(const input_event_t* event) {
+    if (event->is_absolute) {
+        g_mouse_x = event->abs_x;
+        g_mouse_y = event->abs_y;
+    } else {
+        g_mouse_x += event->dx;
+        g_mouse_y += event->dy;
     }
+    if (g_mouse_x < 0) g_mouse_x = 0;
+    if (g_mouse_y < 0) g_mouse_y = 0;
+    if (g_mouse_x >= screen_w) g_mouse_x = screen_w - 1;
+    if (g_mouse_y >= screen_h) g_mouse_y = screen_h - 1;
+}
+
+static bool ui_is_plain_motion(const input_event_t* event) {
+    return event->type == INPUT_MOUSE_MOVE && event->buttons == g_mouse_buttons;
+}
+
+static void ui_queue_motion(const input_event_t* event) {
+    /* Fold into the current position rather than adding all deltas first:
+       clamping each move preserves reversals at a screen edge. */
+    ui_update_pointer(event);
+    g_motion_tick = event->timestamp;
+    g_motion_pending = true;
+}
+
+static void ui_dispatch_wm(uint64_t tick, uint32_t buttons) {
+    uint32_t old_buttons = g_mouse_buttons;
+    g_mouse_buttons = buttons;
+    wm_set_input_event_tick((int)tick);
+    wm_update(backbuffer, g_mouse_x, g_mouse_y, (int)buttons,
+              (int)(buttons & ~old_buttons), (int)(old_buttons & ~buttons));
+}
+
+static bool ui_flush_motion(void) {
+    if (!g_motion_pending) return false;
+    g_motion_pending = false;
+    ui_dispatch_wm(g_motion_tick, g_mouse_buttons);
+    return true;
+}
+
+void ui_desktop_poll_pointer(void) {
+    if (!g_started || g_deferred_input_valid) return;
+
+    input_event_t event;
+    for (unsigned int i = 0; i < INPUT_QUEUE_SIZE && input_poll_event(&event); i++) {
+        if (!ui_is_plain_motion(&event)) {
+            /* Leave click, wheel and keyboard processing to the frame pass.
+               Nothing after this event may move the cursor ahead of it. */
+            g_deferred_input = event;
+            g_deferred_input_valid = true;
+            break;
+        }
+        ui_queue_motion(&event);
+    }
+
+    if (!g_cursor_saved_valid ||
+        (g_cursor_saved_x == g_mouse_x && g_cursor_saved_y == g_mouse_y)) return;
+    mouse_reset(backbuffer);
+    copy_rect_to_lfb(backbuffer, g_cursor_saved_x, g_cursor_saved_y, CURSOR_W, CURSOR_H);
+    ui_draw_cursor(backbuffer);
+    copy_rect_to_lfb(backbuffer, g_mouse_x, g_mouse_y, CURSOR_W, CURSOR_H);
+    gfx_accel_sync();
+    g_frame_lfb_dirty = false;
 }
 
 void ui_desktop_poll(void) {
@@ -630,7 +684,6 @@ void ui_desktop_poll(void) {
     }
     log_disk_poll();
     timer_update();
-    ps2_poll();
 
     int prev_mx = g_cursor_saved_x;
     int prev_my = g_cursor_saved_y;
@@ -650,34 +703,58 @@ void ui_desktop_poll(void) {
         g_drag_box_saved = false;
     }
 
+    bool updated = false;
+    bool keys_pending = false;
+    uint64_t key_tick = 0;
     input_event_t event;
-    while (input_poll_event(&event)) {
-        if (event.type == INPUT_KEY_DOWN) {
-            keyboard_push_virtual((int)event.code);
-        } else if (event.type == INPUT_MOUSE_MOVE) {
-            int pressed = 0;
-            int released = 0;
-            uint32_t old_buttons = g_mouse_buttons;
-            ui_update_pointer(&event);
-            pressed = (int)(g_mouse_buttons & ~old_buttons);
-            released = (int)(old_buttons & ~g_mouse_buttons);
-            wm_set_input_event_tick((int)event.timestamp);
-            wm_update(backbuffer, g_mouse_x, g_mouse_y,
-                      (int)g_mouse_buttons, pressed, released);
-        } else if (event.type == INPUT_MOUSE_BUTTON) {
-            uint32_t old_buttons = g_mouse_buttons;
-            g_mouse_buttons = event.buttons;
-            wm_set_input_event_tick((int)event.timestamp);
-            wm_update(backbuffer, g_mouse_x, g_mouse_y,
-                      (int)g_mouse_buttons,
-                      (int)(g_mouse_buttons & ~old_buttons),
-                      (int)(old_buttons & ~g_mouse_buttons));
-        } else if (event.type == INPUT_MOUSE_SCROLL) {
-            wm_mouse_wheel(g_mouse_x, g_mouse_y, event.wheel);
+    for (;;) {
+        if (g_deferred_input_valid) {
+            event = g_deferred_input;
+            g_deferred_input_valid = false;
+        } else if (!input_poll_event(&event)) {
+            break;
+        }
+
+        /* The move that carried this button state already sent its edge. */
+        if (event.type == INPUT_MOUSE_BUTTON && event.buttons == g_mouse_buttons) continue;
+        if (keys_pending && event.type != INPUT_KEY_DOWN && event.type != INPUT_KEY_UP) {
+            ui_dispatch_wm(key_tick, g_mouse_buttons);
+            keys_pending = false;
+            updated = true;
+        }
+        if (ui_is_plain_motion(&event)) {
+            ui_queue_motion(&event);
+            continue;
+        }
+
+        updated |= ui_flush_motion();
+        switch (event.type) {
+            case INPUT_KEY_DOWN:
+                keyboard_push_virtual((int)event.code);
+                keys_pending = true;
+                key_tick = event.timestamp;
+                break;
+            case INPUT_KEY_UP:
+                break;
+            case INPUT_MOUSE_MOVE: /* Motion and button edge in the same report. */
+                ui_update_pointer(&event);
+                /* fall through */
+            case INPUT_MOUSE_BUTTON:
+                ui_dispatch_wm(event.timestamp, event.buttons);
+                updated = true;
+                break;
+            case INPUT_MOUSE_SCROLL:
+                wm_set_input_event_tick((int)event.timestamp);
+                wm_mouse_wheel(g_mouse_x, g_mouse_y, event.wheel);
+                break;
         }
     }
-    wm_set_input_event_tick((int)apic_get_ticks());
-    wm_update(backbuffer, g_mouse_x, g_mouse_y, (int)g_mouse_buttons, 0, 0);
+    updated |= ui_flush_motion();
+    uint64_t now = apic_get_ticks();
+    if (keys_pending || !updated) {
+        ui_dispatch_wm(keys_pending ? key_tick : now, g_mouse_buttons);
+    }
+    wm_set_input_event_tick((int)now);
     wm_draw(backbuffer);
 
     int bx = 0, by = 0, bw = 0, bh = 0;

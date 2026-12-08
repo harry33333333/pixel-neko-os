@@ -7,6 +7,8 @@ iso_root/
 *.zip
 output*.txt
 .vscode/
+/error_log/
+/fix.md
 boot/limine/limine
 !boot/limine/*.bin
 !boot/limine/*.sys

@@ -127,9 +127,10 @@ static bool log_contains_ci(const char* text, const char* needle) {
 
 static bool log_line_is_urgent(const char* line) {
     if (!line || !line[0]) return false;
-    /* Never recurse on disk-logger messages or high-frequency HID move traffic */
+    /* Never recurse on disk-logger messages or flush on HID input traffic. */
     if (log_starts_with_ci(line, "[LOG  ]")) return false;
-    if (log_starts_with_ci(line, "[USBHID] report") ||
+    if (log_starts_with_ci(line, "[USBHID] KEY_DOWN") ||
+        log_starts_with_ci(line, "[USBHID] report") ||
         log_starts_with_ci(line, "[USBHID] MOUSE") ||
         log_starts_with_ci(line, "[USBHID] BUTTON") ||
         log_starts_with_ci(line, "[INPUT]")) {

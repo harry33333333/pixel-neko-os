@@ -201,6 +201,7 @@ struct usb_device {
 
 void usb_init(void);
 void usb_poll(void);
+void usb_poll_hid_only(void);
 void usb_delay_ms(uint32_t milliseconds);
 
 void usb_register_hci(usb_hci_t* hci);

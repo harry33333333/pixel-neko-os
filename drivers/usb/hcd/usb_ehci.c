@@ -76,6 +76,7 @@ typedef struct {
     uint8_t ports;
     uint32_t ports_seen;
     uint64_t retry_tick[16];
+    uint64_t next_port_poll_tick;
     bool companion_present;
 } ehci_controller_t;
 
@@ -474,6 +475,10 @@ static int ehci_port_reset(usb_hci_t* hci, uint8_t port) {
 static void ehci_poll(usb_hci_t* hci) {
     ehci_controller_t* c = hci->priv;
     if (!c) return;
+    /* Allow the initial boot probes before the APIC ticks are running. */
+    uint64_t now = apic_get_ticks();
+    if (now && now < c->next_port_poll_tick) return;
+    c->next_port_poll_tick = now + 5u;
     for (uint8_t port = 1; port <= c->ports; port++) {
         uint32_t reg = c->operational + 0x44 + 4u * (port - 1);
         uint32_t bit = 1u << (port - 1);

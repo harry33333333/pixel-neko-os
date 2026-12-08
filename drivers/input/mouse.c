@@ -24,10 +24,10 @@ static int g_mouse_x = 0;
 static int g_mouse_y = 0;
 static uint32_t g_buttons = 0;
 static int g_mouse_speed = 2;
-static bool g_mouse_ready = false;
-static bool g_controller_ready = false;
+static bool g_mouse_configured = false;
 static bool g_wheel_enabled = false;
-static volatile bool g_ps2_mouse_polling = false;
+static bool g_ps2_probed = false;
+static bool g_ps2_polling_ready = false;
 static mouse_button_event_t g_legacy_events[32];
 static volatile uint32_t g_legacy_head = 0;
 static volatile uint32_t g_legacy_tail = 0;
@@ -35,13 +35,6 @@ static volatile uint32_t g_legacy_tail = 0;
 static bool ps2_wait_write(void) {
     for (uint32_t i = 0; i < 100000; i++) {
         if ((inb(PS2_STATUS_PORT) & 0x02u) == 0) return true;
-    }
-    return false;
-}
-
-static bool ps2_wait_read(void) {
-    for (uint32_t i = 0; i < 100000; i++) {
-        if (inb(PS2_STATUS_PORT) & 0x01u) return true;
     }
     return false;
 }
@@ -65,42 +58,31 @@ static bool ps2_write_data(uint8_t value) {
     return true;
 }
 
-static bool ps2_read_data(uint8_t* value) {
-    if (!value || !ps2_wait_read()) return false;
-    *value = inb(PS2_DATA_PORT);
-    return true;
+static bool ps2_read_data(uint8_t* value, bool aux) {
+    for (uint32_t i = 0; i < 100000; i++) {
+        uint8_t status = inb(PS2_STATUS_PORT);
+        if (!(status & 0x01u)) continue;
+        uint8_t data = inb(PS2_DATA_PORT);
+        if (!(status & 0xC0u) && ((status & 0x20u) != 0) == aux) {
+            *value = data;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool ps2_mouse_command(uint8_t command) {
-    uint8_t response = 0;
-    if (!ps2_command(0xD4) || !ps2_write_data(command) ||
-        !ps2_read_data(&response)) {
-        return false;
-    }
-    return response == 0xFA;
+    uint8_t response;
+    return ps2_command(0xD4) && ps2_write_data(command) &&
+           ps2_read_data(&response, true) && response == 0xFA;
 }
 
 static bool ps2_mouse_set_rate(uint8_t rate) {
-    uint8_t response = 0;
-    if (!ps2_command(0xD4) || !ps2_write_data(0xF3) ||
-        !ps2_read_data(&response) || response != 0xFA) {
-        return false;
-    }
-    if (!ps2_command(0xD4) || !ps2_write_data(rate) ||
-        !ps2_read_data(&response)) {
-        return false;
-    }
-    return response == 0xFA;
+    return ps2_mouse_command(0xF3) && ps2_mouse_command(rate);
 }
 
 static bool ps2_mouse_identify(uint8_t* device_id) {
-    uint8_t response = 0;
-    if (!device_id || !ps2_command(0xD4) || !ps2_write_data(0xF2) ||
-        !ps2_read_data(&response) || response != 0xFA ||
-        !ps2_read_data(device_id)) {
-        return false;
-    }
-    return true;
+    return ps2_mouse_command(0xF2) && ps2_read_data(device_id, true);
 }
 
 static void legacy_push_button(uint32_t old_buttons, uint32_t new_buttons) {
@@ -125,29 +107,28 @@ void mouse_init(void) {
     g_packet_size = 3;
     g_sync_fail_count = 0;
     g_buttons = 0;
+    g_mouse_configured = false;
     g_wheel_enabled = false;
-    g_ps2_mouse_polling = false;
     g_mouse_speed = 2;
 
+    /* Inhibit both ports before reading the controller's command byte. */
+    if (!ps2_command(0xAD) || !ps2_command(0xA7) || !ps2_wait_write()) {
+        goto controller_fallback;
+    }
     ps2_drain();
-    uint8_t config = 0;
-    if (!ps2_command(0x20) || !ps2_read_data(&config)) {
-        log_printf("[PS2 ] Controller command byte unavailable; preserving firmware mapping.\n");
-        g_controller_ready = false;
-        return;
+    uint8_t config;
+    if (!ps2_command(0x20) || !ps2_read_data(&config, false)) {
+        goto controller_fallback;
     }
 
-    if (config & 0x20u) {
-        (void)ps2_command(0xA8);
+    uint8_t wanted = (uint8_t)((config | 0x41u) & ~0x32u);
+    /* Keep both clocks inhibited until their ports are explicitly enabled. */
+    if (!ps2_command(0x60) || !ps2_write_data((uint8_t)(wanted | 0x30u)) ||
+        !ps2_command(0xA8)) {
+        goto controller_fallback;
     }
 
-    uint8_t wanted = (uint8_t)((config | 0x43u) & ~0x30u);
-    if (!ps2_command(0x60) || !ps2_write_data(wanted)) {
-        log_printf("[PS2 ] Failed to enable IRQ1/IRQ12; using current mapping.\n");
-        g_controller_ready = false;
-        return;
-    }
-
+    ps2_drain();
     if (ps2_mouse_command(0xF6)) {
         uint8_t device_id = 0;
         if (ps2_mouse_set_rate(200) &&
@@ -158,19 +139,22 @@ void mouse_init(void) {
             g_wheel_enabled = true;
             g_packet_size = 4;
         }
-        if (!ps2_mouse_command(0xF4)) {
-            log_printf("[PS2 ] Mouse rejected streaming enable.\n");
-        } else {
-            g_mouse_ready = true;
-        }
+        g_mouse_configured = true;
     } else {
-        log_printf("[PS2 ] Mouse did not acknowledge sample-rate command.\n");
+        log_printf("[PS2 ] Mouse did not acknowledge set-defaults command.\n");
     }
 
-    g_controller_ready = true;
-    log_printf("[PS2 ] Controller ready: IRQ1 keyboard, IRQ12 mouse, wheel=%s, translation=%s.\n",
+    (void)ps2_command(0xAE);
+    log_printf("[PS2 ] Controller ready: IRQ1 keyboard, 1000Hz polled mouse (IRQ12 masked), wheel=%s, translation=%s.\n",
                g_wheel_enabled ? "on" : "off",
                (wanted & 0x40u) ? "on" : "off");
+    return;
+
+controller_fallback:
+    /* A failed command must not leave a firmware-configured port inhibited. */
+    (void)ps2_command(0xA8);
+    (void)ps2_command(0xAE);
+    log_printf("[PS2 ] Controller command byte setup failed; using polled firmware fallback.\n");
 }
 
 void mouse_handle_byte(uint8_t byte) {
@@ -221,11 +205,16 @@ void mouse_handle_byte(uint8_t byte) {
     }
 }
 
-void ps2_irq_handler(void) {
-    for (uint32_t budget = 0; budget < 32; budget++) {
+/* CPU 0 owns i8042; callers drain it with local interrupts disabled. */
+static void ps2_drain_input(uint32_t budget) {
+    while (budget--) {
         uint8_t status = inb(PS2_STATUS_PORT);
         if (!(status & 0x01u)) break;
         uint8_t data = inb(PS2_DATA_PORT);
+        if (status & 0xC0u) {
+            if (status & 0x20u) g_packet_index = 0;
+            continue;
+        }
         if (status & 0x20u) {
             mouse_handle_byte(data);
         } else {
@@ -236,48 +225,35 @@ void ps2_irq_handler(void) {
 
 static void irq1_handler(trap_frame_t* frame) {
     (void)frame;
-    ps2_irq_handler();
+    if (g_ps2_polling_ready) ps2_drain_input(32);
 }
 
-static void ps2_disable_aux_irq(void) {
-    ps2_drain();
-    uint8_t config = 0;
-    if (ps2_command(0x20) && ps2_read_data(&config)) {
-        uint8_t updated = (uint8_t)(config & ~0x02u);
-        if (ps2_command(0x60)) {
-            (void)ps2_write_data(updated);
-        }
-    }
-    ps2_drain();
-    g_packet_index = 0;
-}
-
-static void irq12_handler(trap_frame_t* frame) {
-    (void)frame;
-    static uint64_t s_last_tick = 0;
-    static uint32_t s_tick_irqs = 0;
-    uint64_t now = apic_get_ticks();
-    if (now != s_last_tick) {
-        s_last_tick = now;
-        s_tick_irqs = 0;
-    }
-    s_tick_irqs++;
-    ps2_irq_handler();
-    if (s_tick_irqs >= 128u && !g_ps2_mouse_polling) {
-        apic_mask_isa_irq(12);
-        ps2_disable_aux_irq();
-        g_ps2_mouse_polling = true;
-    }
+void ps2_timer_poll_1khz(void) {
+    if (g_ps2_polling_ready) ps2_drain_input(8);
 }
 
 void ps2_poll(void) {
-    if (!g_ps2_mouse_polling) return;
-    uint64_t flags = 0;
+    if (!g_ps2_polling_ready) return;
+    uint64_t flags;
     __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
-    ps2_irq_handler();
+    ps2_drain_input(32);
     if (flags & (1ULL << 9)) {
         __asm__ volatile ("sti" : : : "memory");
     }
+}
+
+void ps2_post_splash_reset(void) {
+    if (!g_ps2_probed || g_ps2_polling_ready) return;
+
+    /* Boot still owns the ports with IF clear. Start reporting only after
+       the splash has stopped reading raw i8042 data. */
+    ps2_drain();
+    g_packet_index = 0;
+    g_sync_fail_count = 0;
+    if (g_mouse_configured && !ps2_mouse_command(0xF4)) {
+        log_printf("[PS2 ] Mouse rejected streaming enable.\n");
+    }
+    g_ps2_polling_ready = true;
 }
 
 static bool ps2_driver_match(const device_t* device) {
@@ -286,18 +262,11 @@ static bool ps2_driver_match(const device_t* device) {
 
 static int ps2_driver_probe(device_t* device) {
     (void)device;
+    apic_mask_isa_irq(12);
     mouse_init();
-    ps2_drain();
-    g_packet_index = 0;
-    if (!g_mouse_ready && !g_controller_ready) {
-        log_printf("[PS2 ] Running in conservative firmware-emulation mode.\n");
-    }
     irq_install_handler(1, irq1_handler);
-    irq_install_handler(12, irq12_handler);
     apic_unmask_isa_irq(1);
-    if (!g_ps2_mouse_polling) {
-        apic_unmask_isa_irq(12);
-    }
+    g_ps2_probed = true;
     return 0;
 }
 

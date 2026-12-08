@@ -59,10 +59,7 @@ typedef struct {
     int32_t last_x;
     int32_t last_y;
     bool have_absolute_position;
-    uint32_t reports;
-    uint8_t last_report[8];
-    uint8_t last_report_len;
-    bool has_last_report;
+    uint8_t debug_reports;
     hid_descriptor_t descriptor;
 } hid_state_t;
 
@@ -517,8 +514,10 @@ static void process_keyboard(hid_state_t* hid, hid_report_layout_t* layout,
         uint32_t code = hid_usage_to_ascii(usage, shift, hid->caps_lock);
         current_codes[i] = code;
         if (code) {
-            log_printf("[USBHID] KEY_DOWN code=0x%x '%c'\n",
-                       code, (code >= 0x20 && code < 0x7F) ? (char)code : ' ');
+            if (log_is_full_mode()) {
+                log_printf("[USBHID] KEY_DOWN code=0x%x '%c'\n",
+                           code, (code >= 0x20 && code < 0x7F) ? (char)code : ' ');
+            }
             input_emit_key(code, true);
         }
     }
@@ -539,7 +538,7 @@ static int32_t clamp_i32(int32_t value, int32_t minimum, int32_t maximum) {
 static uint32_t g_last_combined_buttons = 0;
 
 static void process_mouse(hid_state_t* hid, hid_report_layout_t* layout,
-                          const uint8_t* report, int length) {
+                          const uint8_t* report, int length, bool debug_report) {
     if (layout->buttons_count) {
         hid->buttons = read_report_bits(
             report, length, layout->buttons_offset,
@@ -613,7 +612,7 @@ static void process_mouse(hid_state_t* hid, hid_report_layout_t* layout,
         hid->last_y = abs_y;
         hid->have_absolute_position = true;
 
-        if ((dx || dy) && hid->reports <= 8) {
+        if (debug_report && (dx || dy)) {
             log_printf("[USBHID] MOUSE dx=%d dy=%d buttons=%u\n",
                        dx, dy, buttons);
         }
@@ -625,7 +624,7 @@ static void process_mouse(hid_state_t* hid, hid_report_layout_t* layout,
          */
         x = clamp_i32(x, -32767, 32767);
         y = clamp_i32(y, -32767, 32767);
-        if ((x || y) && hid->reports <= 8) {
+        if (debug_report && (x || y)) {
             log_printf("[USBHID] MOUSE dx=%d dy=%d buttons=%u\n",
                        x, y, buttons);
         }
@@ -633,7 +632,7 @@ static void process_mouse(hid_state_t* hid, hid_report_layout_t* layout,
     }
 
     if (buttons != g_last_combined_buttons) {
-        if (hid->reports <= 8) {
+        if (debug_report) {
             log_printf("[USBHID] BUTTON buttons=%u\n", buttons);
         }
         input_emit_mouse_button(buttons);
@@ -916,7 +915,7 @@ void usb_hid_poll(void) {
             !hid->device->hci->intr_in) {
             continue;
         }
-        for (int pkt = 0; pkt < 4; pkt++) {
+        for (int pkt = 0; pkt < 16; pkt++) {
             uint8_t report[HID_REPORT_MAX_BYTES];
             memset(report, 0, sizeof(report));
             int length = hid->device->hci->intr_in(
@@ -924,22 +923,10 @@ void usb_hid_poll(void) {
                 hid->report_length);
             if (length <= 0) break;
 
-            int cmp_len = (length > 8) ? 8 : length;
-            bool full_log = log_is_full_mode();
-            bool report_changed = !hid->has_last_report ||
-                                  cmp_len != (int)hid->last_report_len ||
-                                  memcmp(report, hid->last_report,
-                                         (size_t)cmp_len) != 0;
-            if (cmp_len > 0) {
-                memcpy(hid->last_report, report, (size_t)cmp_len);
-                hid->last_report_len = (uint8_t)cmp_len;
-                hid->has_last_report = true;
-            }
-            if (full_log || report_changed) {
-                hid->reports++;
-                if (hid->reports <= 8) {
-                    log_hid_report_bytes(hid->device->address, report, length);
-                }
+            bool debug_report = log_is_full_mode() && hid->debug_reports < 8;
+            if (debug_report) {
+                hid->debug_reports++;
+                log_hid_report_bytes(hid->device->address, report, length);
             }
 
             int payload_offset = 0;
@@ -953,7 +940,7 @@ void usb_hid_poll(void) {
             }
             if (hid->mouse && (layout->buttons_count || layout->x_size ||
                                layout->y_size)) {
-                process_mouse(hid, layout, payload, payload_length);
+                process_mouse(hid, layout, payload, payload_length, debug_report);
             }
         }
     }

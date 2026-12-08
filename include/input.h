@@ -64,6 +64,5 @@ void input_emit_mouse_abs(int32_t abs_x, int32_t abs_y,
 void input_emit_mouse_button(uint32_t buttons);
 
 void ps2_input_init(void);
-void ps2_irq_handler(void);
 
 #endif /* _INPUT_H */

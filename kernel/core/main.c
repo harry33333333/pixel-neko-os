@@ -25,6 +25,7 @@
 #include "device.h"
 #include "pci.h"
 #include "input.h"
+#include "mouse.h"
 #include "usb_core.h"
 #include "usb_hid.h"
 #include "storage.h"
@@ -771,6 +772,7 @@ void kmain(void) {
     usb_init();
     for (int retry = 0; retry < 4; retry++) {
         usb_poll();
+        usb_poll_hid_only();
         usb_delay_ms(25);
     }
     boot_screen_tick();
@@ -891,6 +893,8 @@ void kmain(void) {
     smp_init();
     log_disk_flush();
 
-    // 25. Hardware IRQs are enabled by the initial IRET to the selected thread.
+    // 25. Splash no longer owns i8042; start reporting just before enabling IRQs.
+    ps2_post_splash_reset();
+    // Hardware IRQs are enabled by the initial IRET to the selected thread.
     scheduler_start();
 }

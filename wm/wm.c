@@ -2327,11 +2327,16 @@ static void wm_push_ime_commit(wm_dyn_win_t* dw, const char* utf8) {
 void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_release)
 {
     static int last_processed_tick = 0;
+    static int last_status_tick = -1;
+    static net_info_t net_state;
     int dt = global_tick - last_processed_tick;
     if (dt < 0) dt = 0;
 
-    net_info_t net_state;
-    net_get_info(&net_state);
+    if (global_tick != last_status_tick) {
+        last_status_tick = global_tick;
+        net_get_info(&net_state);
+        wm_sync_volume_state();
+    }
     int net_x = 0, net_w = 0;
     notification_net_span(&net_x, &net_w);
     int net_hover = net_state.present && my >= 0 && my < 20 &&
@@ -2434,8 +2439,6 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             need_mr = 1;
         }
     }
-
-    wm_sync_volume_state();
 
     if (g_pxe_present_dirty && !wm_is_dragging()) {
         g_pxe_present_dirty = 0;

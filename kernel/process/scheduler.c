@@ -10,6 +10,7 @@
 #include "spinlock.h"
 #include "neko_abi.h"
 #include "log.h"
+#include "mouse.h"
 #include "usb_core.h"
 #include "ui_compat.h"
 #include "power.h"
@@ -610,41 +611,58 @@ void scheduler_wake_compositor(void) {
     scheduler_wake_thread(g_compositor_thread);
 }
 
+static void scheduler_compositor_frame(void) {
+    usb_poll();
+    audio_poll();
+    net_poll();
+    ui_desktop_poll();
+    if (g_net_smoke_requested) {
+        net_info_t info;
+        net_get_info(&info);
+        if (info.ip) {
+            g_net_smoke_requested = false;
+            int rc = pxe_launch_builtin_app("browser.pxe", "http://10.0.2.100:8080/smoke", false);
+            log_printf("[NET TEST] Browser launch returned %d\n", rc);
+        }
+    }
+    audio_poll();
+    scheduler_reap_zombies();
+
+    if (g_acpi_shutdown_test_requested && g_tick_count_100hz >= 200) {
+        g_acpi_shutdown_test_requested = false;
+        log_printf("[ACPI TEST] Scheduler alive; starting direct S5 shutdown test\n");
+        sys_shutdown();
+    }
+}
+
 void scheduler_compositor_entry(void) {
+    const uint64_t input_interval_ns = 4000000ULL;
     uint64_t next_frame_ns = cpu_monotonic_ns();
+    uint64_t next_input_ns = next_frame_ns;
     for (;;) {
-        usb_poll();
-        audio_poll();
-        net_poll();
-        ui_desktop_poll();
-        if (g_net_smoke_requested) {
-            net_info_t info;
-            net_get_info(&info);
-            if (info.ip) {
-                g_net_smoke_requested = false;
-                int rc = pxe_launch_builtin_app("browser.pxe", "http://10.0.2.100:8080/smoke", false);
-                log_printf("[NET TEST] Browser launch returned %d\n", rc);
+        uint64_t now_ns = cpu_monotonic_ns();
+        bool frame_due = now_ns >= next_frame_ns;
+        if (now_ns >= next_input_ns) {
+            usb_poll_hid_only();
+            ps2_poll();
+            if (!frame_due) ui_desktop_poll_pointer();
+            next_input_ns += input_interval_ns;
+            now_ns = cpu_monotonic_ns();
+            if (next_input_ns <= now_ns) next_input_ns = now_ns + input_interval_ns;
+        }
+        if (frame_due) {
+            scheduler_compositor_frame();
+            int hz = gfx_accel_get_current_refresh_hz();
+            if (hz < 60) hz = 60;
+            if (hz > 240) hz = 240;
+            uint64_t frame_ns = 1000000000ULL / (uint64_t)(unsigned int)hz;
+            next_frame_ns += frame_ns;
+            now_ns = cpu_monotonic_ns();
+            if (next_frame_ns <= now_ns || next_frame_ns - now_ns > frame_ns * 2ULL) {
+                next_frame_ns = now_ns + frame_ns;
             }
         }
-        audio_poll();
-        scheduler_reap_zombies();
-
-        if (g_acpi_shutdown_test_requested && g_tick_count_100hz >= 200) {
-            g_acpi_shutdown_test_requested = false;
-            log_printf("[ACPI TEST] Scheduler alive; starting direct S5 shutdown test\n");
-            sys_shutdown();
-        }
-
-        int hz = gfx_accel_get_current_refresh_hz();
-        if (hz < 60) hz = 60;
-        if (hz > 240) hz = 240;
-        uint64_t frame_ns = 1000000000ULL / (uint64_t)(unsigned int)hz;
-        uint64_t now_ns = cpu_monotonic_ns();
-        next_frame_ns += frame_ns;
-        if (next_frame_ns <= now_ns || next_frame_ns - now_ns > frame_ns * 2ULL) {
-            next_frame_ns = now_ns + frame_ns;
-        }
-        scheduler_block_current_ns(next_frame_ns);
+        scheduler_block_current_ns(next_input_ns < next_frame_ns ? next_input_ns : next_frame_ns);
         scheduler_yield_kernel();
     }
 }

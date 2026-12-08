@@ -8,6 +8,7 @@
 #include "port.h"
 #include "log.h"
 #include "idt.h"
+#include "mouse.h"
 
 static volatile uint8_t* g_lapic_virt = NULL;
 static volatile uint8_t* g_ioapic_virt = NULL;
@@ -119,8 +120,9 @@ void ioapic_set_entry(uint8_t gsi, uint8_t vector, uint8_t apic_id, uint16_t fla
 
     uint32_t high = ((uint32_t)apic_id) << 24;
 
-    ioapic_write(IOAPIC_REDTBL(gsi), low);
+    ioapic_write(IOAPIC_REDTBL(gsi), low | (1u << 16));
     ioapic_write(IOAPIC_REDTBL(gsi) + 1, high);
+    if (!masked) ioapic_write(IOAPIC_REDTBL(gsi), low);
 }
 
 void apic_enable_pci_irq(uint8_t irq_line) {
@@ -177,6 +179,7 @@ static void apic_timer_handler(trap_frame_t* frame) {
             g_lapic_ticks_ms = ms;
             g_lapic_ticks_100hz = ms / 10ULL;
         }
+        ps2_timer_poll_1khz();
         audio_service_dma_irq();
     }
 }
@@ -343,7 +346,7 @@ void apic_init(void) {
     uint32_t mouse_gsi = acpi_remap_irq(12);
     uint16_t mouse_flags = acpi_get_irq_flags(12);
     ioapic_set_entry((uint8_t)mouse_gsi, 44, bsp_id, mouse_flags, true);
-    log_printf("[APIC] Routed IRQ 12 (Mouse) to GSI %u, Vector 44 (masked until PS/2 ready)\n", mouse_gsi);
+    log_printf("[APIC] Routed IRQ 12 (Mouse) to GSI %u, Vector 44 (masked; PS/2 mouse polled)\n", mouse_gsi);
 
     acpi_set_apic_mode();
     log_printf("[APIC] Modern Interrupt Subsystem (LAPIC/IOAPIC) initialized successfully.\n");
