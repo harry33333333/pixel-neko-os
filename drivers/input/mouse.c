@@ -278,9 +278,9 @@ static device_driver_t g_ps2_driver = {
 };
 
 void ps2_input_init(void) {
+    g_ps2_polling_ready = false;
+    g_ps2_probed = false;
     keyboard_init();
-    g_controller_ready = false;
-    g_mouse_ready = false;
 
     bus_t* isa = bus_find(BUS_TYPE_ISA);
     if (!isa) isa = bus_register("isa", BUS_TYPE_ISA);
