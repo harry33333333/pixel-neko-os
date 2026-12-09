@@ -92,18 +92,18 @@ static int test_get_timing_ex(int w, int h, int refresh_hz, pdv_display_timing_t
     (void)refresh_hz;
     if (w == 1280 && h == 1024) {
         *out = (pdv_display_timing_t){
-            .width = 1280, .height = 1024, .refresh_hz = 60, .pixel_clock_khz = 108000,
-            .h_display = 1280, .h_sync_start = 1328, .h_sync_end = 1440, .h_total = 1688,
-            .v_display = 1024, .v_sync_start = 1025, .v_sync_end = 1028, .v_total = 1066,
+            .h_display = 1280, .h_total = 1688, .h_sync_start = 1328, .h_sync_end = 1440,
+            .v_display = 1024, .v_total = 1066, .v_sync_start = 1025, .v_sync_end = 1028,
+            .pixel_clock_khz = 108000, .refresh_hz = 60,
             .h_sync_positive = 1, .v_sync_positive = 1,
         };
         return 1;
     }
     if (w == 1280 && h == 720) {
         *out = (pdv_display_timing_t){
-            .width = 1280, .height = 720, .refresh_hz = 60, .pixel_clock_khz = 74250,
-            .h_display = 1280, .h_sync_start = 1390, .h_sync_end = 1430, .h_total = 1650,
-            .v_display = 720, .v_sync_start = 725, .v_sync_end = 730, .v_total = 750,
+            .h_display = 1280, .h_total = 1650, .h_sync_start = 1390, .h_sync_end = 1430,
+            .v_display = 720, .v_total = 750, .v_sync_start = 725, .v_sync_end = 730,
+            .pixel_clock_khz = 74250, .refresh_hz = 60,
             .h_sync_positive = 1, .v_sync_positive = 1,
         };
         return 1;
