@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "wallpaper.h"
+#include "scheduler.h"
 #include "ui_memory.h"
 
 static int g_wp_active = 0;
@@ -115,6 +116,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
 
     if (g_wp_mode == WP_MODE_STRETCH) {
         for (int y = 0; y < sh; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
             int sy = (y * ih) / sh;
             const unsigned int* src_row = &g_wp_pixels[sy * iw];
             for (int x = 0; x < sw; x++) {
@@ -124,6 +126,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
         }
     } else if (g_wp_mode == WP_MODE_TILE) {
         for (int y = 0; y < sh; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
             int sy = y % ih;
             const unsigned int* src_row = &g_wp_pixels[sy * iw];
             for (int x = 0; x < sw; x++) {
@@ -139,6 +142,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
             int target_w = (int)(((unsigned int)iw * (unsigned int)sh) / (unsigned int)ih);
             int crop_x = (target_w - sw) / 2;
             for (int y = 0; y < sh; y++) {
+                if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
                 int sy = (y * ih) / target_h;
                 const unsigned int* src_row = &g_wp_pixels[sy * iw];
                 for (int x = 0; x < sw; x++) {
@@ -154,6 +158,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
             int target_h = (int)(((unsigned int)ih * (unsigned int)sw) / (unsigned int)iw);
             int crop_y = (target_h - sh) / 2;
             for (int y = 0; y < sh; y++) {
+                if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
                 int sy = (int)(((unsigned int)(y + crop_y) * (unsigned int)ih) / (unsigned int)target_h);
                 if (sy < 0) sy = 0;
                 if (sy >= ih) sy = ih - 1;
@@ -182,6 +187,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
         }
 
         for (int y = 0; y < sh; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
             if (y < dy || y >= dy + dh) {
                 for (int x = 0; x < sw; x++) put_wp_pixel(backbuf, x, y, 0xFF000000, sbpp, spitch);
             } else {
@@ -202,6 +208,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
         int dx = (sw - iw) / 2;
         int dy = (sh - ih) / 2;
         for (int y = 0; y < sh; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
             int sy = y - dy;
             if (sy < 0 || sy >= ih) {
                 for (int x = 0; x < sw; x++) {

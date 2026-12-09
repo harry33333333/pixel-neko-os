@@ -39,6 +39,7 @@ static int g_mouse_x;
 static int g_mouse_y;
 static uint32_t g_mouse_buttons;
 static bool g_motion_pending;
+static bool g_dispatching_input;
 static uint64_t g_motion_tick;
 static bool g_deferred_input_valid;
 static input_event_t g_deferred_input;
@@ -284,6 +285,21 @@ static bool ui_lfb_matches_bpp(int bpp) {
     return false;
 }
 
+static void ui_blit_lfb_rect(uint8_t* dst, const uint8_t* src,
+                             uint32_t src_pitch, uint32_t row_bytes, uint32_t height) {
+    const uint32_t dst_pitch = g_main_surface.pitch;
+    if (!g_hw_cursor_active || height <= 32U) {
+        fb_blit_wc_rect(dst, dst_pitch, src, src_pitch, row_bytes, height);
+        return;
+    }
+    for (uint32_t row = 0; row < height; row += 32U) {
+        uint32_t rows = height - row > 32U ? 32U : height - row;
+        fb_blit_wc_rect(dst + (size_t)row * dst_pitch, dst_pitch,
+                        src + (size_t)row * src_pitch, src_pitch, row_bytes, rows);
+        scheduler_compositor_pointer_checkpoint();
+    }
+}
+
 void copy_rect_to_lfb(const unsigned char* source, int x, int y,
                       int width, int height) {
     if (!source || !lfb) return;
@@ -312,9 +328,8 @@ void copy_rect_to_lfb(const unsigned char* source, int x, int y,
                 lfb + (size_t)y * (size_t)g_main_surface.pitch + (size_t)x * bpp_bytes;
             const uint8_t* src_base =
                 source + (size_t)y * (size_t)screen_pitch + (size_t)x * bpp_bytes;
-            fb_blit_wc_rect(dst_base, g_main_surface.pitch,
-                            src_base, (uint32_t)screen_pitch,
-                            (uint32_t)width * bpp_bytes, (uint32_t)height);
+            ui_blit_lfb_rect(dst_base, src_base, (uint32_t)screen_pitch,
+                             (uint32_t)width * bpp_bytes, (uint32_t)height);
         } else {
             for (int row = 0; row < height; row++) {
                 int sy = y + row;
@@ -323,6 +338,7 @@ void copy_rect_to_lfb(const unsigned char* source, int x, int y,
                                   surface_pixel_to_rgb32(source,
                                                          x + column, sy));
                 }
+                if ((row & 31) == 31) scheduler_compositor_pointer_checkpoint();
             }
             boot_framebuffer_flush();
         }
@@ -396,9 +412,8 @@ bool copy_direct_surface_to_lfb(const void* src_pixels, int src_pitch, uint32_t 
         lfb + (size_t)dst_y * (size_t)g_main_surface.pitch + (size_t)dst_x * bpp_bytes;
     const uint8_t* src_base =
         (const uint8_t*)src_pixels + (size_t)src_y * (size_t)src_pitch + (size_t)src_x * bpp_bytes;
-    fb_blit_wc_rect(dst_base, g_main_surface.pitch,
-                    src_base, (uint32_t)src_pitch,
-                    (uint32_t)width * bpp_bytes, (uint32_t)height);
+    ui_blit_lfb_rect(dst_base, src_base, (uint32_t)src_pitch,
+                     (uint32_t)width * bpp_bytes, (uint32_t)height);
     gfx_accel_present_rect(dst_x, dst_y, width, height);
     g_frame_lfb_dirty = true;
     return true;
@@ -644,6 +659,9 @@ static void ui_queue_motion(const input_event_t* event) {
 static void ui_dispatch_wm(uint64_t tick, uint32_t buttons) {
     uint32_t old_buttons = g_mouse_buttons;
     g_mouse_buttons = buttons;
+    /* Publish the pointer before delivering input to possibly expensive WM
+     * work (app wakes, desktop refresh and dirty window composition). */
+    (void)ui_update_hardware_cursor();
     wm_set_input_event_tick((int)tick);
     wm_update(backbuffer, g_mouse_x, g_mouse_y, (int)buttons,
               (int)(buttons & ~old_buttons), (int)(old_buttons & ~buttons));
@@ -656,11 +674,17 @@ static bool ui_flush_motion(void) {
     return true;
 }
 
-void ui_desktop_poll_pointer(void) {
-    if (!g_started || g_deferred_input_valid) return;
+bool ui_desktop_uses_hw_cursor(void) {
+    return g_started && g_hw_cursor_active;
+}
+
+void ui_desktop_poll_pointer(bool hardware_only) {
+    if (!g_started || g_dispatching_input || g_deferred_input_valid ||
+        (hardware_only && !g_hw_cursor_active)) return;
 
     input_event_t event;
     for (unsigned int i = 0; i < INPUT_QUEUE_SIZE && input_poll_event(&event); i++) {
+        if (event.type == INPUT_MOUSE_BUTTON && event.buttons == g_mouse_buttons) continue;
         if (!ui_is_plain_motion(&event)) {
             /* Leave click, wheel and keyboard processing to the frame pass.
                Nothing after this event may move the cursor ahead of it. */
@@ -671,7 +695,7 @@ void ui_desktop_poll_pointer(void) {
         ui_queue_motion(&event);
     }
 
-    if (ui_update_hardware_cursor()) return;
+    if (ui_update_hardware_cursor() || hardware_only) return;
     if (!g_cursor_saved_valid ||
         (g_cursor_saved_x == g_mouse_x && g_cursor_saved_y == g_mouse_y)) return;
     mouse_reset(backbuffer);
@@ -682,13 +706,16 @@ void ui_desktop_poll_pointer(void) {
     g_frame_lfb_dirty = false;
 }
 
+void ui_desktop_poll_maintenance(void) {
+    if (!g_started) return;
+    if (vfs_sync_usb_drives()) wm_notify_media_changed();
+    scheduler_compositor_pointer_checkpoint();
+    log_disk_poll();
+}
+
 void ui_desktop_poll(void) {
     if (!g_started) return;
     g_frame_lfb_dirty = false;
-    if (vfs_sync_usb_drives()) {
-        wm_notify_media_changed();
-    }
-    log_disk_poll();
     timer_update();
 
     int prev_mx = g_cursor_saved_x;
@@ -709,6 +736,9 @@ void ui_desktop_poll(void) {
         g_drag_box_saved = false;
     }
 
+    /* WM handlers can paint. Their checkpoints must not consume input
+     * while we hold an older event that has not yet been dispatched. */
+    g_dispatching_input = true;
     bool updated = false;
     bool keys_pending = false;
     uint64_t key_tick = 0;
@@ -760,6 +790,7 @@ void ui_desktop_poll(void) {
     if (keys_pending || !updated) {
         ui_dispatch_wm(keys_pending ? key_tick : now, g_mouse_buttons);
     }
+    g_dispatching_input = false;
     wm_set_input_event_tick((int)now);
     wm_draw(backbuffer);
 

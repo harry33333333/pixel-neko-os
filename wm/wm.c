@@ -1525,6 +1525,7 @@ static void draw_others(unsigned char* v, int dgw)
             const wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
             if (dw->used) {
                 blit_dyn_window(v, dw, (active_win == id));
+                scheduler_compositor_pointer_checkpoint();
             }
         }
     }
@@ -1898,12 +1899,14 @@ void wm_draw(unsigned char* v){
             if (g_desktop_pattern < 0 || g_desktop_pattern > 5) g_desktop_pattern = 0;
             if (g_desktop_pattern == 5) {
                 for (int y = 0; y < screen_h; y++) {
+                    if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
                     for (int x = 0; x < screen_w; x++) {
                         PUT_PIXEL(v, x, y, 7);
                     }
                 }
             } else {
                 for (int y = 0; y < screen_h; y++) {
+                    if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
                     unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
                     for (int x = 0; x < screen_w; x++) {
                         unsigned char c = (row_pat & (0x80 >> (x & 7))) ? 8 : 7;

@@ -39,6 +39,8 @@ static const pdv_kernel_api_t* g_kapi;
 #define NV_PCIO_HEAD_STRIDE    0x00002000U
 #define NV_CRTC_PITCH_REG      0x00000820U
 #define NV_CRTC_START_REG      0x00000800U
+#define NV_CRTC_CONFIG_REG     0x00000804U
+#define NV_CRTC_CONFIG_MMIO_START 1U
 #define NV_HEAD_CONTROL_REG    0x00000860U
 #define NV_SECOND_HEAD_REG     0x00002860U
 #define NV_RAMDAC_PLL_REG      0x00000500U
@@ -52,6 +54,33 @@ static const pdv_kernel_api_t* g_kapi;
 #define NV_RAMDAC_GENERAL_PIPE_MASK (3U << 28)
 #define NV_RAMDAC_GENERAL_PIPE_LONG (2U << 28)
 #define NV_RAMDAC_630_REG      0x00000630U
+
+#define NV43_PLL_CTRL           0x0580U
+#define NV43_PLL_STAGE2_ENABLE  (1U << 31)
+#define NV43_PLL_STAGE2_X4      0x80000401U
+#define NV43_FP_VERT            0x0800U
+#define NV43_FP_HORIZ           0x0820U
+#define NV43_FP_TG_CONTROL      0x0848U
+#define NV43_FP_DEBUG1          0x0884U
+#define NV43_FP_DEBUG2          0x0888U
+#define NV43_FP_MODE_MASK       (3U << 8)
+#define NV43_FP_MODE_CENTER     (1U << 8)
+#define NV43_FP_POLARITY_MASK   0x33U
+#define NV43_FP_DISPEN_MASK     (3U << 28)
+#define NV43_FP_DISPEN_POS      (1U << 28)
+#define NV43_FP_DISPEN_OFF      (2U << 28)
+#define NV43_FP_TIMING_WORDS    7U
+
+typedef struct {
+    uint32_t vertical[NV43_FP_TIMING_WORDS];
+    uint32_t horizontal[NV43_FP_TIMING_WORDS];
+} nv43_fp_timing_t;
+
+static const uint8_t g_nv43_scanout_crtc_regs[] = { 0x14, 0x17, 0x18, 0x42 };
+static int g_nv43_digital;
+static int g_nv43_tv;
+static int g_nv43_pll_single_stage;
+static uint32_t g_nv43_pll_stage2;
 
 /* NV43 only: register layout cross-checked with X.Org nv and Envytools. */
 #define NV43_PMC_ENABLE          0x00000200U
@@ -231,13 +260,38 @@ static volatile unsigned char* nvidia_pcio(void) {
 }
 
 static volatile unsigned char* nvidia_pvio(void) {
-    return g_regs ? g_regs + NV_PVIO_BASE : 0;
+    return g_regs ? g_regs + NV_PVIO_BASE +
+                    (g_nv43.eligible ? (unsigned int)g_head * NV_HEAD_STRIDE : 0U) : 0;
 }
 
 static unsigned char nvidia_read_misc(void);
 
 static unsigned int nvidia_crtc_index_port(void) {
     return (nvidia_read_misc() & 0x01U) ? 0x03D4U : 0x03B4U;
+}
+
+/* NV43 has per-head VGA register windows, but the VGA owner is on head 0. */
+static volatile unsigned char* nv43_owner_port(void) {
+    unsigned int port = (pdv_mmio_read8(g_regs + NV_PVIO_BASE + 0x03CCU) & 1U) ?
+                        0x03D4U : 0x03B4U;
+    return g_regs + NV_PCIO_BASE + port;
+}
+
+static uint8_t nv43_read_owner(void) {
+    volatile unsigned char* port = nv43_owner_port();
+    pdv_mmio_write8(port, 0x44U);
+    return pdv_mmio_read8(port + 1);
+}
+
+static void nv43_write_owner(uint8_t owner) {
+    volatile unsigned char* port = nv43_owner_port();
+    pdv_mmio_write8(port, 0x1FU);
+    uint8_t lock = pdv_mmio_read8(port + 1);
+    pdv_mmio_write8(port + 1, 0x57U);
+    pdv_mmio_write8(port, 0x44U);
+    pdv_mmio_write8(port + 1, owner);
+    pdv_mmio_write8(port, 0x1FU);
+    pdv_mmio_write8(port + 1, lock);
 }
 
 static unsigned int nvidia_vga_status_port(void) {
@@ -334,7 +388,97 @@ typedef struct {
     unsigned char attribute[21];
     unsigned int head_control;
     unsigned int second_head_control;
+    unsigned int nv43_crtc_config;
+    uint8_t nv43_scanout_crtc[sizeof(g_nv43_scanout_crtc_regs)];
+    nv43_fp_timing_t fp_timing;
+    uint32_t fp_debug[2];
 } nvidia_mode_state_t;
+
+static uint32_t nv43_pll_bypass(int head) {
+    return head ? (1U << 28) : (1U << 8);
+}
+
+/* The firmware's desktop dimensions need not be the signal timings. Derive
+ * the reference from the crystal/second stage, not from a guessed boot mode. */
+static uint32_t nv43_clock_reference(uint32_t crystal, uint32_t ctrl, uint32_t stage2,
+                                     int head, int* single, uint32_t* actual_stage2) {
+    if (ctrl != 0xFFFFFFFFU && ((ctrl & nv43_pll_bypass(head)) ||
+        (stage2 != 0xFFFFFFFFU && !(stage2 & NV43_PLL_STAGE2_ENABLE)))) {
+        *single = 1;
+        *actual_stage2 = stage2;
+        return crystal;
+    }
+    *single = 0;
+    uint32_t m = stage2 & 0xFFU, n = (stage2 >> 8) & 0xFFU;
+    if (ctrl != 0xFFFFFFFFU && stage2 != 0xFFFFFFFFU && m && n) {
+        uint32_t ref = (crystal * n + m / 2U) / m;
+        if (ref >= 12000U && ref <= 500000U) {
+            *actual_stage2 = stage2;
+            return ref;
+        }
+    }
+    *actual_stage2 = NV43_PLL_STAGE2_X4;
+    return crystal * 4U;
+}
+
+static int nv43_timing_valid(const pdv_display_timing_t* t, int w, int h) {
+    return (int)t->h_display == w && (int)t->v_display == h &&
+           t->h_display < t->h_sync_start && t->h_sync_start < t->h_sync_end &&
+           t->h_sync_end < t->h_total && t->h_total / 8U <= 516U &&
+           t->v_display < t->v_sync_start && t->v_sync_start < t->v_sync_end &&
+           t->v_sync_end < t->v_total && t->v_total <= 4096U;
+}
+
+static void nv43_build_fp_timing(const pdv_display_timing_t* t, nv43_fp_timing_t* fp) {
+    /* Each bank: display end, total, CRTC sync, sync start/end, valid start/end.
+     * Full-pixel timing registers (not the VGA character-clock counts). */
+    *fp = (nv43_fp_timing_t){
+        .vertical = {t->v_display - 1U, t->v_total - 1U, t->v_total - 6U,
+                     t->v_sync_start - 1U, t->v_sync_end - 1U, 0, t->v_display - 1U},
+        .horizontal = {t->h_display - 1U, t->h_total - 1U, t->h_display,
+                       t->h_sync_start - 1U, t->h_sync_end - 1U, 0, t->h_display - 1U},
+    };
+}
+
+static uint32_t nv43_fp_control(uint32_t old, const pdv_display_timing_t* t) {
+    /* Send the requested timing to the monitor; do not scale against the
+     * previous firmware mode. Preserve interface width and board routing. */
+    return (old & ~(NV43_FP_MODE_MASK | NV43_FP_POLARITY_MASK | NV43_FP_DISPEN_MASK)) |
+           NV43_FP_MODE_CENTER | NV43_FP_DISPEN_POS |
+           (t->h_sync_positive ? (1U << 4) : 0) | (t->v_sync_positive ? 1U : 0);
+}
+
+static void nv43_write_fp_timing(const nv43_fp_timing_t* fp) {
+    for (unsigned int i = 0; i < NV43_FP_TIMING_WORDS; ++i) {
+        nvidia_ramdac_write(NV43_FP_VERT + i * 4U, fp->vertical[i]);
+        nvidia_ramdac_write(NV43_FP_HORIZ + i * 4U, fp->horizontal[i]);
+    }
+}
+
+static int nv43_verify_active(const pdv_display_timing_t* timing) {
+    uint32_t hd = nv_vga_read(0x01) | ((nv_vga_read(0x2D) & 2U) << 7);
+    uint32_t overflow = nv_vga_read(0x07);
+    uint32_t vd = nv_vga_read(0x12) | ((overflow & 2U) << 7) |
+                  ((overflow & 0x40U) << 3) | ((nv_vga_read(0x25) & 2U) << 9) |
+                  ((nv_vga_read(0x41) & 4U) << 9);
+    uint32_t w = (hd + 1U) * 8U, h = vd + 1U;
+    if (w != (uint32_t)timing->h_display || h != (uint32_t)timing->v_display) {
+        klog_info("[NV43] CRTC active %ux%u, expected %ux%u", w, h,
+                  timing->h_display, timing->v_display);
+        return 0;
+    }
+    if (!g_nv43_digital) return 1;
+    nv43_fp_timing_t expected;
+    nv43_build_fp_timing(timing, &expected);
+    for (unsigned int i = 0; i < NV43_FP_TIMING_WORDS; ++i) {
+        if (nvidia_ramdac_read(NV43_FP_HORIZ + i * 4U) != expected.horizontal[i] ||
+            nvidia_ramdac_read(NV43_FP_VERT + i * 4U) != expected.vertical[i]) {
+            klog_info("[NV43] TMDS timing readback mismatch (word %u)", i);
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static int nvidia_calc_vpll(uint32_t target_khz, uint32_t ref_khz,
                             uint32_t* out_pll);
@@ -376,7 +520,8 @@ static int nvidia_g7x_hw_supports_mode_ex(int w, int h, int bpp, int refresh_hz)
         timing.pixel_clock_khz > g_max_pclk_khz) {
         return 0;
     }
-    uint32_t ref_khz = g_has_boot_vpll ? g_vpll_ref_khz : (g_crystal_khz * 4U);
+    if (g_nv43.eligible && (g_nv43_tv || !nv43_timing_valid(&timing, w, h))) return 0;
+    uint32_t ref_khz = (g_nv43.eligible || g_has_boot_vpll) ? g_vpll_ref_khz : (g_crystal_khz * 4U);
     uint32_t vpll_check = 0;
     if (!nvidia_calc_vpll(timing.pixel_clock_khz, ref_khz, &vpll_check)) {
         return 0;
@@ -584,13 +729,16 @@ static void nvidia_save_mode_state(nvidia_mode_state_t* state) {
         state->dac0[index] = nvidia_ramdac0_read(dac0_regs[index]);
     }
     volatile unsigned char* pcio = nvidia_pcio();
+    uint8_t extended_lock = nv_vga_read(0x1F);
     state->crtc_select = 0;
-    if (pcio) {
-        unsigned int index_port = nvidia_crtc_index_port();
-        pdv_mmio_write8(pcio + index_port, 0x1FU);
-        pdv_mmio_write8(pcio + index_port + 1U, 0x57U);
-        pdv_mmio_write8(pcio + index_port, 0x44U);
-        state->crtc_select = pdv_mmio_read8(pcio + index_port + 1U);
+    if (g_nv43.eligible) {
+        state->crtc_select = nv43_read_owner();
+        nv43_write_owner(g_head ? 3U : 0U);
+        extended_lock = nv_vga_read(0x1F);
+        nv_vga_write(0x1F, 0x57U);
+    } else if (pcio) {
+        nv_vga_write(0x1F, 0x57U);
+        state->crtc_select = nv_vga_read(0x44);
     }
     state->head_control =
         g_regs ? pdv_mmio_read32(g_regs + NV_PCRTC_BASE +
@@ -600,7 +748,21 @@ static void nvidia_save_mode_state(nvidia_mode_state_t* state) {
                                  NV_SECOND_HEAD_REG) : 0xFFFFFFFFU;
     for (size_t index = 0;
          index < sizeof(g_nv_crtc_state_regs); index++) {
-        state->crtc[index] = nv_vga_read(g_nv_crtc_state_regs[index]);
+        unsigned char index_reg = g_nv_crtc_state_regs[index];
+        state->crtc[index] = index_reg == 0x1F ? extended_lock : nv_vga_read(index_reg);
+    }
+    if (g_nv43.eligible) {
+        state->nv43_crtc_config = nvidia_pcrtc_read(NV_CRTC_CONFIG_REG);
+        for (size_t i = 0; i < sizeof(g_nv43_scanout_crtc_regs); ++i)
+            state->nv43_scanout_crtc[i] = nv_vga_read(g_nv43_scanout_crtc_regs[i]);
+        if (g_nv43_digital) {
+            for (unsigned int i = 0; i < NV43_FP_TIMING_WORDS; ++i) {
+                state->fp_timing.vertical[i] = nvidia_ramdac_read(NV43_FP_VERT + i * 4U);
+                state->fp_timing.horizontal[i] = nvidia_ramdac_read(NV43_FP_HORIZ + i * 4U);
+            }
+            state->fp_debug[0] = nvidia_ramdac_read(NV43_FP_DEBUG1);
+            state->fp_debug[1] = nvidia_ramdac_read(NV43_FP_DEBUG2);
+        }
     }
     state->misc_out = nvidia_read_misc();
     volatile unsigned char* pvio = nvidia_pvio();
@@ -643,39 +805,55 @@ static void nvidia_restore_mode_state(const nvidia_mode_state_t* state) {
     for (size_t index = 0;
          index < sizeof(g_nv_crtc_state_regs); index++) {
         if (g_nv_crtc_state_regs[index] != 0x11 &&
-            g_nv_crtc_state_regs[index] != 0x1F) {
+            g_nv_crtc_state_regs[index] != 0x1F &&
+            (!g_nv43.eligible || g_nv_crtc_state_regs[index] != 0x44)) {
             nv_vga_write(g_nv_crtc_state_regs[index], state->crtc[index]);
+        }
+    }
+    if (g_nv43.eligible) {
+        for (size_t i = 0; i < sizeof(g_nv43_scanout_crtc_regs); ++i)
+            nv_vga_write(g_nv43_scanout_crtc_regs[i], state->nv43_scanout_crtc[i]);
+        nvidia_pcrtc_write(NV_CRTC_CONFIG_REG, state->nv43_crtc_config);
+        if (g_nv43_digital) {
+            nv43_write_fp_timing(&state->fp_timing);
+            nvidia_ramdac_write(NV43_FP_DEBUG1, state->fp_debug[0]);
+            nvidia_ramdac_write(NV43_FP_DEBUG2, state->fp_debug[1]);
         }
     }
     nv_vga_write(0x11, protected_crtc);
     nv_vga_write(0x1F, extended_lock);
     for (int index = 0; index < 7; index++) {
+        if (g_nv43.eligible && pcrtc_regs[index] == NV_CRTC_PITCH_REG) continue;
         nvidia_pcrtc_write(pcrtc_regs[index], state->pcrtc[index]);
     }
     for (int index = 0; index < 4; index++) {
+        if (g_nv43_digital && dac_regs[index] == NV43_FP_TG_CONTROL) continue;
         nvidia_ramdac_write(dac_regs[index], state->dac[index]);
     }
     static const unsigned int dac0_regs[8] = {
         0x00000500U, 0x00000504U, 0x00000508U, 0x0000050CU,
         0x00000520U, 0x00000578U, 0x0000057CU, 0x00000580U
     };
-    for (int index = 0; index < 8; index++) {
-        nvidia_ramdac0_write(dac0_regs[index], state->dac0[index]);
-    }
-    if (g_regs) {
-        pdv_mmio_write32(g_regs + NV_PCRTC_BASE + NV_HEAD_CONTROL_REG,
-                         state->head_control);
-        pdv_mmio_write32(g_regs + NV_PCRTC_BASE + NV_SECOND_HEAD_REG,
-                         state->second_head_control);
-    }
-    volatile unsigned char* pcio = nvidia_pcio();
-    if (pcio) {
-        unsigned int index_port = nvidia_crtc_index_port();
-        pdv_mmio_write8(pcio + index_port, 0x44U);
-        pdv_mmio_write8(pcio + index_port + 1U, state->crtc_select);
+    if (g_nv43.eligible) {
+        nvidia_ramdac0_write(g_head ? 0x0520U : 0x0508U, state->dac0[g_head ? 4 : 2]);
+        if (!g_nv43_pll_single_stage) {
+            nvidia_ramdac0_write(g_head ? 0x057CU : NV_RAMDAC_PLL_B_REG, state->dac0[g_head ? 6 : 5]);
+            nvidia_ramdac0_write(NV43_PLL_CTRL, state->dac0[7]);
+        }
+    } else {
+        for (int index = 0; index < 8; index++) {
+            nvidia_ramdac0_write(dac0_regs[index], state->dac0[index]);
+        }
+        if (g_regs) {
+            pdv_mmio_write32(g_regs + NV_PCRTC_BASE + NV_HEAD_CONTROL_REG,
+                             state->head_control);
+            pdv_mmio_write32(g_regs + NV_PCRTC_BASE + NV_SECOND_HEAD_REG,
+                             state->second_head_control);
+        }
+        if (nvidia_pcio()) nv_vga_write(0x44U, state->crtc_select);
     }
     nvidia_write_misc(state->misc_out);
-    for (unsigned char index = 1; index < 5; index++) {
+    for (unsigned char index = g_nv43.eligible ? 2 : 1; index < 5; index++) {
         nvidia_write_seq(index, state->sequencer[index]);
     }
     for (unsigned char index = 0; index < 9; index++) {
@@ -685,6 +863,11 @@ static void nvidia_restore_mode_state(const nvidia_mode_state_t* state) {
         nvidia_write_attribute(index, state->attribute[index]);
     }
     nvidia_disable_attribute_palette();
+    if (g_nv43_digital) nvidia_ramdac_write(NV43_FP_TG_CONTROL, state->dac[3]);
+    if (g_nv43.eligible) {
+        nvidia_write_seq(1, state->sequencer[1]);
+        nv43_write_owner(state->crtc_select);
+    }
 }
 
 static void nvidia_load_linear_palette(void) {
@@ -728,7 +911,10 @@ static int nvidia_calc_vpll(uint32_t target_khz, uint32_t ref_khz,
     uint32_t boot_hi = g_has_boot_vpll ? (g_boot_vpll & 0xFFF80000U) : 0U;
     uint64_t vco_min = 128000ULL;
     uint64_t vco_max = 1000000ULL;
-    if (g_has_boot_vpll && g_boot_vco_khz >= 100000U) {
+    if (g_nv43.eligible) {
+        vco_min = g_nv43_pll_single_stage ? 128000ULL : 400000ULL;
+        vco_max = g_nv43_pll_single_stage ? 350000ULL : 1000000ULL;
+    } else if (g_has_boot_vpll && g_boot_vco_khz >= 100000U) {
         uint64_t low = (uint64_t)g_boot_vco_khz / 2ULL;
         uint64_t high = (uint64_t)g_boot_vco_khz * 2ULL;
         if (low >= 100000ULL && low < 400000ULL) vco_min = low;
@@ -794,7 +980,8 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         timing.pixel_clock_khz == 0 ||
         timing.pixel_clock_khz > g_max_pclk_khz ||
         timing.h_total <= timing.h_display ||
-        timing.v_total <= timing.v_display) {
+        timing.v_total <= timing.v_display ||
+        (g_nv43.eligible && !nv43_timing_valid(&timing, w, h))) {
         return 0;
     }
     int pitch = (w * (bpp / 8) + 63) & ~63;
@@ -823,7 +1010,7 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         g_crystal_khz == 27000U) {
         crystal_khz = g_crystal_khz;
     }
-    uint32_t ref_khz = g_has_boot_vpll ? g_vpll_ref_khz : (crystal_khz * 4U);
+    uint32_t ref_khz = (g_nv43.eligible || g_has_boot_vpll) ? g_vpll_ref_khz : (crystal_khz * 4U);
     uint32_t vpll;
     if (!nvidia_calc_vpll(timing.pixel_clock_khz, ref_khz, &vpll)) {
         return 0;
@@ -846,6 +1033,16 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     int vert_total = (int)timing.v_total - 2;
     int vert_blank_start = vert_display;
     int vert_blank_end = (int)timing.v_total - 1;
+    if (g_nv43_digital) {
+        /* A slaved CRTC feeds the external TMDS timing generator. These
+         * retrace positions are internal; the monitor sees the FP bank. */
+        horiz_start = horiz_total - 5;
+        horiz_end = horiz_total - 2;
+        horiz_blank_end = horiz_total + 4;
+        vert_start = vert_total - 3;
+        vert_end = vert_total - 2;
+        vert_blank_start = vert_start;
+    }
     if (horiz_display < 0 || horiz_start < 0 || horiz_end < 0 ||
         horiz_total < 0 || vert_display < 0 || vert_start < 0 ||
         vert_end < 0 || vert_total < 0 ||
@@ -860,8 +1057,10 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     nvidia_mode_state_t saved;
     nvidia_save_mode_state(&saved);
     nv_vga_write(0x1F, 0x57U);
-    nv_vga_write(0x44, (unsigned char)(g_head ? 0x03U : 0x00U));
-    nv_vga_write(0x1F, 0x57U);
+    if (!g_nv43.eligible) {
+        nv_vga_write(0x44, (unsigned char)(g_head ? 0x03U : 0x00U));
+        nv_vga_write(0x1F, 0x57U);
+    }
     unsigned char saved_protect = nv_vga_read(0x11);
     nv_vga_write(0x11, (unsigned char)(saved_protect & 0x7FU));
     g_kapi->sleep_ms(20);
@@ -881,7 +1080,11 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
               old_misc_out, misc_out,
               timing.h_sync_positive ? "+" : "-",
               timing.v_sync_positive ? "+" : "-");
-    nvidia_write_seq(1, 0x01U);
+    nvidia_write_seq(1, g_nv43.eligible ? 0x21U : 0x01U);
+    if (g_nv43_digital) {
+        nvidia_ramdac_write(NV43_FP_TG_CONTROL,
+            (saved.dac[3] & ~NV43_FP_DISPEN_MASK) | NV43_FP_DISPEN_OFF);
+    }
     nvidia_write_seq(2, 0x0FU);
     nvidia_write_seq(3, 0x00U);
     nvidia_write_seq(4, 0x0EU);
@@ -931,7 +1134,14 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     unsigned int repaint0 = (((unsigned int)pitch / 8U) & 0x700U) >> 3;
     unsigned int repaint1 = w < 1280 ? 0x04U : 0x00U;
     unsigned int pixel_mode = pixel_depth > 2U ? 3U : pixel_depth;
-    int nv43 = g_pci->device == PCI_DEV_6600LE_NV43_B;
+    int nv43 = g_nv43.eligible || g_pci->device == PCI_DEV_6600LE_NV43_B;
+    if (g_nv43.eligible) {
+        nv_vga_write(0x14, 0U); /* no doubleword addressing */
+        nv_vga_write(0x17, 0xC3U); /* byte mode, sync enabled */
+        nv_vga_write(0x18, 0xFFU); /* line compare disabled */
+        nv_vga_write(0x42, (uint8_t)((nv_vga_read(0x42) & ~0x40U) |
+                                     ((((unsigned int)pitch / 8U) >> 11) << 6)));
+    }
 
     nv_vga_write(0x19, (unsigned char)repaint0);
     nv_vga_write(0x1a, (unsigned char)repaint1);
@@ -949,14 +1159,21 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     nv_vga_write(0x47, nv43 ? (unsigned char)(nv_vga_read(0x47) & ~1U) : 0x04U);
     nv_vga_write(0x11, (unsigned char)((vert_end & 0x0F) | 0xA0U));
 
-    nvidia_pcrtc_write(NV_CRTC_PITCH_REG, (unsigned int)pitch);
+    if (g_nv43.eligible) {
+        /* NV43 pitch is in CR13/19/42. PCRTC_CONFIG selects the linear
+         * framebuffer start register instead of the legacy VGA address. */
+        nvidia_pcrtc_write(NV_CRTC_CONFIG_REG,
+                           saved.nv43_crtc_config | NV_CRTC_CONFIG_MMIO_START);
+    } else {
+        nvidia_pcrtc_write(NV_CRTC_PITCH_REG, (unsigned int)pitch);
+    }
     nvidia_pcrtc_write(NV_CRTC_START_REG,
         (unsigned int)(surface.framebuffer_phys - g_bar1));
     nvidia_pcrtc_write(0x00000810U, 0x00000100U);
     nvidia_pcrtc_write(0x00000830U, (unsigned int)(h - 3));
     nvidia_pcrtc_write(0x00000834U, (unsigned int)(h - 1));
 
-    if (g_regs) {
+    if (!g_nv43.eligible) {
         uint32_t head_control =
             pdv_mmio_read32(g_regs + NV_PCRTC_BASE + NV_HEAD_CONTROL_REG);
         uint32_t second =
@@ -981,25 +1198,41 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         nvidia_ramdac_write(0x00000404U, old_404 | (1U << 25));
         nvidia_ramdac_write(0x00000608U, old_608 | (1U << 20));
     }
-    unsigned int pll_sel = nvidia_ramdac0_read(NV_RAMDAC_PLL_SEL_REG);
-    if (pll_sel == 0xFFFFFFFFU || pll_sel == 0U) {
-        pll_sel = 0x10000700U;
-    }
-    pll_sel |= 0x10000700U | (g_head ? 0x20000000U : 0U);
-    nvidia_ramdac0_write(NV_RAMDAC_PLL_SEL_REG, pll_sel);
-    if (g_has_boot_vpll) {
-        nvidia_ramdac0_write(0x00000580U, g_boot_0580);
-        nvidia_ramdac0_write(0x00000508U, vpll);
-        nvidia_ramdac0_write(0x00000520U, vpll);
-        nvidia_ramdac0_write(NV_RAMDAC_PLL_B_REG, g_boot_vpllb);
-        nvidia_ramdac0_write(0x0000057CU, g_boot_vpll2b);
+    if (g_nv43.eligible) {
+        /* Leave firmware's output routing and the other head's clock intact. */
+        if (!g_nv43_pll_single_stage) {
+            nvidia_ramdac0_write(g_head ? 0x057CU : NV_RAMDAC_PLL_B_REG, g_nv43_pll_stage2);
+            nvidia_ramdac0_write(NV43_PLL_CTRL, saved.dac0[7] & ~nv43_pll_bypass(g_head));
+        }
+        nvidia_ramdac0_write(g_head ? 0x0520U : 0x0508U, vpll);
+        if (g_nv43_digital) {
+            nv43_fp_timing_t fp;
+            nv43_build_fp_timing(&timing, &fp);
+            nv43_write_fp_timing(&fp);
+            nvidia_ramdac_write(NV43_FP_DEBUG1, 0);
+            nvidia_ramdac_write(NV43_FP_DEBUG2, 0);
+        }
     } else {
-        nvidia_ramdac0_write(0x00000580U,
-            nvidia_ramdac0_read(0x00000580U) & 0xEFFFFEFFU);
-        nvidia_ramdac0_write(0x00000508U, vpll);
-        nvidia_ramdac0_write(0x00000520U, vpll);
-        nvidia_ramdac0_write(NV_RAMDAC_PLL_B_REG, 0x80000401U);
-        nvidia_ramdac0_write(0x0000057CU, 0x80000401U);
+        unsigned int pll_sel = nvidia_ramdac0_read(NV_RAMDAC_PLL_SEL_REG);
+        if (pll_sel == 0xFFFFFFFFU || pll_sel == 0U) {
+            pll_sel = 0x10000700U;
+        }
+        pll_sel |= 0x10000700U | (g_head ? 0x20000000U : 0U);
+        nvidia_ramdac0_write(NV_RAMDAC_PLL_SEL_REG, pll_sel);
+        if (g_has_boot_vpll) {
+            nvidia_ramdac0_write(0x00000580U, g_boot_0580);
+            nvidia_ramdac0_write(0x00000508U, vpll);
+            nvidia_ramdac0_write(0x00000520U, vpll);
+            nvidia_ramdac0_write(NV_RAMDAC_PLL_B_REG, g_boot_vpllb);
+            nvidia_ramdac0_write(0x0000057CU, g_boot_vpll2b);
+        } else {
+            nvidia_ramdac0_write(0x00000580U,
+                nvidia_ramdac0_read(0x00000580U) & 0xEFFFFEFFU);
+            nvidia_ramdac0_write(0x00000508U, vpll);
+            nvidia_ramdac0_write(0x00000520U, vpll);
+            nvidia_ramdac0_write(NV_RAMDAC_PLL_B_REG, 0x80000401U);
+            nvidia_ramdac0_write(0x0000057CU, 0x80000401U);
+        }
     }
     if (!nv43) {
         unsigned int general = bpp == 16 ? 0x00101130U : 0x00100130U;
@@ -1029,6 +1262,8 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     nvidia_disable_attribute_palette();
     nvidia_pcrtc_write(0x00000140U, 0);
     nvidia_pcrtc_write(0x00000100U, 1);
+    if (g_nv43_digital) nvidia_ramdac_write(NV43_FP_TG_CONTROL, nv43_fp_control(saved.dac[3], &timing));
+    if (g_nv43.eligible) nvidia_write_seq(1, 0x01U);
     g_kapi->sleep_ms(20);
 
     unsigned char read_h_total = nv_vga_read(0x00);
@@ -1044,12 +1279,15 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
               read_pitch, (unsigned char)(pitch / 8),
               read_pixel, (unsigned char)pixel_mode);
     /*
-     * CRTC pitch and pixel-width are not reliably readable on every G7x
-     * board even though writes commit correctly.  Use the two timer values
-     * for rollback, and keep the remaining values diagnostic-only.
-     */
+     * CRTC pitch and pixel-width remain advisory. On NV43, also verify
+     * active width/height and the digital timing bank before publishing the
+     * new surface to the compositor. */
     if (read_h_total != (unsigned char)horiz_total ||
-        (read_h_high & 0x0F) != (unsigned char)(horiz_value & 0x0F)) {
+        (read_h_high & 0x0F) != (unsigned char)(horiz_value & 0x0F) ||
+        (g_nv43.eligible && !nv43_verify_active(&timing))) {
+        if (g_nv43.eligible) nvidia_write_seq(1, 0x21U);
+        if (g_nv43_digital) nvidia_ramdac_write(NV43_FP_TG_CONTROL,
+            (saved.dac[3] & ~NV43_FP_DISPEN_MASK) | NV43_FP_DISPEN_OFF);
         nvidia_restore_mode_state(&saved);
         return 0;
     }
@@ -1272,6 +1510,8 @@ static int nvidia_g7x_probe(void) {
     g_head = 0;
     g_primary_7300gt = 0;
     g_nv43 = (nv43_state_t){0};
+    g_nv43_digital = 0;
+    g_nv43_tv = 0;
     g_status = "NVIDIA PCIe device not found";
 
     unsigned char* cur_lfb = g_kapi->fb_get_lfb();
@@ -1400,6 +1640,12 @@ static int nvidia_g7x_probe(void) {
             }
         }
 
+        /* Match both the PCI ID and real chip architecture before touching
+         * NV43-only mode, cursor or graphics state. */
+        g_nv43.eligible = g_bar0 && g_regs && dev->bar[0].size >= 0x00700000ULL &&
+                          g_chip_arch == 0x043U &&
+                          (dev->device == PCI_DEV_6600LE_NV43_A ||
+                           dev->device == PCI_DEV_6600LE_NV43_B);
         g_is_pascal_nvdisplay = is_pascal;
         if (!g_regs && !g_is_pascal_nvdisplay) {
             g_status = "NVIDIA MMIO aperture unavailable";
@@ -1425,14 +1671,33 @@ static int nvidia_g7x_probe(void) {
                 uint32_t head1 = pdv_mmio_read32(
                     g_regs + NV_PCRTC_BASE + NV_HEAD_STRIDE +
                     NV_CRTC_START_REG);
-                if (head1 == start_offset && head0 != start_offset) g_head = 1;
+                if (head1 == start_offset && head0 != start_offset) {
+                    g_head = 1;
+                } else if (g_nv43.eligible && head0 == start_offset && head1 == start_offset) {
+                    /* Both START registers can be zero after POST. Use the
+                     * VGA owner to break the tie, or keep head 0 if tied. */
+                    g_head = nv43_read_owner() == 3U;
+                }
             }
             {
-                nv_vga_write(0x1F, 0x57U);
-                nv_vga_write(0x44, (unsigned char)(g_head ? 0x03U : 0x00U));
+                uint8_t owner = 0;
+                if (g_nv43.eligible) {
+                    owner = nv43_read_owner();
+                    nv43_write_owner(g_head ? 3U : 0U);
+                } else {
+                    nv_vga_write(0x1F, 0x57U);
+                    nv_vga_write(0x44, (unsigned char)(g_head ? 0x03U : 0x00U));
+                }
+                uint8_t lock = nv_vga_read(0x1F);
                 nv_vga_write(0x1F, 0x57U);
                 unsigned char cr28 = nv_vga_read(0x28);
                 unsigned char cr33 = nv_vga_read(0x33);
+                if (g_nv43.eligible) {
+                    nv_vga_write(0x1F, lock);
+                    nv43_write_owner(owner);
+                    g_nv43_digital = (cr28 & 0x80U) && (cr33 & 0x01U);
+                    g_nv43_tv = (cr28 & 0x80U) && !g_nv43_digital;
+                }
                 /* Limit single-link TMDS digital panels to 165 MHz; RAMDAC/Dual-Link up to 400 MHz */
                 g_max_pclk_khz = ((cr28 & 0x80U) && (cr33 & 0x01U)) ? 165000U : 400000U;
                 uint32_t boot0 = pdv_mmio_read32(g_regs + 0x00101000U);
@@ -1455,7 +1720,13 @@ static int nvidia_g7x_probe(void) {
                 uint32_t bm = boot_vpll & 0xFFU;
                 uint32_t bn = (boot_vpll >> 8) & 0xFFU;
                 uint32_t bp = (boot_vpll >> 16) & 0x07U;
-                if (bm >= 1U && bm <= 32U && bn >= 4U &&
+                if (g_nv43.eligible) {
+                    g_vpll_ref_khz = nv43_clock_reference(g_crystal_khz, boot_0580,
+                        g_head ? boot_vpll2b : boot_vpllb, g_head,
+                        &g_nv43_pll_single_stage, &g_nv43_pll_stage2);
+                    g_boot_vpll = boot_vpll;
+                    g_has_boot_vpll = bm >= 1U && bm <= 32U && bn >= 4U;
+                } else if (bm >= 1U && bm <= 32U && bn >= 4U &&
                     g_kapi->display_get_mode_timing &&
                     g_kapi->display_get_mode_timing(bw, bh, &boot_timing) &&
                     boot_timing.pixel_clock_khz >= 20000U) {
@@ -1480,13 +1751,9 @@ static int nvidia_g7x_probe(void) {
             }
         }
 
-        /* Never initialize engines using only a PCI ID or guessed VRAM size. */
-        g_nv43.eligible = g_bar0 && g_regs && dev->bar[0].size >= 0x00700000ULL &&
-                          g_chip_arch == 0x043U &&
-                          (dev->device == PCI_DEV_6600LE_NV43_A ||
-                           dev->device == PCI_DEV_6600LE_NV43_B);
+        /* Never size the NV43 work area from guessed VRAM. */
         unsigned int hw_vram = nvidia_probe_hw_vram(g_bar0, g_is_pascal_nvdisplay,
-                                                     g_nv43.eligible ? 0 : vram);
+                                                    g_nv43.eligible ? 0 : vram);
         if (g_nv43.eligible) g_nv43.vram_bytes = hw_vram;
         g_vram_size = hw_vram ? hw_vram : (vram ? vram : (unsigned int)bar_size);
         g_boot_w = (surf.width >= PDV_DISPLAY_MIN_WIDTH) ? (int)surf.width : sw;
@@ -1547,6 +1814,7 @@ static int nvidia_g7x_set_cursor(int x, int y, int visible) {
     if (visible != g_nv43.cursor_visible) {
         /* Write the address bits along with enable, then latch via RAMDAC. */
         uint32_t off = g_nv43.work_off + NV43_SCRATCH_BYTES;
+        nv_vga_write(0x1F, 0x57U);
         nv_vga_write(0x31, (uint8_t)(((off >> 11) << 2) | (unsigned int)visible));
         g_nv43.cursor_visible = visible;
         nv43_cursor_position(x, y);

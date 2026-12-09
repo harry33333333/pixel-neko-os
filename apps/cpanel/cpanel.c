@@ -281,6 +281,24 @@ static void sync_from_sysinfo(cpanel_t* cp) {
         }
     }
 
+    /* Drivers may append fallback modes after the EDID list. Sort the
+     * complete groups for display without changing their mode tuples. */
+    for (int i = 1; i < cp->res_count; ++i) {
+        uint16_t w = cp->res_w[i], h = cp->res_h[i];
+        uint8_t preferred = cp->res_pref[i];
+        int j = i;
+        while (j > 0 && (cp->res_w[j - 1] > w ||
+               (cp->res_w[j - 1] == w && cp->res_h[j - 1] > h))) {
+            cp->res_w[j] = cp->res_w[j - 1];
+            cp->res_h[j] = cp->res_h[j - 1];
+            cp->res_pref[j] = cp->res_pref[j - 1];
+            --j;
+        }
+        cp->res_w[j] = w;
+        cp->res_h[j] = h;
+        cp->res_pref[j] = preferred;
+    }
+
     cp->mouse_speed = (int)cp->info.mouse_speed;
     if (cp->mouse_speed < 1) cp->mouse_speed = 1;
     if (cp->mouse_speed > 5) cp->mouse_speed = 5;

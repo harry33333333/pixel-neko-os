@@ -611,11 +611,39 @@ void scheduler_wake_compositor(void) {
     scheduler_wake_thread(g_compositor_thread);
 }
 
+static uint64_t g_next_desktop_input_ns;
+
+static void scheduler_poll_desktop_input(bool hardware_only) {
+    const uint64_t interval_ns = 4000000ULL;
+    if (cpu_monotonic_ns() < g_next_desktop_input_ns) return;
+    usb_poll_hid_only();
+    ps2_poll();
+    ui_desktop_poll_pointer(hardware_only);
+    uint64_t now = cpu_monotonic_ns();
+    g_next_desktop_input_ns += interval_ns;
+    if (g_next_desktop_input_ns <= now) g_next_desktop_input_ns = now + interval_ns;
+}
+
+void scheduler_compositor_pointer_checkpoint(void) {
+    /* Do not run a second consumer or repaint a software cursor in the
+     * middle of composition. Only the overlay is safe to move here. */
+    if (ui_desktop_uses_hw_cursor() && g_compositor_thread &&
+        scheduler_current_thread() == g_compositor_thread) {
+        scheduler_poll_desktop_input(true);
+    }
+}
+
 static void scheduler_compositor_frame(void) {
-    usb_poll();
     audio_poll();
-    net_poll();
     ui_desktop_poll();
+    /* Port enumeration, disk logging and network work may take longer than
+     * a cursor interval. Present the frame and service input first. */
+    scheduler_poll_desktop_input(false);
+    usb_poll();
+    scheduler_poll_desktop_input(false);
+    ui_desktop_poll_maintenance();
+    scheduler_poll_desktop_input(false);
+    net_poll();
     if (g_net_smoke_requested) {
         net_info_t info;
         net_get_info(&info);
@@ -636,33 +664,24 @@ static void scheduler_compositor_frame(void) {
 }
 
 void scheduler_compositor_entry(void) {
-    const uint64_t input_interval_ns = 4000000ULL;
     uint64_t next_frame_ns = cpu_monotonic_ns();
-    uint64_t next_input_ns = next_frame_ns;
+    g_next_desktop_input_ns = next_frame_ns;
     for (;;) {
-        uint64_t now_ns = cpu_monotonic_ns();
-        bool frame_due = now_ns >= next_frame_ns;
-        if (now_ns >= next_input_ns) {
-            usb_poll_hid_only();
-            ps2_poll();
-            if (!frame_due) ui_desktop_poll_pointer();
-            next_input_ns += input_interval_ns;
-            now_ns = cpu_monotonic_ns();
-            if (next_input_ns <= now_ns) next_input_ns = now_ns + input_interval_ns;
-        }
-        if (frame_due) {
+        scheduler_poll_desktop_input(false);
+        if (cpu_monotonic_ns() >= next_frame_ns) {
             scheduler_compositor_frame();
             int hz = gfx_accel_get_current_refresh_hz();
             if (hz < 60) hz = 60;
             if (hz > 240) hz = 240;
             uint64_t frame_ns = 1000000000ULL / (uint64_t)(unsigned int)hz;
             next_frame_ns += frame_ns;
-            now_ns = cpu_monotonic_ns();
+            uint64_t now_ns = cpu_monotonic_ns();
             if (next_frame_ns <= now_ns || next_frame_ns - now_ns > frame_ns * 2ULL) {
                 next_frame_ns = now_ns + frame_ns;
             }
         }
-        scheduler_block_current_ns(next_input_ns < next_frame_ns ? next_input_ns : next_frame_ns);
+        scheduler_block_current_ns(g_next_desktop_input_ns < next_frame_ns
+                                  ? g_next_desktop_input_ns : next_frame_ns);
         scheduler_yield_kernel();
     }
 }

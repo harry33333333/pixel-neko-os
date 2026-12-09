@@ -261,8 +261,7 @@ static void nv43_cursor_position(int x, int y) {
 
 static void nv43_program_cursor(void) {
     uint32_t off = g_nv43.work_off + NV43_SCRATCH_BYTES;
-    nv_vga_write(0x1F, 0x57U);
-    nv_vga_write(0x44, (unsigned char)(g_head ? 0x03U : 0x00U));
+    nv43_write_owner(g_head ? 3U : 0U);
     nv_vga_write(0x1F, 0x57U);
     nv_vga_write(0x31, (uint8_t)((off >> 11) << 2)); /* disable while configuring */
     nv_vga_write(0x30, (uint8_t)(0x80U | (off >> 17)));
