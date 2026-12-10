@@ -424,6 +424,9 @@ static hda_widget_t* hda_find_widget(unsigned short nid) {
     return NULL;
 }
 
+static unsigned int g_afg_amp_in_cap = 0;
+static unsigned int g_afg_amp_out_cap = 0;
+
 static int hda_add_widget(unsigned int codec, unsigned short nid, int depth) {
     if (g_widget_count >= HDA_MAX_WIDGETS || depth > 3 ||
         hda_find_widget(nid)) {
@@ -437,6 +440,12 @@ static int hda_add_widget(unsigned int codec, unsigned short nid, int depth) {
                                    HDA_WCAP_TYPE_MASK);
     widget->amp_in_cap = hda_param(codec, nid, HDA_PAR_AMP_IN_CAP);
     widget->amp_out_cap = hda_param(codec, nid, HDA_PAR_AMP_OUT_CAP);
+    if (!widget->amp_in_cap && (widget->caps & HDA_WCAP_IN_AMP)) {
+        widget->amp_in_cap = g_afg_amp_in_cap;
+    }
+    if (!widget->amp_out_cap && (widget->caps & HDA_WCAP_OUT_AMP)) {
+        widget->amp_out_cap = g_afg_amp_out_cap;
+    }
     if (widget->type == HDA_WIDGET_PIN) {
         widget->pin_cap = hda_param(codec, nid, HDA_PAR_PIN_CAP);
         hda_command(codec, nid, HDA_VERB_GET_CONFIG_DEFAULT, 0,
@@ -493,6 +502,8 @@ static int hda_build_widgets(unsigned int codec) {
         unsigned short function_nid = (unsigned short)(start + i);
         /* Power up AFG node (D0 state) before enumerating widgets */
         hda_command(codec, function_nid, HDA_VERB_SET_POWER_STATE, 0, 0);
+        g_afg_amp_in_cap = hda_param(codec, function_nid, HDA_PAR_AMP_IN_CAP);
+        g_afg_amp_out_cap = hda_param(codec, function_nid, HDA_PAR_AMP_OUT_CAP);
         unsigned int children =
             hda_param(codec, function_nid, HDA_PAR_NODE_COUNT);
         unsigned int child_start = children >> 16;
@@ -591,16 +602,28 @@ static int hda_choose_route(void) {
     return g_best_route_count >= 2;
 }
 
+static unsigned int hda_amp_max_step(unsigned int caps) {
+    unsigned int offset = caps & 0x7FU;
+    unsigned int steps  = (caps >> 8) & 0x7FU;
+    /*
+     * HDA Spec 7.3.4.10: Offset (bits 6:0) is the 0 dB unity-gain step; steps
+     * above Offset up to NumSteps apply positive analog gain boost (e.g. +12 dB
+     * on VIA VT1708S mixer 0x16), which hard-clips full-scale PCM playback.
+     * Cap playback amplifiers strictly at 0 dB.
+     */
+    return (offset <= steps) ? offset : steps;
+}
+
 static unsigned int hda_amp_payload(unsigned int caps, int volume,
                                     int input, int input_index) {
-    unsigned int steps = (caps >> 8) & 0x7FU;
+    unsigned int max_step = hda_amp_max_step(caps);
     unsigned int index = 0;
     if (volume <= 0) {
         volume = 0;
         index = 0;
-    } else if (steps) {
-        index = (steps * (unsigned int)volume + 50U) / 100U;
-        if (index > steps) index = steps;
+    } else if (max_step) {
+        index = (max_step * (unsigned int)volume + 50U) / 100U;
+        if (index > max_step) index = max_step;
     }
     unsigned int payload = HDA_AMP_LEFT | HDA_AMP_RIGHT |
                            (index & 0x7FU);
@@ -615,14 +638,46 @@ static int g_hda_last_applied_vol = -1;
 static void hda_apply_volume(void) {
     if (!g_present || g_best_route_count == 0) return;
     g_hda_last_applied_vol = g_volume;
+
+    /* Pick a single primary volume-control stage (preferring the DAC output
+     * amp) so intermediate mixer/pin stages stay at clean 0 dB unity gain
+     * instead of stacking attenuation or positive boost. */
+    int primary_stage = -1;
+    int primary_is_out = 1;
+    for (int i = 0; i < g_best_route_count; i++) {
+        hda_widget_t* widget = &g_widgets[g_best_route[i]];
+        if ((widget->caps & HDA_WCAP_OUT_AMP) && widget->amp_out_cap &&
+            hda_amp_max_step(widget->amp_out_cap) > 0) {
+            primary_stage = i;
+            primary_is_out = 1;
+            break;
+        }
+        if ((widget->caps & HDA_WCAP_IN_AMP) && widget->amp_in_cap &&
+            hda_amp_max_step(widget->amp_in_cap) > 0) {
+            primary_stage = i;
+            primary_is_out = 0;
+            break;
+        }
+    }
+
+    int unity_vol = (g_volume > 0) ? 100 : 0;
+
     for (int i = 0; i < g_best_route_count; i++) {
         hda_widget_t* widget = &g_widgets[g_best_route[i]];
         int input_index = g_best_input_index[i];
+        int in_vol = (i == primary_stage && !primary_is_out) ? g_volume : unity_vol;
+        int out_vol = (i == primary_stage && primary_is_out) ? g_volume : unity_vol;
+
         if ((widget->caps & HDA_WCAP_IN_AMP) && widget->amp_in_cap) {
             if (widget->type == HDA_WIDGET_MIXER) {
                 int max_in = widget->conn_count > 0 ? widget->conn_count : 5;
+                int exact_conn = (i > 0)
+                    ? (hda_connection_index(widget, g_widgets[g_best_route[i - 1]].nid) >= 0)
+                    : 0;
                 for (int idx = 0; idx < max_in; idx++) {
-                    int vol = (idx == input_index || g_is_via_1708s) ? g_volume : 0;
+                    int active_in = (idx == input_index) ||
+                                    (g_is_via_1708s && !exact_conn);
+                    int vol = active_in ? in_vol : 0;
                     hda_command(g_codec_addr, widget->nid,
                                 HDA_VERB_SET_AMP_GAIN_MUTE,
                                 (unsigned short)hda_amp_payload(
@@ -633,7 +688,7 @@ static void hda_apply_volume(void) {
                 hda_command(g_codec_addr, widget->nid,
                             HDA_VERB_SET_AMP_GAIN_MUTE,
                             (unsigned short)hda_amp_payload(
-                                widget->amp_in_cap, g_volume, 1,
+                                widget->amp_in_cap, in_vol, 1,
                                 input_index >= 0 ? input_index : 0),
                             0);
             }
@@ -642,7 +697,7 @@ static void hda_apply_volume(void) {
             hda_command(g_codec_addr, widget->nid,
                         HDA_VERB_SET_AMP_GAIN_MUTE,
                         (unsigned short)hda_amp_payload(
-                            widget->amp_out_cap, g_volume, 0, 0),
+                            widget->amp_out_cap, out_vol, 0, 0),
                         0);
         }
     }
@@ -1057,8 +1112,27 @@ static void hdaudio_write_half(int half_idx, const void* data, unsigned int byte
     unsigned char* destination =
         (unsigned char*)g_pcm.virt + half_idx * HDA_HALF_BYTES;
     const unsigned char* source = (const unsigned char*)data;
-    for (unsigned int i = 0; i < bytes; i++) destination[i] = source[i];
-    for (unsigned int i = bytes; i < HDA_HALF_BYTES; i++) destination[i] = 0;
+    unsigned int i = 0;
+    if ((((uintptr_t)destination | (uintptr_t)source) & 7U) == 0U) {
+        uint64_t* d64 = (uint64_t*)destination;
+        const uint64_t* s64 = (const uint64_t*)source;
+        unsigned int qwords = bytes >> 3;
+        for (unsigned int q = 0; q < qwords; q++) d64[q] = s64[q];
+        i = qwords << 3;
+    }
+    for (; i < bytes; i++) destination[i] = source[i];
+    if (bytes < HDA_HALF_BYTES) {
+        unsigned int rem_start = bytes;
+        while (rem_start < HDA_HALF_BYTES && (rem_start & 7U) != 0U) {
+            destination[rem_start++] = 0;
+        }
+        uint64_t* d64 = (uint64_t*)(destination + rem_start);
+        unsigned int qwords = (HDA_HALF_BYTES - rem_start) >> 3;
+        for (unsigned int q = 0; q < qwords; q++) d64[q] = 0;
+        for (unsigned int j = rem_start + (qwords << 3); j < HDA_HALF_BYTES; j++) {
+            destination[j] = 0;
+        }
+    }
     pdv_dma_flush(g_kapi, &g_pcm);
 }
 
@@ -1066,7 +1140,9 @@ static void hdaudio_silence_half(int half_idx) {
     if (!pdv_dma_is_valid(&g_pcm) || (half_idx != 0 && half_idx != 1)) return;
     unsigned char* destination =
         (unsigned char*)g_pcm.virt + half_idx * HDA_HALF_BYTES;
-    for (unsigned int i = 0; i < HDA_HALF_BYTES; i++) destination[i] = 0;
+    uint64_t* d64 = (uint64_t*)destination;
+    unsigned int qwords = HDA_HALF_BYTES >> 3;
+    for (unsigned int q = 0; q < qwords; q++) d64[q] = 0;
     pdv_dma_flush(g_kapi, &g_pcm);
 }
 

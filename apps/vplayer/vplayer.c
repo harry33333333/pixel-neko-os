@@ -578,12 +578,16 @@ static void* demux_audio_thread_fn(void* arg) {
 
 static void* video_decode_thread_fn(void* arg) {
     vplayer_t* vp = (vplayer_t*)arg;
-    /* Scale OpenH264 worker threads to online SMP cores (leaving CPU 0 for compositor) */
+    /* Scale OpenH264 worker threads to online SMP cores while leaving CPU 0
+     * dedicated to the compositor/HID/audio and reserving AP headroom for
+     * vplayer's main, I/O, and demux threads. */
     int dec_threads = 1;
-    if (vp->logical_cpus > 1u) {
-        dec_threads = (int)vp->logical_cpus - 1;
-        if (dec_threads < 2) dec_threads = 2;
-        if (dec_threads > 6) dec_threads = 6;
+    if (vp->logical_cpus >= 8u) {
+        dec_threads = 4;
+    } else if (vp->logical_cpus >= 4u) {
+        dec_threads = (int)vp->logical_cpus - 2;
+    } else if (vp->logical_cpus > 1u) {
+        dec_threads = 2;
     }
     vp_h264_dec_t* vdec = vp_h264_create(dec_threads);
     if (!vdec) {

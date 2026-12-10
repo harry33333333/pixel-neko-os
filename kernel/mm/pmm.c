@@ -11,6 +11,7 @@ static uint8_t* g_pmm_bitmap = NULL;
 static uint64_t g_pmm_total_pages = 0;
 static uint64_t g_pmm_free_pages = 0;
 static uint64_t g_pmm_last_index = 0;
+static uint64_t g_pmm_first_free = 256;
 
 static inline void bitmap_set(uint64_t bit) {
     g_pmm_bitmap[bit / 8] |= (1 << (bit % 8));
@@ -81,8 +82,8 @@ void pmm_init(void) {
     }
 
     g_pmm_bitmap = (uint8_t*)phys_to_virt(bitmap_phys);
-    // 1. Mark ALL pages as USED initially
-    memset(g_pmm_bitmap, 0xFF, bitmap_size);
+    // 1. Mark ALL pages (including padding bits in the final 64-bit word) as USED initially
+    memset(g_pmm_bitmap, 0xFF, bitmap_pages * PAGE_SIZE);
 
     // 2. Mark USABLE regions as FREE in the bitmap
     g_pmm_free_pages = 0;
@@ -118,6 +119,9 @@ void pmm_init(void) {
         }
     }
 
+    g_pmm_first_free = 256;
+    g_pmm_last_index = 256;
+
     log_printf("[PMM] 64-bit PMM Initialized: Total %llu MB (%llu pages), Free %llu MB (%llu pages)\n",
                (g_pmm_total_pages * PAGE_SIZE) / (1024 * 1024), g_pmm_total_pages,
                (g_pmm_free_pages * PAGE_SIZE) / (1024 * 1024), g_pmm_free_pages);
@@ -126,14 +130,25 @@ void pmm_init(void) {
 }
 
 static phys_addr_t pmm_alloc_page_unlocked(void) {
-    for (uint64_t i = 0; i < g_pmm_total_pages; i++) {
-        uint64_t idx = (g_pmm_last_index + i) % g_pmm_total_pages;
-        if (!bitmap_test(idx)) {
-            bitmap_set(idx);
-            g_pmm_last_index = (idx + 1) % g_pmm_total_pages;
-            if (g_pmm_free_pages > 0) g_pmm_free_pages--;
-            return (phys_addr_t)(idx * PAGE_SIZE);
-        }
+    uint64_t total_words = (g_pmm_total_pages + 63ULL) / 64ULL;
+    if (total_words == 0) return 0;
+    uint64_t* words = (uint64_t*)g_pmm_bitmap;
+    uint64_t start_word = g_pmm_last_index / 64ULL;
+    if (start_word >= total_words) start_word = 0;
+
+    for (uint64_t w = 0; w < total_words; w++) {
+        uint64_t wi = start_word + w;
+        if (wi >= total_words) wi -= total_words;
+        uint64_t val = words[wi];
+        if (val == ~0ULL) continue;
+        unsigned int bit = (unsigned int)__builtin_ctzll(~val);
+        uint64_t idx = wi * 64ULL + (uint64_t)bit;
+        if (idx >= g_pmm_total_pages) continue;
+        words[wi] = val | (1ULL << bit);
+        g_pmm_last_index = idx + 1ULL;
+        if (g_pmm_last_index >= g_pmm_total_pages) g_pmm_last_index = g_pmm_first_free;
+        if (g_pmm_free_pages > 0) g_pmm_free_pages--;
+        return (phys_addr_t)(idx * PAGE_SIZE);
     }
     return 0;
 }
@@ -153,10 +168,16 @@ phys_addr_t pmm_alloc_pages(size_t count) {
     if (count == 1) return pmm_alloc_page();
 
     uint64_t flags = spin_lock_irqsave(&g_pmm_lock);
+    uint64_t* words = (uint64_t*)g_pmm_bitmap;
     uint64_t consecutive = 0;
     uint64_t start_idx = 0;
+    uint64_t i = g_pmm_first_free;
 
-    for (uint64_t i = 0; i < g_pmm_total_pages; i++) {
+    while (i < g_pmm_total_pages) {
+        if (consecutive == 0 && (i & 63ULL) == 0 && words[i >> 6] == ~0ULL) {
+            i += 64ULL;
+            continue;
+        }
         if (!bitmap_test(i)) {
             if (consecutive == 0) start_idx = i;
             consecutive++;
@@ -172,6 +193,7 @@ phys_addr_t pmm_alloc_pages(size_t count) {
         } else {
             consecutive = 0;
         }
+        i++;
     }
     spin_unlock_irqrestore(&g_pmm_lock, flags);
     log_printf("[PMM ERROR] Failed to allocate %llu contiguous physical pages!\n", (uint64_t)count);
@@ -186,6 +208,8 @@ static void pmm_free_page_unlocked(phys_addr_t phys) {
     if (bitmap_test(idx)) {
         bitmap_clear(idx);
         g_pmm_free_pages++;
+        if (idx < g_pmm_first_free) g_pmm_first_free = idx;
+        if (idx < g_pmm_last_index) g_pmm_last_index = idx;
     }
 }
 

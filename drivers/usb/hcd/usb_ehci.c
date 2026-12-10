@@ -207,6 +207,13 @@ static void ehci_rebuild_periodic(ehci_controller_t* c) {
 static void ehci_doorbell_wait(ehci_controller_t* c) {
     uint32_t cmd = ehci_reg_read(c, c->operational);
     ehci_reg_write(c, c->operational, cmd | EHCI_CMD_IAAD);
+    for (int spin = 0; spin < 4000; spin++) {
+        if (ehci_reg_read(c, c->operational + 0x04) & EHCI_STS_IAAD) {
+            ehci_reg_write(c, c->operational + 0x04, EHCI_STS_IAAD);
+            return;
+        }
+        __asm__ volatile ("pause");
+    }
     for (int timeout = 0; timeout < 20; timeout++) {
         if (ehci_reg_read(c, c->operational + 0x04) & EHCI_STS_IAAD) {
             ehci_reg_write(c, c->operational + 0x04, EHCI_STS_IAAD);
@@ -255,7 +262,22 @@ static int ehci_control(usb_hci_t* hci, usb_device_t* device,
     dma_sync_for_device(&c->dma);
 
     int result = -1;
-    for (int timeout = 0; timeout < 500; timeout++) {
+    bool halted = false;
+    for (int spin = 0; spin < 8000; spin++) {
+        dma_sync_for_cpu(&c->dma);
+        if ((c->mem->setup_qtd.token & EHCI_QTD_HALTED) ||
+            (length > 0 && (c->mem->data_qtd.token & EHCI_QTD_HALTED)) ||
+            (c->mem->status_qtd.token & EHCI_QTD_HALTED)) {
+            halted = true;
+            break;
+        }
+        if (ehci_qtd_complete(&c->mem->status_qtd)) {
+            result = 0;
+            break;
+        }
+        __asm__ volatile ("pause");
+    }
+    for (int timeout = 0; result != 0 && !halted && timeout < 500; timeout++) {
         dma_sync_for_cpu(&c->dma);
         if ((c->mem->setup_qtd.token & EHCI_QTD_HALTED) ||
             (length > 0 && (c->mem->data_qtd.token & EHCI_QTD_HALTED)) ||

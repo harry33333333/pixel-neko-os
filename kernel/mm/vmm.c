@@ -461,7 +461,7 @@ bool vmm_remap_framebuffer_wc(void) {
     uint64_t fb_pages =
         (fb_size + page_offset + PAGE_SIZE - 1) / PAGE_SIZE;
 
-    if (g_wc_mapped_pages == fb_pages && g_wc_mapped_page_phys == page_phys) {
+    if (g_wc_mapped_pages >= fb_pages && g_wc_mapped_page_phys == page_phys) {
         g_main_surface.framebuffer_virt = (void*)(wc_base + page_offset);
         return true;
     }
@@ -469,17 +469,25 @@ bool vmm_remap_framebuffer_wc(void) {
     uint64_t wc_flags =
         PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_NX;
 
-    for (uint64_t p = 0; p < fb_pages; p++) {
+    bool phys_changed = (g_wc_mapped_pages > 0 && g_wc_mapped_page_phys != page_phys);
+    uint64_t start_page = phys_changed ? 0 : g_wc_mapped_pages;
+
+    for (uint64_t p = start_page; p < fb_pages; p++) {
         if (!vmm_map_page(g_kernel_pml4, wc_base + p * PAGE_SIZE,
                           page_phys + p * PAGE_SIZE, wc_flags)) {
             log_printf("[VMM] Failed to map framebuffer WC window at page %llu\n",
                        (unsigned long long)p);
             return false;
         }
+        if (phys_changed && p < g_wc_mapped_pages) {
+            vmm_tlb_shootdown(g_kernel_pml4, wc_base + p * PAGE_SIZE);
+        }
     }
 
     g_wc_mapped_page_phys = page_phys;
-    g_wc_mapped_pages = fb_pages;
+    if (phys_changed || fb_pages > g_wc_mapped_pages) {
+        g_wc_mapped_pages = fb_pages;
+    }
     g_main_surface.framebuffer_virt = (void*)(wc_base + page_offset);
     __asm__ volatile ("mfence" : : : "memory");
     log_printf("[VMM] Framebuffer (%llu KB, %llu pages) mapped to dedicated PAT Write-Combining window @ %p!\n",

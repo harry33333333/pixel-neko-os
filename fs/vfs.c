@@ -45,6 +45,10 @@ static void vfs_unlock(void) {
     kmutex_unlock(&g_vfs_mutex);
 }
 
+bool vfs_is_locked(void) {
+    return __atomic_load_n(&g_vfs_mutex.locked, __ATOMIC_RELAXED) != 0;
+}
+
 vfs_drive_t g_vfs_drives[26];
 
 static iso_fs_t g_iso_filesystems[4];

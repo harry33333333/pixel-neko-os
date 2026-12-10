@@ -291,6 +291,9 @@ void log_disk_poll(void) {
         return;
     }
 
+    /* Never stall CPU 0 compositor waiting for VFS/ATA-PIO reads held by apps (e.g. VPlayer) */
+    if (vfs_is_locked()) return;
+
     uint32_t pending = log_ring_pending();
     if (pending == 0) {
         if (g_unsynced_bytes > 0 &&

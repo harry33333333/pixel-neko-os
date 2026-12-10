@@ -785,12 +785,19 @@ void ui_desktop_poll(void) {
                 break;
         }
     }
+    if (keys_pending) {
+        ui_dispatch_wm(key_tick, g_mouse_buttons);
+        updated = true;
+    }
+    /* All queued non-motion events have been dispatched; re-enable hardware
+     * cursor checkpoints so motion-triggered and periodic wm_update() video
+     * blits keep the pointer smooth. */
+    g_dispatching_input = false;
     updated |= ui_flush_motion();
     uint64_t now = apic_get_ticks();
-    if (keys_pending || !updated) {
-        ui_dispatch_wm(keys_pending ? key_tick : now, g_mouse_buttons);
+    if (!updated) {
+        ui_dispatch_wm(now, g_mouse_buttons);
     }
-    g_dispatching_input = false;
     wm_set_input_event_tick((int)now);
     wm_draw(backbuffer);
 

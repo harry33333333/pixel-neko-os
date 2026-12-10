@@ -20,6 +20,7 @@ static const char* g_mode_source = "Conservative fallback";
 typedef struct {
     uint16_t width;
     uint16_t height;
+    uint16_t refresh_hz;
     uint32_t pixel_clock_khz;
     uint16_t h_total;
     uint16_t h_sync_start;
@@ -32,30 +33,45 @@ typedef struct {
 } display_standard_timing_t;
 
 static const display_standard_timing_t g_standard_timings[] = {
-    {  640,  400,  25175,  800,  656,  720,  449,  407,  409, 0, 0 },
-    {  720,  400,  28322,  900,  720,  738,  449,  412,  414, 0, 1 },
-    {  640,  480,  25175,  800,  656,  752,  525,  490,  492, 0, 0 },
-    {  800,  600,  40000, 1056,  840,  968,  628,  601,  605, 1, 1 },
-    { 1024,  600,  51200, 1312, 1040, 1136,  624,  601,  604, 0, 0 },
-    { 1024,  768,  65000, 1344, 1048, 1184,  806,  771,  777, 0, 0 },
-    { 1152,  864, 108000, 1600, 1216, 1344,  900,  865,  868, 1, 1 },
-    { 1280,  720,  74250, 1650, 1390, 1430,  750,  725,  730, 1, 1 },
-    { 1280,  768,  79500, 1664, 1328, 1360,  798,  771,  778, 0, 0 },
-    { 1280,  800,  83500, 1680, 1352, 1480,  831,  803,  809, 0, 0 },
-    { 1280,  960, 108000, 1800, 1376, 1488, 1000,  961,  964, 1, 1 },
-    { 1280, 1024, 108000, 1688, 1328, 1440, 1066, 1025, 1028, 1, 1 },
-    { 1360,  768,  85500, 1792, 1432, 1536,  795,  768,  774, 1, 1 },
-    { 1366,  768,  85500, 1792, 1436, 1572,  798,  771,  774, 1, 1 },
-    { 1400, 1050, 121750, 1864, 1488, 1632, 1089, 1053, 1059, 0, 0 },
-    { 1440,  900, 106500, 1904, 1520, 1672,  934,  903,  909, 0, 0 },
-    { 1600,  900, 108000, 1800, 1624, 1704, 1000,  901,  904, 1, 1 },
-    { 1600, 1200, 162000, 2160, 1664, 1856, 1250, 1201, 1204, 1, 1 },
-    { 1680, 1050, 146250, 2240, 1784, 1960, 1089, 1053, 1059, 0, 0 },
-    { 1920, 1080, 148500, 2200, 2008, 2052, 1125, 1084, 1089, 1, 1 },
-    { 1920, 1200, 193250, 2592, 2052, 2156, 1245, 1206, 1212, 0, 0 },
-    { 1920, 1440, 234000, 2600, 2048, 2256, 1500, 1441, 1444, 0, 0 },
-    { 2560, 1440, 241500, 2720, 2608, 2640, 1481, 1443, 1449, 0, 0 },
-    { 3840, 2160, 594000, 4400, 4016, 4104, 2250, 2168, 2178, 1, 1 }
+    {  640,  400, 70,  25175,  800,  656,  720,  449,  407,  409, 0, 0 },
+    {  720,  400, 70,  28322,  900,  720,  738,  449,  412,  414, 0, 1 },
+    {  640,  480, 60,  25175,  800,  656,  752,  525,  490,  492, 0, 0 },
+    {  640,  480, 72,  31500,  832,  664,  704,  520,  489,  492, 0, 0 },
+    {  640,  480, 75,  31500,  840,  656,  720,  500,  481,  484, 0, 0 },
+    {  640,  480, 85,  36000,  832,  696,  752,  509,  481,  484, 0, 0 },
+    {  800,  600, 56,  36000, 1024,  824,  896,  625,  601,  603, 1, 1 },
+    {  800,  600, 60,  40000, 1056,  840,  968,  628,  601,  605, 1, 1 },
+    {  800,  600, 72,  50000, 1040,  856,  976,  666,  637,  643, 1, 1 },
+    {  800,  600, 75,  49500, 1056,  816,  896,  625,  601,  604, 1, 1 },
+    {  800,  600, 85,  56250, 1048,  832,  896,  631,  601,  604, 1, 1 },
+    { 1024,  600, 60,  51200, 1312, 1040, 1136,  624,  601,  604, 0, 0 },
+    { 1024,  768, 60,  65000, 1344, 1048, 1184,  806,  771,  777, 0, 0 },
+    { 1024,  768, 70,  75000, 1328, 1048, 1184,  806,  771,  777, 0, 0 },
+    { 1024,  768, 75,  78750, 1312, 1040, 1136,  800,  769,  772, 1, 1 },
+    { 1024,  768, 85,  94500, 1376, 1072, 1168,  808,  769,  772, 1, 1 },
+    { 1152,  864, 75, 108000, 1600, 1216, 1344,  900,  865,  868, 1, 1 },
+    { 1280,  720, 60,  74250, 1650, 1390, 1430,  750,  725,  730, 1, 1 },
+    { 1280,  768, 60,  79500, 1664, 1328, 1360,  798,  771,  778, 0, 0 },
+    { 1280,  800, 60,  83500, 1680, 1352, 1480,  831,  803,  809, 0, 0 },
+    { 1280,  960, 60, 108000, 1800, 1376, 1488, 1000,  961,  964, 1, 1 },
+    { 1280,  960, 85, 148500, 1728, 1344, 1504, 1011,  961,  964, 1, 1 },
+    { 1280, 1024, 60, 108000, 1688, 1328, 1440, 1066, 1025, 1028, 1, 1 },
+    { 1280, 1024, 75, 135000, 1688, 1296, 1440, 1066, 1025, 1028, 1, 1 },
+    { 1280, 1024, 85, 157500, 1728, 1344, 1504, 1072, 1025, 1028, 1, 1 },
+    { 1360,  768, 60,  85500, 1792, 1432, 1536,  795,  768,  774, 1, 1 },
+    { 1366,  768, 60,  85500, 1792, 1436, 1572,  798,  771,  774, 1, 1 },
+    { 1400, 1050, 60, 121750, 1864, 1488, 1632, 1089, 1053, 1059, 0, 0 },
+    { 1440,  900, 60, 106500, 1904, 1520, 1672,  934,  903,  909, 0, 0 },
+    { 1600,  900, 60, 108000, 1800, 1624, 1704, 1000,  901,  904, 1, 1 },
+    { 1600, 1200, 60, 162000, 2160, 1664, 1856, 1250, 1201, 1204, 1, 1 },
+    { 1600, 1200, 75, 202500, 2160, 1664, 1856, 1250, 1201, 1204, 1, 1 },
+    { 1600, 1200, 85, 229500, 2160, 1664, 1856, 1250, 1201, 1204, 1, 1 },
+    { 1680, 1050, 60, 146250, 2240, 1784, 1960, 1089, 1053, 1059, 0, 0 },
+    { 1920, 1080, 60, 148500, 2200, 2008, 2052, 1125, 1084, 1089, 1, 1 },
+    { 1920, 1200, 60, 193250, 2592, 2052, 2156, 1245, 1206, 1212, 0, 0 },
+    { 1920, 1440, 60, 234000, 2600, 2048, 2256, 1500, 1441, 1444, 0, 0 },
+    { 2560, 1440, 60, 241500, 2720, 2608, 2640, 1481, 1443, 1449, 0, 0 },
+    { 3840, 2160, 60, 594000, 4400, 4016, 4104, 2250, 2168, 2178, 1, 1 }
 };
 
 static const void* display_limine_ptr(const void* pointer) {
@@ -84,34 +100,129 @@ static bool display_mode_valid(int width, int height, uint8_t bpp_mask) {
            height <= 16384 && (bpp_mask & DISPLAY_BPP_MASK_ALL) != 0;
 }
 
-static bool display_make_standard_timing(int width, int height,
+static bool display_make_standard_timing(int width, int height, int refresh_hz,
                                          display_timing_t* out_timing) {
     if (!out_timing) return false;
+    const display_standard_timing_t* best = NULL;
+    int best_diff = 9999;
     for (size_t index = 0;
          index < sizeof(g_standard_timings) / sizeof(g_standard_timings[0]);
          index++) {
         const display_standard_timing_t* source = &g_standard_timings[index];
         if (source->width != width || source->height != height) continue;
-        memset(out_timing, 0, sizeof(*out_timing));
-        out_timing->h_display = source->width;
-        out_timing->h_total = source->h_total;
-        out_timing->h_sync_start = source->h_sync_start;
-        out_timing->h_sync_end = source->h_sync_end;
-        out_timing->v_display = source->height;
-        out_timing->v_total = source->v_total;
-        out_timing->v_sync_start = source->v_sync_start;
-        out_timing->v_sync_end = source->v_sync_end;
-        out_timing->pixel_clock_khz = source->pixel_clock_khz;
-        out_timing->h_sync_positive = source->h_positive;
-        out_timing->v_sync_positive = source->v_positive;
-        uint32_t divisor = (uint32_t)out_timing->h_total *
-                           (uint32_t)out_timing->v_total;
-        out_timing->refresh_hz =
-            divisor ? (uint16_t)((out_timing->pixel_clock_khz * 1000U +
-                                  divisor / 2U) / divisor) : 60U;
-        return true;
+        if (refresh_hz <= 0) {
+            int diff = (source->refresh_hz >= 60) ? (int)source->refresh_hz - 60
+                                                  : 60 - (int)source->refresh_hz;
+            if (diff < best_diff) {
+                best = source;
+                best_diff = diff;
+            }
+        } else {
+            int diff = (int)source->refresh_hz - refresh_hz;
+            if (diff < 0) diff = -diff;
+            if (diff <= 1 && diff < best_diff) {
+                best = source;
+                best_diff = diff;
+            }
+        }
     }
-    return false;
+    if (!best) return false;
+    memset(out_timing, 0, sizeof(*out_timing));
+    out_timing->h_display = best->width;
+    out_timing->h_total = best->h_total;
+    out_timing->h_sync_start = best->h_sync_start;
+    out_timing->h_sync_end = best->h_sync_end;
+    out_timing->v_display = best->height;
+    out_timing->v_total = best->v_total;
+    out_timing->v_sync_start = best->v_sync_start;
+    out_timing->v_sync_end = best->v_sync_end;
+    out_timing->pixel_clock_khz = best->pixel_clock_khz;
+    out_timing->h_sync_positive = best->h_positive;
+    out_timing->v_sync_positive = best->v_positive;
+    uint32_t divisor = (uint32_t)out_timing->h_total *
+                       (uint32_t)out_timing->v_total;
+    out_timing->refresh_hz =
+        divisor ? (uint16_t)((out_timing->pixel_clock_khz * 1000U +
+                              divisor / 2U) / divisor) : best->refresh_hz;
+    return true;
+}
+
+static bool display_modes_calc_cvt_std(int width, int height, int refresh_hz,
+                                       display_timing_t* out_timing) {
+    if (!out_timing || width < 320 || height < 200 || width > 16384 ||
+        height > 16384) {
+        return false;
+    }
+    if (refresh_hz < 24) refresh_hz = 60;
+    if (refresh_hz > 120) refresh_hz = 120;
+
+    /*
+     * Integer-only VESA CVT 1.1 Standard Blanking (non-RB) generator.
+     * Analog VGA CRTs and LCD VGA ADCs expect full horizontal blanking (~25%)
+     * and -H/+V sync polarity; CVT-RB's 160px blanking causes right-half
+     * clipping on analog VGA outputs such as GeForce 6600 LE (NV43).
+     */
+    uint16_t h_disp = (uint16_t)width;
+    uint16_t h_aligned = (uint16_t)((h_disp + 7U) & ~7U);
+    uint16_t v_sync = 6U;
+    if (width * 3 == height * 4) v_sync = 4U;
+    else if (width * 9 == height * 16) v_sync = 5U;
+    else if (width * 10 == height * 16) v_sync = 6U;
+    else if (width * 4 == height * 5) v_sync = 7U;
+    uint16_t v_fp = 3U;
+
+    uint64_t denom = 1000000ULL - 550ULL * (uint64_t)(unsigned int)refresh_hz;
+    if (denom < 100000ULL) denom = 100000ULL;
+    uint64_t v_sync_bp = ((uint64_t)(unsigned int)height * 550ULL *
+                          (uint64_t)(unsigned int)refresh_hz + denom - 1ULL) / denom;
+    if (v_sync_bp < (uint64_t)v_sync + 6ULL) v_sync_bp = (uint64_t)v_sync + 6ULL;
+    if (v_sync_bp > 256ULL) v_sync_bp = 256ULL;
+    uint16_t v_total = (uint16_t)((uint32_t)height + (uint32_t)v_fp + (uint32_t)v_sync_bp);
+
+    uint64_t h_freq_hz = (uint64_t)v_total * (uint64_t)(unsigned int)refresh_hz;
+    if (h_freq_hz < 15000ULL) h_freq_hz = 15000ULL;
+    uint64_t sub_milli = 300000000ULL / h_freq_hz;
+    uint64_t duty_milli = (sub_milli < 10000ULL) ? (30000ULL - sub_milli) : 20000ULL;
+    if (duty_milli < 20000ULL) duty_milli = 20000ULL;
+
+    uint32_t h_blank = (uint32_t)(((uint64_t)h_aligned * duty_milli) /
+                                  (100000ULL - duty_milli));
+    h_blank = (h_blank + 8U) & ~15U;
+    if (h_blank < 160U) h_blank = 160U;
+    uint16_t h_total = (uint16_t)(h_aligned + h_blank);
+
+    uint16_t h_sync = (uint16_t)((((uint32_t)h_total * 8U / 100U) + 4U) & ~7U);
+    if (h_sync < 32U) h_sync = 32U;
+    uint16_t h_bp = (uint16_t)((h_blank / 2U) & ~7U);
+    if (h_bp < h_sync) h_bp = h_sync;
+    uint16_t h_fp = (h_blank > (uint32_t)h_bp + (uint32_t)h_sync)
+                        ? (uint16_t)(h_blank - h_bp - h_sync)
+                        : 16U;
+    if (h_fp < 8U) h_fp = 8U;
+    if ((uint32_t)h_fp + (uint32_t)h_sync + (uint32_t)h_bp != h_blank) {
+        h_total = (uint16_t)(h_aligned + h_fp + h_sync + h_bp);
+    }
+
+    uint64_t pclk_hz = (uint64_t)h_total * (uint64_t)v_total *
+                       (uint64_t)(unsigned int)refresh_hz;
+    uint32_t pclk_khz = (uint32_t)((pclk_hz + 500ULL) / 1000ULL);
+    if (pclk_khz == 0) return false;
+
+    memset(out_timing, 0, sizeof(*out_timing));
+    out_timing->h_display       = h_disp;
+    out_timing->h_total         = h_total;
+    out_timing->h_sync_start    = (uint16_t)(h_aligned + h_fp);
+    out_timing->h_sync_end      = (uint16_t)(h_aligned + h_fp + h_sync);
+    out_timing->v_display       = (uint16_t)height;
+    out_timing->v_total         = v_total;
+    out_timing->v_sync_start    = (uint16_t)(height + v_fp);
+    out_timing->v_sync_end      = (uint16_t)(height + v_fp + v_sync);
+    out_timing->pixel_clock_khz = pclk_khz;
+    out_timing->refresh_hz      = (uint16_t)refresh_hz;
+    out_timing->h_sync_positive = 0U;
+    out_timing->v_sync_positive = 1U;
+    out_timing->flags           = 0U;
+    return true;
 }
 
 bool display_modes_calc_cvt_rb(int width, int height, int refresh_hz,
@@ -210,12 +321,16 @@ static void display_mode_add_timed(display_mode_t* modes, int* count,
     }
     if (refresh_hz == 0) refresh_hz = 60U;
     if (!has_timing) {
-        if (refresh_hz >= 58U && refresh_hz <= 62U) {
-            has_timing = display_make_standard_timing(width, height, &timing);
-        }
+        has_timing = display_make_standard_timing(width, height,
+                                                  (int)refresh_hz, &timing);
         if (!has_timing) {
-            has_timing = display_modes_calc_cvt_rb(width, height,
-                                                   (int)refresh_hz, &timing);
+            if (refresh_hz <= 85U) {
+                has_timing = display_modes_calc_cvt_std(width, height,
+                                                        (int)refresh_hz, &timing);
+            } else {
+                has_timing = display_modes_calc_cvt_rb(width, height,
+                                                       (int)refresh_hz, &timing);
+            }
         }
     }
     for (int index = 0; index < *count; index++) {
@@ -701,10 +816,11 @@ bool display_modes_timing_ex(int width, int height, int refresh_hz,
             return true;
         }
     }
-    if (refresh_hz >= 58 && refresh_hz <= 62) {
-        if (display_make_standard_timing(width, height, out_timing)) {
-            return true;
-        }
+    if (display_make_standard_timing(width, height, refresh_hz, out_timing)) {
+        return true;
+    }
+    if (refresh_hz <= 85) {
+        return display_modes_calc_cvt_std(width, height, refresh_hz, out_timing);
     }
     return display_modes_calc_cvt_rb(width, height, refresh_hz, out_timing);
 }
@@ -721,10 +837,13 @@ bool display_modes_timing(int width, int height, display_timing_t* out_timing) {
             break;
         }
     }
-    if (display_make_standard_timing(width, height, out_timing)) {
+    if (display_make_standard_timing(width, height, 60, out_timing)) {
         return true;
     }
-    return display_modes_calc_cvt_rb(width, height, 60, out_timing);
+    if (display_make_standard_timing(width, height, 0, out_timing)) {
+        return true;
+    }
+    return display_modes_calc_cvt_std(width, height, 60, out_timing);
 }
 
 bool display_modes_has_edid(void) {

@@ -1236,6 +1236,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
             if (screen_bpp == 32) {
                 size_t copy_bytes = (size_t)span * 4U;
                 for (int ry = ry0; ry < ry1; ry++) {
+                    if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
                     int sy = cy0 + ry;
                     if (sy < 0 || sy >= screen_h) continue;
                     const uint8_t* src = front_base + (size_t)ry * (size_t)dw->pitch +
@@ -1246,6 +1247,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
                 }
             } else {
                 for (int ry = ry0; ry < ry1; ry++) {
+                    if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
                     int sy = cy0 + ry;
                     if (sy < 0 || sy >= screen_h) continue;
                     const uint32_t* src = (const uint32_t*)(front_base +
@@ -1259,6 +1261,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
             if (screen_bpp == 16) {
                 size_t copy_bytes = (size_t)span * 2U;
                 for (int ry = ry0; ry < ry1; ry++) {
+                    if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
                     int sy = cy0 + ry;
                     if (sy < 0 || sy >= screen_h) continue;
                     const uint8_t* src = front_base + (size_t)ry * (size_t)dw->pitch +
@@ -1269,6 +1272,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
                 }
             } else {
                 for (int ry = ry0; ry < ry1; ry++) {
+                    if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
                     int sy = cy0 + ry;
                     if (sy < 0 || sy >= screen_h) continue;
                     const uint16_t* src = (const uint16_t*)(front_base +
@@ -1287,6 +1291,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
             }
         } else {
             for (int ry = ry0; ry < ry1; ry++) {
+                if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
                 int sy = cy0 + ry;
                 if (sy < 0 || sy >= screen_h) continue;
                 const uint8_t* src = front_base + (size_t)ry * (size_t)dw->pitch;
@@ -1897,7 +1902,56 @@ void wm_draw(unsigned char* v){
             wallpaper_render(v, screen_w, screen_h, screen_bpp, screen_pitch);
         } else {
             if (g_desktop_pattern < 0 || g_desktop_pattern > 5) g_desktop_pattern = 0;
-            if (g_desktop_pattern == 5) {
+            if (screen_bpp == 32) {
+                uint32_t c7 = palette32[7];
+                uint32_t c8 = palette32[8];
+                if (g_desktop_pattern == 5) {
+                    for (int y = 0; y < screen_h; y++) {
+                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+                        uint32_t* row = (uint32_t*)(v + (size_t)y * (size_t)screen_pitch);
+                        for (int x = 0; x < screen_w; x++) row[x] = c7;
+                    }
+                } else {
+                    for (int y = 0; y < screen_h; y++) {
+                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+                        unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
+                        uint32_t pat8[8];
+                        for (int b = 0; b < 8; b++) {
+                            pat8[b] = (row_pat & (0x80 >> b)) ? c8 : c7;
+                        }
+                        uint32_t* row = (uint32_t*)(v + (size_t)y * (size_t)screen_pitch);
+                        int x = 0;
+                        for (; x + 8 <= screen_w; x += 8) {
+                            row[x + 0] = pat8[0]; row[x + 1] = pat8[1];
+                            row[x + 2] = pat8[2]; row[x + 3] = pat8[3];
+                            row[x + 4] = pat8[4]; row[x + 5] = pat8[5];
+                            row[x + 6] = pat8[6]; row[x + 7] = pat8[7];
+                        }
+                        for (; x < screen_w; x++) row[x] = pat8[x & 7];
+                    }
+                }
+            } else if (screen_bpp == 16) {
+                uint16_t c7 = palette16[7];
+                uint16_t c8 = palette16[8];
+                if (g_desktop_pattern == 5) {
+                    for (int y = 0; y < screen_h; y++) {
+                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+                        uint16_t* row = (uint16_t*)(v + (size_t)y * (size_t)screen_pitch);
+                        for (int x = 0; x < screen_w; x++) row[x] = c7;
+                    }
+                } else {
+                    for (int y = 0; y < screen_h; y++) {
+                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+                        unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
+                        uint16_t pat8[8];
+                        for (int b = 0; b < 8; b++) {
+                            pat8[b] = (row_pat & (0x80 >> b)) ? c8 : c7;
+                        }
+                        uint16_t* row = (uint16_t*)(v + (size_t)y * (size_t)screen_pitch);
+                        for (int x = 0; x < screen_w; x++) row[x] = pat8[x & 7];
+                    }
+                }
+            } else if (g_desktop_pattern == 5) {
                 for (int y = 0; y < screen_h; y++) {
                     if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
                     for (int x = 0; x < screen_w; x++) {
@@ -2501,15 +2555,30 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     !r0_confirm_active && !uninit_dialog_active && !menu_open &&
                     !volume_popup_open && icon_dragging == -1 && g_dirty_rect_count == 0 &&
                     (dw->format == PXE_CANVAS_RGB32 || dw->format == PXE_CANVAS_RGB565)) {
+                    const uint8_t* front = (const uint8_t*)dw->canvas_kvirt +
+                                           (size_t)dw->front_buf * dw->slot_bytes;
                     bool hits_grip = (dw->flags & PXE_WIN_RESIZABLE) &&
                                      (drx + drw > dw->client_w - 10) &&
                                      (dry + drh > dw->client_h - 10);
                     if (!hits_grip) {
-                        const uint8_t* front = (const uint8_t*)dw->canvas_kvirt +
-                                               (size_t)dw->front_buf * dw->slot_bytes;
                         direct_ok = copy_direct_surface_to_lfb(
                             front, dw->pitch, dw->format,
                             drx, dry, sx, sy, drw, drh);
+                    } else if (dry < dw->client_h - 10) {
+                        /* Resizable windows (e.g. VPlayer) still direct-scanout the
+                         * entire body above the 10px resize grip strip, avoiding
+                         * full-frame backbuffer double-copying on CPU 0. */
+                        int main_h = (dw->client_h - 10) - dry;
+                        if (main_h > 0 && main_h < drh &&
+                            copy_direct_surface_to_lfb(
+                                front, dw->pitch, dw->format,
+                                drx, dry, sx, sy, drw, main_h)) {
+                            int rem_y = dry + main_h;
+                            int rem_h = drh - main_h;
+                            blit_dyn_client_rect(v, dw, drx, rem_y, drw, rem_h);
+                            wm_push_dirty_rect(sx, sy + main_h, drw, rem_h);
+                            direct_ok = true;
+                        }
                     }
                 }
                 if (!direct_ok) {

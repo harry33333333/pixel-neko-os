@@ -1,6 +1,7 @@
 #include "usb_hub.h"
 #include "apic.h"
 #include "log.h"
+#include "scheduler.h"
 #include "string.h"
 
 typedef struct {
@@ -250,9 +251,15 @@ void usb_hub_detach(usb_device_t* hub) {
 
 void usb_hub_poll(void) {
     if (g_hub_count <= 0) return;
+    static int g_rr_hub = 0;
+    static uint8_t g_rr_port = 1;
+
     uint64_t now = apic_get_ticks();
-    bool status_change = false;
+    bool any_change = false;
     bool all_have_intr = true;
+    bool hub_changed[USB_HUB_MAX_DEVICES];
+    memset(hub_changed, 0, sizeof(hub_changed));
+
     for (int i = 0; i < g_hub_count; i++) {
         hub_state_t* state = &g_hubs[i];
         if (!state->device || !state->device->hci) continue;
@@ -265,18 +272,49 @@ void usb_hub_poll(void) {
         int length = state->device->hci->intr_in(
             state->device->hci, state->device, state->status_endpoint,
             bitmap, state->status_endpoint->max_packet);
-        if (length > 0) status_change = true;
+        if (length > 0) {
+            any_change = true;
+            hub_changed[i] = true;
+        }
     }
-    uint64_t poll_interval = all_have_intr ? 500ULL : 50ULL;
-    if (!status_change && now - g_last_poll_tick < poll_interval) return;
+
+    if (any_change) {
+        g_last_poll_tick = now;
+        for (int i = 0; i < g_hub_count; i++) {
+            if (!hub_changed[i]) continue;
+            hub_state_t* state = &g_hubs[i];
+            if (!state->device || !state->device->hci) continue;
+            for (uint8_t port = 1; port <= state->ports; port++) {
+                hub_scan_port(state->device, state, port);
+                scheduler_compositor_pointer_checkpoint();
+            }
+        }
+        return;
+    }
+
+    /* Background fallback scan: probe at most 1 port per interval so CPU 0
+     * never stalls scanning 12+ hub ports synchronously in a single frame. */
+    uint64_t poll_interval = all_have_intr ? 100ULL : 25ULL;
+    if (now - g_last_poll_tick < poll_interval) return;
     g_last_poll_tick = now;
 
-    for (int i = 0; i < g_hub_count; i++) {
-        hub_state_t* state = &g_hubs[i];
-        if (!state->device || !state->device->hci) continue;
-        for (uint8_t port = 1; port <= state->ports; port++) {
-            hub_scan_port(state->device, state, port);
+    if (g_rr_hub >= g_hub_count) {
+        g_rr_hub = 0;
+        g_rr_port = 1;
+    }
+    hub_state_t* state = &g_hubs[g_rr_hub];
+    if (state->device && state->device->hci && state->ports > 0) {
+        if (g_rr_port < 1 || g_rr_port > state->ports) g_rr_port = 1;
+        hub_scan_port(state->device, state, g_rr_port);
+        scheduler_compositor_pointer_checkpoint();
+        g_rr_port++;
+        if (g_rr_port > state->ports) {
+            g_rr_port = 1;
+            g_rr_hub = (g_rr_hub + 1) % g_hub_count;
         }
+    } else {
+        g_rr_hub = (g_rr_hub + 1) % g_hub_count;
+        g_rr_port = 1;
     }
 }
 
