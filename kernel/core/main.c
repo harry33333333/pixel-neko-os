@@ -617,6 +617,7 @@ void kmain(void) {
     boot_screen_tick();
 
     if (g_main_surface.framebuffer_virt) {
+        boot_screen_finish();
         boot_screen_stop();
         ui_compat_init();
         splash_run();

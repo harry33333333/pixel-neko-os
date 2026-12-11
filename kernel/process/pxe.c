@@ -15,6 +15,7 @@
 #include "mm.h"
 #include "mouse.h"
 #include "neko_abi.h"
+#include "net.h"
 #include "part.h"
 #include "pci.h"
 #include "pdv.h"
@@ -1267,6 +1268,34 @@ static int r0_api_enum_pdv_drivers(pxe_r0_pdv_info_t* out, int max_count) {
         dst->rx_pages     = (uint32_t)info->rx_pages;
         dst->ro_pages     = (uint32_t)info->ro_pages;
         dst->rw_pages     = (uint32_t)info->rw_pages;
+    }
+
+    if (count < max_count) {
+        bool has_pdv_net = false;
+        for (int i = 0; i < count; i++) {
+            if (out[i].driver_class == PDV_CLASS_NETWORK) {
+                has_pdv_net = true;
+                break;
+            }
+        }
+        if (!has_pdv_net) {
+            net_info_t ni;
+            memset(&ni, 0, sizeof(ni));
+            net_get_info(&ni);
+            if (ni.present && ni.driver[0]) {
+                pxe_r0_pdv_info_t* dst = &out[count++];
+                memset(dst, 0, sizeof(*dst));
+                strncpy(dst->filename, "(built-in)", sizeof(dst->filename) - 1);
+                strncpy(dst->driver_name, ni.driver, sizeof(dst->driver_name) - 1);
+                strncpy(dst->provider, "Pixel Neko OS", sizeof(dst->provider) - 1);
+                strncpy(dst->version_str, "1.0.0", sizeof(dst->version_str) - 1);
+                dst->driver_class = PDV_CLASS_NETWORK;
+                dst->base_virt    = (uint64_t)(uintptr_t)net_init;
+                dst->rx_pages     = 0;
+                dst->ro_pages     = 0;
+                dst->rw_pages     = 0;
+            }
+        }
     }
     return count;
 }
