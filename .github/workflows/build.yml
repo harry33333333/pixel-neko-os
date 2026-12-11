@@ -123,8 +123,14 @@ jobs:
             exit 0
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; skipping publish."
-            exit 0
+            is_pre=$(gh release view "$tag" --json isPrerelease -q '.isPrerelease')
+            if [[ "$is_pre" == "true" ]]; then
+              echo "Pre-release $tag already exists; replacing it with new build."
+              gh release delete "$tag" --yes --cleanup-tag
+            else
+              echo "Final release $tag already exists; skipping publish."
+              exit 0
+            fi
           fi
           (cd release-assets && sha256sum -c "pixel-neko-os_${VERSION}.iso.sha256")
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \

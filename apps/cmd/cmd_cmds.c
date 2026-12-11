@@ -701,7 +701,16 @@ int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw
         return cmd_open_with_assoc(st, resolved);
     }
     if (strcasecmp(c, "ver") == 0) {
-        term_puts(st, "\nPixel Neko OS [Version Darwin 26A300c - Snow Neko x86_64]\n\n");
+        pxe_basic_sysinfo_t info;
+        memset(&info, 0, sizeof(info));
+        const char* build_str = "26A360a";
+        const char* codename = "Snow Neko";
+        if (pxe_sys_get_basic_info(&info) == 0) {
+            if (info.os_build[0]) build_str = info.os_build;
+            if (info.os_codename[0]) codename = info.os_codename;
+        }
+        term_printf(st, "\nPixel Neko OS [Version Darwin %s - %s x86_64]\n\n",
+                    build_str, codename);
         return 0;
     }
     if (strcasecmp(c, "date") == 0 || strcasecmp(c, "time") == 0) {
@@ -716,7 +725,7 @@ int cmd_dispatch_builtin(cmd_state_t* st, int argc, char** argv, const char* raw
         pxe_basic_sysinfo_t info;
         if (pxe_sys_get_basic_info(&info) == 0) {
             term_printf(st, "OS:      Pixel Neko OS (Darwin %s x86_64)\n",
-                        info.os_build[0] ? info.os_build : "26A300c");
+                        info.os_build[0] ? info.os_build : "26A360a");
             term_printf(st, "Display: %dx%d @ %dbpp (%s)\n",
                         info.screen_w, info.screen_h, info.screen_bpp, info.gfx_backend);
             term_printf(st, "Audio:   %s (%s)\n", info.audio_backend,
