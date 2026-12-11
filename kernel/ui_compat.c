@@ -620,9 +620,13 @@ void mouse_draw(unsigned char* surface) {
 
 void ui_desktop_start(void) {
     if (g_started) return;
-    gfx_accel_init();
-    ui_select_cursor_mode();
-    audio_init();
+    if (!g_install_mode) {
+        gfx_accel_init();
+        ui_select_cursor_mode();
+        audio_init();
+    } else {
+        g_hw_cursor_active = false;
+    }
     wm_init();
     wm_draw(backbuffer);
     ui_draw_cursor(backbuffer);

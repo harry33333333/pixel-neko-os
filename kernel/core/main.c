@@ -50,10 +50,8 @@
 // Global HHDM and memory limits
 hhdm_info_t g_hhdm = {0};
 
-// Boot splash mode: false = Windows XP-style progress bar; true = Classic verbose badge
+// Boot splash mode: false = macOS-style minimal boot screen; true = Classic verbose badge
 bool g_verbose_boot = false;
-volatile bool g_xp_boot_active = false;
-static int g_xp_step_frame = 0;
 static bool g_acpi_fault_test = false;
 bool g_net_smoke_requested;
 bool g_acpi_shutdown_test_requested = false;
@@ -283,205 +281,6 @@ static void draw_barber_pole(int x, int y, int w, int h, int frame) {
     }
 }
 
-// Initialize modern Windows XP-style boot screen
-static void boot_screen_xp_init(void) {
-    if (!g_main_surface.framebuffer_virt) return;
-
-    // Pitch black background
-    uint32_t c_black = boot_framebuffer_make_color(0, 0, 0);
-    boot_framebuffer_clear(c_black);
-
-    int cx = (int)g_main_surface.width / 2;
-    int cy = (int)g_main_surface.height / 2;
-
-    // 1. Draw iconic TBMK emblem
-    int lx = cx - 20;
-    int ly = cy - 92;
-
-    uint32_t c_navy    = boot_framebuffer_make_color(0, 0, 160);     // 1: Dark Blue bar
-    uint32_t c_hiblue  = boot_framebuffer_make_color(50, 120, 240);  // 9: Light Blue highlight
-    uint32_t c_red     = boot_framebuffer_make_color(160, 20, 20);   // 4: Red body
-    uint32_t c_hired   = boot_framebuffer_make_color(240, 50, 50);   // 12: Red highlight
-    uint32_t c_green   = boot_framebuffer_make_color(20, 160, 20);   // 2: Green body
-    uint32_t c_higreen = boot_framebuffer_make_color(50, 220, 50);   // 10: Green highlight
-    uint32_t c_cyan    = boot_framebuffer_make_color(20, 160, 160);  // 3: Cyan body
-    uint32_t c_hicyan  = boot_framebuffer_make_color(50, 220, 220);  // 11: Cyan highlight
-    uint32_t c_mag     = boot_framebuffer_make_color(160, 20, 160);  // 5: Magenta body
-    uint32_t c_himag   = boot_framebuffer_make_color(230, 60, 230);  // 13: Magenta highlight
-    uint32_t c_dgray   = boot_framebuffer_make_color(60, 64, 72);
-    uint32_t c_white   = boot_framebuffer_make_color(255, 255, 255);
-
-    // Dark blue bar (55x15)
-    for (int y = ly + 3; y < ly + 18; y++) {
-        for (int x = lx - 7; x < lx + 48; x++) {
-            boot_framebuffer_putpixel(x, y, c_navy);
-        }
-    }
-    // Top highlight line on blue bar
-    for (int x = lx - 4; x < lx + 45; x++) {
-        boot_framebuffer_putpixel(x, ly + 3, c_hiblue);
-    }
-
-    // Red block (12x12)
-    for (int y = ly; y < ly + 12; y++) {
-        for (int x = lx; x < lx + 12; x++) {
-            boot_framebuffer_putpixel(x, y, (y == ly || x == lx) ? c_hired : c_red);
-        }
-    }
-
-    // Green block (12x12)
-    for (int y = ly; y < ly + 12; y++) {
-        for (int x = lx + 10; x < lx + 22; x++) {
-            boot_framebuffer_putpixel(x, y, (y == ly || x == lx + 10) ? c_higreen : c_green);
-        }
-    }
-
-    // Cyan block (12x12)
-    for (int y = ly + 7; y < ly + 19; y++) {
-        for (int x = lx + 19; x < lx + 31; x++) {
-            boot_framebuffer_putpixel(x, y, (y == ly + 7 || x == lx + 19) ? c_hicyan : c_cyan);
-        }
-    }
-
-    // Magenta block (12x12)
-    for (int y = ly + 7; y < ly + 19; y++) {
-        for (int x = lx + 29; x < lx + 41; x++) {
-            boot_framebuffer_putpixel(x, y, (y == ly + 7 || x == lx + 29) ? c_himag : c_mag);
-        }
-    }
-
-    // "TBMK" text in signature 4 colors
-    uint32_t c_txt_t = boot_framebuffer_make_color(60, 130, 255); // Blue
-    uint32_t c_txt_b = boot_framebuffer_make_color(50, 210, 50);  // Green
-    uint32_t c_txt_m = boot_framebuffer_make_color(40, 210, 220); // Cyan
-    uint32_t c_txt_k = boot_framebuffer_make_color(220, 50, 220); // Magenta
-
-    boot_framebuffer_draw_char(lx + 2,  ly + 24, 'T', c_txt_t, c_black);
-    boot_framebuffer_draw_char(lx + 10, ly + 24, 'B', c_txt_b, c_black);
-    boot_framebuffer_draw_char(lx + 18, ly + 24, 'M', c_txt_m, c_black);
-    boot_framebuffer_draw_char(lx + 26, ly + 24, 'K', c_txt_k, c_black);
-
-    // 2. Title & Edition Typography
-    const char* title = "Pixel Neko OS";
-    int title_len = (int)strlen(title);
-    int title_x = cx - (title_len * 8) / 2;
-    boot_framebuffer_draw_string(title_x + 1, cy - 40 + 1, title, c_dgray, c_black);
-    boot_framebuffer_draw_string(title_x, cy - 40, title, c_white, c_black);
-
-    const char* sub = "Snow Neko  ::  64-Bit Edition";
-    int sub_len = (int)strlen(sub);
-    int sub_x = cx - (sub_len * 8) / 2;
-    uint32_t c_sub = boot_framebuffer_make_color(150, 180, 220);
-    boot_framebuffer_draw_string(sub_x, cy - 20, sub, c_sub, c_black);
-
-    // 3. Progress Bar Track (Width 200, Height 16)
-    int bar_w = 200;
-    int bar_h = 16;
-    int bar_x = cx - bar_w / 2;
-    int bar_y = cy + 24;
-
-    uint32_t c_border = boot_framebuffer_make_color(75, 80, 92);
-    uint32_t c_dark   = boot_framebuffer_make_color(22, 26, 34);
-
-    // Outer border
-    boot_framebuffer_fill_rect(bar_x, bar_y, bar_w, 1, c_border);
-    boot_framebuffer_fill_rect(bar_x, bar_y, 1, bar_h, c_border);
-    boot_framebuffer_fill_rect(bar_x + bar_w - 1, bar_y, 1, bar_h, c_border);
-    boot_framebuffer_fill_rect(bar_x, bar_y + bar_h - 1, bar_w, 1, c_border);
-
-    // Inner shadow
-    boot_framebuffer_fill_rect(bar_x + 1, bar_y + 1, bar_w - 2, 1, c_dark);
-    boot_framebuffer_fill_rect(bar_x + 1, bar_y + 1, 1, bar_h - 2, c_dark);
-    boot_framebuffer_fill_rect(bar_x + bar_w - 2, bar_y + 1, 1, bar_h - 2, c_dark);
-    boot_framebuffer_fill_rect(bar_x + 1, bar_y + bar_h - 2, bar_w - 2, 1, c_dark);
-
-    // Track interior (196 x 12)
-    boot_framebuffer_fill_rect(bar_x + 2, bar_y + 2, bar_w - 4, bar_h - 4, c_black);
-
-    // 4. Subtle copyright footer
-    const char* footer = "Copyright (C) 2026 Tairitsu_tty / XNZM. All rights reserved.";
-    int footer_len = (int)strlen(footer);
-    int footer_x = cx - (footer_len * 8) / 2;
-    int footer_y = (int)g_main_surface.height - 28;
-    if (footer_y > cy + 80) {
-        uint32_t c_dim = boot_framebuffer_make_color(85, 90, 100);
-        boot_framebuffer_draw_string(footer_x, footer_y, footer, c_dim, c_black);
-    }
-
-    g_xp_step_frame = 0;
-    g_xp_boot_active = true;
-}
-
-// Draw the iconic 3-segment XP glowing blue marquee progress bar
-static void draw_xp_progress_frame(int frame) {
-    if (!g_main_surface.framebuffer_virt) return;
-
-    int cx = (int)g_main_surface.width / 2;
-    int cy = (int)g_main_surface.height / 2;
-
-    int bar_w = 200;
-    int bar_h = 16;
-    int bar_x = cx - bar_w / 2;
-    int bar_y = cy + 24;
-
-    int inner_x = bar_x + 2;
-    int inner_y = bar_y + 2;
-    int inner_w = bar_w - 4; // 196 px
-    int inner_h = bar_h - 4; // 12 px
-
-    uint32_t c_black = boot_framebuffer_make_color(0, 0, 0);
-    // Clear track interior
-    boot_framebuffer_fill_rect(inner_x, inner_y, inner_w, inner_h, c_black);
-
-    // 3 segmented glowing blue pill blocks
-    int seg_w = 9;
-    int seg_gap = 2;
-    int cluster_w = 3 * seg_w + 2 * seg_gap; // 31 px
-    int total_range = inner_w + cluster_w;
-
-    int cluster_x = (frame * 6) % total_range - cluster_w;
-
-    // Windows XP blue glowing palette
-    uint32_t c_hi    = boot_framebuffer_make_color(170, 225, 255); // Top highlight
-    uint32_t c_body1 = boot_framebuffer_make_color(70, 165, 255);  // Upper gradient
-    uint32_t c_body2 = boot_framebuffer_make_color(30, 115, 245);  // Core vibrant XP blue
-    uint32_t c_body3 = boot_framebuffer_make_color(15, 75, 205);   // Lower gradient
-    uint32_t c_bot   = boot_framebuffer_make_color(10, 45, 150);   // Bottom shadow
-
-    for (int s = 0; s < 3; s++) {
-        int sx = cluster_x + s * (seg_w + seg_gap);
-        for (int px = 0; px < seg_w; px++) {
-            int target_x = sx + px;
-            if (target_x >= 0 && target_x < inner_w) {
-                for (int py = 0; py < inner_h; py++) {
-                    // Rounded corners: skip 4 extreme corner pixels
-                    if ((px == 0 || px == seg_w - 1) && (py == 0 || py == inner_h - 1)) {
-                        continue;
-                    }
-                    uint32_t col;
-                    if (py == 0) col = c_hi;
-                    else if (py < 3) col = c_body1;
-                    else if (py < 8) col = c_body2;
-                    else if (py < 11) col = c_body3;
-                    else col = c_bot;
-
-                    boot_framebuffer_putpixel(inner_x + target_x, inner_y + py, col);
-                }
-            }
-        }
-    }
-}
-
-// Tick the Windows XP marquee progress bar by 1 frame
-void boot_screen_tick(void) {
-    if (!g_xp_boot_active || g_verbose_boot) return;
-    if (!g_main_surface.framebuffer_virt) return;
-
-    g_xp_step_frame++;
-    draw_xp_progress_frame(g_xp_step_frame);
-    boot_framebuffer_flush();
-}
-
 // Render real-time bring-up progress badge at screen bottom
 static void boot_progress_notify(const char* step_msg) {
     if (!g_main_surface.framebuffer_virt) return;
@@ -504,7 +303,7 @@ static void boot_progress_notify(const char* step_msg) {
         boot_framebuffer_draw_string(badge_x + 12, badge_y + 4, step_msg, c_blue, c_white);
         boot_framebuffer_flush();
     } else {
-        // Windows XP Boot Mode: Smoothly advance the 3 glowing blue blocks
+        // macOS-style Boot Mode: Advance minimal capsule progress bar
         (void)step_msg;
         boot_screen_tick();
     }
@@ -728,10 +527,10 @@ void kmain(void) {
                 boot_progress_notify("Pixel Neko OS :: Framebuffer Ready");
                 log_printf("[UI] Early Boot Framebuffer active & 50%% checkerboard rendered.\n");
             } else {
-                // Windows XP Boot Mode: Render clean black background, Pixel Neko emblem & XP progress track
-                boot_screen_xp_init();
-                boot_framebuffer_flush();
-                log_printf("[UI] Windows XP-style boot screen active.\n");
+                // macOS-style Boot Mode: Render pure black background, white Neko emblem & capsule progress bar
+                boot_screen_macos_init();
+                log_printf("[UI] macOS-style minimal boot screen active (%ux%u).\n",
+                           g_main_surface.width, g_main_surface.height);
             }
         }
     } else {
@@ -789,8 +588,12 @@ void kmain(void) {
     log_printf("[P4A] PCI backend=%s, device(s)=%d, input drivers bound=%d.\n",
                pci_get_backend_name(), pci_get_device_count(), bound_drivers);
 
-    /* Bring up the built-in e1000 NIC and the lightweight IPv4 stack. */
-    net_init();
+    /* Bring up the built-in NIC and IPv4 stack only outside installer mode. */
+    if (!ui_install_mode_requested()) {
+        net_init();
+    } else {
+        log_printf("[NET ] Installer mode: skipping network driver init.\n");
+    }
 
     boot_progress_notify("Pixel Neko OS :: [18/23] Probing Storage & Volumes...");
     storage_init();
@@ -814,10 +617,12 @@ void kmain(void) {
     boot_screen_tick();
 
     if (g_main_surface.framebuffer_virt) {
-        g_xp_boot_active = false;
+        boot_screen_stop();
         ui_compat_init();
         splash_run();
-        (void)settings_load();
+        if (!ui_install_mode_requested()) {
+            (void)settings_load();
+        }
     }
 
     // 18. Check Kernel Load Address

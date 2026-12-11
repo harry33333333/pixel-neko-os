@@ -62,6 +62,11 @@ typedef struct {
 
     int  fs_choice; /* 3=FAT32, 2=FAT16, 0=Skip Format */
     char preserved_label[32];
+    char volume_label[16];
+    int  label_focused;
+    int  label_modified;
+    int  label_part_disk;
+    uint64_t label_part_lba;
 
     int  state;
     int  progress;
@@ -199,69 +204,92 @@ static int part_supports_skip_fmt(const pxe_r0_part_info_t* p) {
 
 static void calc_nt6_layout(const pxe_win_surface_t* surf, nt6_layout_t* l) {
     memset(l, 0, sizeof(*l));
-    l->cw = (surf && surf->width > 0) ? surf->width : 798;
-    l->ch = (surf && surf->height > 0) ? surf->height : 560;
+    l->cw = (surf && surf->width > 0) ? surf->width : 1022;
+    l->ch = (surf && surf->height > 0) ? surf->height : 728;
 
-    l->card_w = (l->cw >= 730) ? 700 : (l->cw - 20);
-    if (l->card_w < 580) l->card_w = l->cw - 8;
-    l->card_h = (l->ch >= 520) ? 486 : (l->ch - 26);
-    if (l->card_h < 400) l->card_h = l->ch - 8;
+    int compact = (l->cw < 720 || l->ch < 500);
+    if (l->cw >= 920) {
+        l->card_w = 820;
+    } else if (l->cw >= 730) {
+        l->card_w = 700;
+    } else {
+        l->card_w = l->cw - 14;
+    }
+    if (l->card_w > l->cw - 8) l->card_w = l->cw - 8;
+
+    if (l->ch >= 640) {
+        l->card_h = 560;
+    } else if (l->ch >= 520) {
+        l->card_h = 486;
+    } else {
+        l->card_h = l->ch - 14;
+    }
+    if (l->card_h > l->ch - 8) l->card_h = l->ch - 8;
+
     l->card_x = (l->cw - l->card_w) / 2;
-    l->card_y = (l->ch >= 520) ? ((l->ch - l->card_h) / 2 + 8) : ((l->ch - l->card_h) / 2);
+    l->card_y = (l->ch >= 520) ? ((l->ch - l->card_h) / 2 + 8) : ((l->ch - l->card_h) / 2 + 4);
+    if (l->card_y + l->card_h > l->ch - 4) l->card_y = l->ch - l->card_h - 4;
+    if (l->card_y < 4) l->card_y = 4;
 
-    l->hdr_h  = 48;
-    l->step_h = 26;
-    l->foot_h = 44;
+    l->hdr_h  = compact ? 42 : 48;
+    l->step_h = compact ? 22 : 26;
+    l->foot_h = compact ? 38 : 44;
     l->foot_y = l->card_y + l->card_h - l->foot_h;
 
-    l->body_x = l->card_x + 20;
-    l->body_y = l->card_y + l->hdr_h + l->step_h + 10;
-    l->body_w = l->card_w - 40;
-    l->body_h = l->foot_y - l->body_y - 8;
+    int pad_x = compact ? 14 : 20;
+    l->body_x = l->card_x + pad_x;
+    l->body_y = l->card_y + l->hdr_h + l->step_h + (compact ? 8 : 10);
+    l->body_w = l->card_w - pad_x * 2;
+    l->body_h = l->foot_y - l->body_y - (compact ? 6 : 8);
 
-    int by = l->foot_y + 9;
-    l->back_w = 94;  l->back_h = 26;
-    l->back_x = l->card_x + 16; l->back_y = by;
+    int btn_h = compact ? 24 : 26;
+    int by = l->foot_y + (l->foot_h - btn_h) / 2;
+    l->back_w = 94;  l->back_h = btn_h;
+    l->back_x = l->card_x + 14; l->back_y = by;
 
-    l->exit_w = 82;  l->exit_h = 26;
+    l->exit_w = 82;  l->exit_h = btn_h;
     l->exit_x = l->back_x + l->back_w + 10; l->exit_y = by;
 
-    l->next_w = 136; l->next_h = 26;
-    l->next_x = l->card_x + l->card_w - l->next_w - 16; l->next_y = by;
+    l->next_w = 136; l->next_h = btn_h;
+    l->next_x = l->card_x + l->card_w - l->next_w - 14; l->next_y = by;
 
-    l->shut_w = 104; l->shut_h = 26;
+    l->shut_w = 104; l->shut_h = btn_h;
     l->shut_x = l->next_x - l->shut_w - 10; l->shut_y = by;
 
     /* Welcome "Install now" CTA inside right pane */
-    l->wbtn_w = 176; l->wbtn_h = 34;
-    l->wbtn_x = l->body_x + 196;
-    l->wbtn_y = l->body_y + l->body_h - 54;
+    int lw = compact ? 152 : 174;
+    l->wbtn_w = compact ? 160 : 176;
+    l->wbtn_h = compact ? 30 : 34;
+    l->wbtn_x = l->body_x + lw + (compact ? 16 : 22);
+    l->wbtn_y = l->body_y + l->body_h - (compact ? 38 : 54);
 
     /* Partition table & refresh/init controls */
-    l->ref_w  = 88;  l->ref_h  = 22;
+    l->ref_w  = 84;  l->ref_h  = 22;
     l->ref_x  = l->body_x + l->body_w - l->ref_w;
     l->ref_y  = l->body_y + 2;
-    l->init_w = 102; l->init_h = 22;
+    l->init_w = 98;  l->init_h = 22;
     l->init_x = l->ref_x - l->init_w - 8;
     l->init_y = l->ref_y;
 
     l->list_x = l->body_x;
-    l->list_y = l->body_y + 66;
+    l->list_y = l->body_y + (compact ? 60 : 66);
     l->list_w = l->body_w - SB_W;
-    l->list_h = (l->body_h >= 340) ? 164 : 132;
+    l->list_h = l->body_h - (compact ? 122 : 138);
+    if (l->list_h < 96) l->list_h = 96;
     l->vis_rows = (l->list_h - 4) / ROW_H;
     if (l->vis_rows < 1) l->vis_rows = 1;
 
     /* Format radio cards & volume label box */
+    int card_gap = compact ? 6 : 8;
     l->fcard_x  = l->body_x;
     l->fcard_w  = l->body_w;
-    l->fcard_h  = (l->body_h >= 340) ? 58 : 50;
-    l->fcard_y0 = l->body_y + 42;
-    l->fcard_y1 = l->fcard_y0 + l->fcard_h + 8;
-    l->fcard_y2 = l->fcard_y1 + l->fcard_h + 8;
-    l->lbl_x    = l->body_x + 124;
-    l->lbl_y    = l->fcard_y2 + l->fcard_h + 12;
-    l->lbl_w    = 176;
+    l->fcard_h  = compact ? 48 : 58;
+    l->fcard_y0 = l->body_y + (compact ? 36 : 42);
+    l->fcard_y1 = l->fcard_y0 + l->fcard_h + card_gap;
+    l->fcard_y2 = l->fcard_y1 + l->fcard_h + card_gap;
+    l->lbl_x    = l->body_x + (compact ? 104 : 124);
+    l->lbl_y    = l->fcard_y2 + l->fcard_h + (compact ? 10 : 14);
+    l->lbl_w    = compact ? 156 : 186;
     l->lbl_h    = 24;
 }
 
@@ -273,6 +301,33 @@ static void format_preserved_label(const pxe_r0_part_info_t* p, char* out, size_
     }
 }
 
+static int is_valid_fat_label_char(int ch) {
+    if (ch < 0x20 || ch >= 0x7F) return 0;
+    if (ch == '*' || ch == '?' || ch == '/' || ch == '\\' || ch == '|' ||
+        ch == ',' || ch == '.' || ch == ';' || ch == ':' || ch == '+' ||
+        ch == '=' || ch == '[' || ch == ']' || ch == '<' || ch == '>' ||
+        ch == '"') {
+        return 0;
+    }
+    return 1;
+}
+
+static void init_default_volume_label(const pxe_r0_part_info_t* p, char out[16]) {
+    memset(out, 0, 16);
+    if (p && p->label[0] && strcasecmp(p->label, "NO NAME") != 0) {
+        int pos = 0;
+        for (int i = 0; p->label[i] && pos < 11; i++) {
+            int c = (unsigned char)p->label[i];
+            if (!is_valid_fat_label_char(c)) continue;
+            if (c >= 'a' && c <= 'z') c -= 32;
+            out[pos++] = (char)c;
+        }
+        while (pos > 0 && out[pos - 1] == ' ') out[--pos] = '\0';
+        if (pos > 0) return;
+    }
+    snprintf(out, 16, "%s", "PIXELNEKO");
+}
+
 static void sync_fs_choice_to_selection(installer_t* inst) {
     if (inst->sel_part < 0 || inst->sel_part >= inst->part_count) {
         snprintf(inst->preserved_label, sizeof(inst->preserved_label), "%s", "Unlabeled (Preserved)");
@@ -280,6 +335,14 @@ static void sync_fs_choice_to_selection(installer_t* inst) {
     }
     const pxe_r0_part_info_t* p = &inst->parts[inst->sel_part];
     format_preserved_label(p, inst->preserved_label, sizeof(inst->preserved_label));
+    if (!inst->label_modified ||
+        inst->label_part_disk != p->disk_index ||
+        inst->label_part_lba != p->start_lba) {
+        init_default_volume_label(p, inst->volume_label);
+        inst->label_modified = 0;
+        inst->label_part_disk = p->disk_index;
+        inst->label_part_lba = p->start_lba;
+    }
     if (inst->skip_format) {
         if (part_supports_skip_fmt(p)) {
             inst->fs_choice = 0;
@@ -438,55 +501,66 @@ static void draw_neko_badge(const pxe_win_surface_t* surf, int x, int y) {
 static void render_step_welcome(const pxe_win_surface_t* surf, const installer_t* inst,
                                 const nt6_layout_t* l) {
     int bx = l->body_x, by = l->body_y, bw = l->body_w, bh = l->body_h;
-    int lw = 174;
-    pxe_fill_rect(surf, bx, by + 4, lw, bh - 12, RGB_COL(0x0D4A6E));
-    pxe_draw_rect(surf, bx, by + 4, lw, bh - 12, RGB_COL(0x082F49));
-    draw_neko_badge(surf, bx + (lw - 28) / 2, by + 48);
-    pxe_draw_text(surf, bx + 20, by + 92, "Pixel Neko OS", RGB_COL(0xFFFFFF));
-    pxe_draw_text_small(surf, bx + 26, by + 116,
+    int compact = (l->cw < 720 || l->ch < 500);
+    int lw = compact ? 152 : 174;
+    pxe_fill_rect(surf, bx, by + 4, lw, bh - 10, RGB_COL(0x0D4A6E));
+    pxe_draw_rect(surf, bx, by + 4, lw, bh - 10, RGB_COL(0x082F49));
+    draw_neko_badge(surf, bx + (lw - 28) / 2, by + (compact ? 26 : 48));
+    pxe_draw_text(surf, bx + (compact ? 12 : 20), by + (compact ? 66 : 92),
+                  "Pixel Neko OS", RGB_COL(0xFFFFFF));
+    pxe_draw_text_small(surf, bx + (compact ? 16 : 26), by + (compact ? 88 : 116),
                         inst->zh ? "Snow Neko 发行版" : "Snow Neko Edition",
                         RGB_COL(0x7DD3FC));
-    pxe_draw_hline(surf, bx + 18, by + 140, lw - 36, RGB_COL(0x38BDF8));
+    pxe_draw_hline(surf, bx + 16, by + (compact ? 110 : 140), lw - 32, RGB_COL(0x38BDF8));
     char bstr[40];
     snprintf(bstr, sizeof(bstr), inst->zh ? "版本 %s" : "Build %s",
-             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A280a");
-    pxe_draw_text_small(surf, bx + 26, by + 156, bstr, RGB_COL(0xE0F2FE));
+             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A358a");
+    pxe_draw_text_small(surf, bx + (compact ? 16 : 26), by + (compact ? 124 : 156),
+                        bstr, RGB_COL(0xE0F2FE));
     char mstr[40];
     snprintf(mstr, sizeof(mstr), inst->zh ? "引导光盘: %c:\\" : "Boot CD: %c:\\",
              inst->sysinfo.cdrom_drive ? inst->sysinfo.cdrom_drive : '-');
-    pxe_draw_text_small(surf, bx + 26, by + 176, mstr, RGB_COL(0xBAE6FD));
+    pxe_draw_text_small(surf, bx + (compact ? 16 : 26), by + (compact ? 142 : 176),
+                        mstr, RGB_COL(0xBAE6FD));
 
-    int rx = bx + lw + 22;
-    int rw = bw - lw - 22;
-    pxe_draw_text(surf, rx, by + 8,
+    int rx = bx + lw + (compact ? 16 : 22);
+    int rw = bw - lw - (compact ? 16 : 22);
+    pxe_draw_text(surf, rx, by + 6,
                   inst->zh ? "欢迎使用 Pixel Neko OS 安装程序" : "Welcome to Pixel Neko OS Setup",
                   RGB_COL(0x0C4A6E));
-    pxe_draw_hline(surf, rx, by + 30, rw, RGB_COL(0xCBD5E1));
-    pxe_draw_text_small(surf, rx, by + 44,
-                        inst->zh ? "本安装向导将引导您逐步把 Pixel Neko OS 安装到"
+    pxe_draw_hline(surf, rx, by + 28, rw, RGB_COL(0xCBD5E1));
+    char line1[128], line2[128];
+    utf8_clip_by_pixels(inst->zh ? "本安装向导将引导您逐步把 Pixel Neko OS 安装到"
                                  : "This guided wizard installs Pixel Neko OS onto an existing",
-                        RGB_COL(0x334155));
-    pxe_draw_text_small(surf, rx, by + 60,
-                        inst->zh ? "本地硬盘的现有分区中，并自动配置引导环境。"
+                        rw, 1, line1, sizeof(line1));
+    utf8_clip_by_pixels(inst->zh ? "本地硬盘的现有分区中，并自动配置引导环境。"
                                  : "fixed-disk partition cleanly step by step.",
-                        RGB_COL(0x334155));
+                        rw, 1, line2, sizeof(line2));
+    pxe_draw_text_small(surf, rx, by + (compact ? 36 : 44), line1, RGB_COL(0x334155));
+    pxe_draw_text_small(surf, rx, by + (compact ? 50 : 60), line2, RGB_COL(0x334155));
 
-    pxe_fill_rect(surf, rx, by + 84, rw, 108, RGB_COL(0xF8FAFC));
-    pxe_draw_rect(surf, rx, by + 84, rw, 108, RGB_COL(0xCBD5E1));
-    pxe_draw_text_small(surf, rx + 12, by + 94,
+    int ov_y = by + (compact ? 68 : 84);
+    int ov_h = compact ? 98 : 108;
+    int ov_step = compact ? 16 : 18;
+    pxe_fill_rect(surf, rx, ov_y, rw, ov_h, RGB_COL(0xF8FAFC));
+    pxe_draw_rect(surf, rx, ov_y, rw, ov_h, RGB_COL(0xCBD5E1));
+    pxe_draw_text_small(surf, rx + 10, ov_y + 8,
                         inst->zh ? "安装步骤概览:" : "Setup Steps Overview:", RGB_COL(0x0F172A));
-    pxe_draw_text_small(surf, rx + 12, by + 114,
-                        inst->zh ? "1. 选择安装目标磁盘与分区"
-                                 : "1. Select destination disk & partition", RGB_COL(0x334155));
-    pxe_draw_text_small(surf, rx + 12, by + 132,
-                        inst->zh ? "2. 检测已有系统并选择文件系统 (FAT32 / FAT16)"
-                                 : "2. Check existing OS & select filesystem (FAT32/FAT16)", RGB_COL(0x334155));
-    pxe_draw_text_small(surf, rx + 12, by + 150,
-                        inst->zh ? "3. 确认安装摘要并部署系统与引导加载器"
-                                 : "3. Review configuration & install bootloader", RGB_COL(0x334155));
-    pxe_draw_text_small(surf, rx + 12, by + 168,
-                        inst->zh ? "4. 重启计算机进入本地安装的 Pixel Neko OS"
-                                 : "4. Reboot into standalone Pixel Neko OS", RGB_COL(0x334155));
+    const char* ov_items[4] = {
+        inst->zh ? "1. 选择安装目标磁盘与分区"
+                 : "1. Select destination disk & partition",
+        inst->zh ? "2. 选择文件系统与系统卷标 (FAT32 / FAT16)"
+                 : "2. Choose filesystem & volume label (FAT32/FAT16)",
+        inst->zh ? "3. 确认安装摘要并部署系统与引导加载器"
+                 : "3. Review configuration & install bootloader",
+        inst->zh ? "4. 重启计算机进入本地安装的 Pixel Neko OS"
+                 : "4. Reboot into standalone Pixel Neko OS"
+    };
+    for (int i = 0; i < 4; i++) {
+        char oclip[128];
+        utf8_clip_by_pixels(ov_items[i], rw - 20, 1, oclip, sizeof(oclip));
+        pxe_draw_text_small(surf, rx + 10, ov_y + 26 + i * ov_step, oclip, RGB_COL(0x334155));
+    }
 
     char sysline[96];
     snprintf(sysline, sizeof(sysline),
@@ -496,7 +570,7 @@ static void render_step_welcome(const pxe_win_surface_t* surf, const installer_t
                                 : (inst->zh ? "Live 会话" : "Live Session"));
     char sysclip[96];
     utf8_clip_by_pixels(sysline, rw, 1, sysclip, sizeof(sysclip));
-    pxe_draw_text_small(surf, rx, by + 206, sysclip, RGB_COL(0x475569));
+    pxe_draw_text_small(surf, rx, ov_y + ov_h + (compact ? 10 : 14), sysclip, RGB_COL(0x475569));
 
     draw_nt6_btn(surf, l->wbtn_x, l->wbtn_y, l->wbtn_w, l->wbtn_h,
                  inst->zh ? "立即安装 >" : "Install now >", 2, 1);
@@ -690,9 +764,14 @@ static void draw_format_card(const pxe_win_surface_t* surf, int x, int y, int w,
     if (selected && enabled) {
         pxe_fill_rect(surf, rx + 3, ry + 3, 8, 8, RGB_COL(0x0B5ED7));
     }
-    pxe_draw_text(surf, x + 40, y + 10, title,
+    char tclip[128], dclip[160];
+    utf8_clip_by_pixels(title, w - 50, 0, tclip, sizeof(tclip));
+    utf8_clip_by_pixels(desc,  w - 50, 1, dclip, sizeof(dclip));
+    int ty = (h <= 50) ? (y + 6) : (y + 10);
+    int dy = (h <= 50) ? (y + 27) : (y + 32);
+    pxe_draw_text(surf, x + 40, ty, tclip,
                   enabled ? RGB_COL(0x0F172A) : RGB_COL(0x94A3B8));
-    pxe_draw_text_small(surf, x + 40, y + 32, desc,
+    pxe_draw_text_small(surf, x + 40, dy, dclip,
                         enabled ? (selected ? RGB_COL(0x1E40AF) : RGB_COL(0x475569))
                                 : RGB_COL(0x94A3B8));
 }
@@ -707,10 +786,11 @@ static void render_step_format(const pxe_win_surface_t* surf, const installer_t*
     int en_skip = part_supports_skip_fmt(p);
 
     pxe_draw_text(surf, l->body_x, l->body_y,
-                  inst->zh ? "选择目标文件系统" : "Select Destination Filesystem", RGB_COL(0x0C4A6E));
-    pxe_draw_text_small(surf, l->body_x, l->body_y + 22,
-                        inst->zh ? "请选择是否格式化所选分区，或保留现有文件系统直接升级覆盖。"
-                                 : "Choose whether to format the selected partition or keep existing data.",
+                  inst->zh ? "选择目标文件系统与卷标" : "Select Filesystem & Volume Label",
+                  RGB_COL(0x0C4A6E));
+    pxe_draw_text_small(surf, l->body_x, l->body_y + 20,
+                        inst->zh ? "请选择格式化方式，并可自定义系统盘显示名称（卷标）。"
+                                 : "Choose format mode and customize the system volume label.",
                         RGB_COL(0x475569));
 
     draw_format_card(surf, l->fcard_x, l->fcard_y0, l->fcard_w, l->fcard_h,
@@ -739,13 +819,36 @@ static void render_step_format(const pxe_win_surface_t* surf, const installer_t*
                      (inst->skip_format || inst->fs_choice == 0), en_skip);
 
     pxe_draw_text_small(surf, l->body_x, l->lbl_y + 8,
-                        inst->zh ? "分区卷标:" : "Partition Label:", RGB_COL(0x0F172A));
-    pxe_fill_rect(surf, l->lbl_x, l->lbl_y, l->lbl_w, l->lbl_h, RGB_COL(0xF1F5F9));
-    pxe_draw_rect(surf, l->lbl_x, l->lbl_y, l->lbl_w, l->lbl_h, RGB_COL(0xCBD5E1));
-    pxe_draw_text_small(surf, l->lbl_x + 8, l->lbl_y + 8, inst->preserved_label, RGB_COL(0x334155));
-    pxe_draw_text_small(surf, l->lbl_x + l->lbl_w + 12, l->lbl_y + 8,
-                        inst->zh ? "(保留原卷标，不做更改)" : "(Existing label preserved, not modified)",
-                        RGB_COL(0x64748B));
+                        inst->zh ? "系统盘名称:" : "Volume Label:", RGB_COL(0x0F172A));
+    pxe_fill_rect(surf, l->lbl_x, l->lbl_y, l->lbl_w, l->lbl_h, RGB_COL(0xFFFFFF));
+    uint32_t box_brd = inst->label_focused ? RGB_COL(0x0B5ED7) : RGB_COL(0x94A3B8);
+    pxe_draw_rect(surf, l->lbl_x, l->lbl_y, l->lbl_w, l->lbl_h, box_brd);
+    if (inst->label_focused) {
+        pxe_draw_rect(surf, l->lbl_x + 1, l->lbl_y + 1, l->lbl_w - 2, l->lbl_h - 2, box_brd);
+    }
+    if (inst->volume_label[0]) {
+        pxe_draw_text_small(surf, l->lbl_x + 8, l->lbl_y + 8,
+                            inst->volume_label, RGB_COL(0x0F172A));
+    } else if (!inst->label_focused) {
+        pxe_draw_text_small(surf, l->lbl_x + 8, l->lbl_y + 8,
+                            inst->zh ? "(默认名称)" : "(Default)", RGB_COL(0x94A3B8));
+    }
+    if (inst->label_focused) {
+        int tw = pxe_text_width_small(inst->volume_label);
+        int cx = l->lbl_x + 8 + tw + 1;
+        if (cx < l->lbl_x + l->lbl_w - 4) {
+            pxe_fill_rect(surf, cx, l->lbl_y + 5, 1, l->lbl_h - 10, RGB_COL(0x0B5ED7));
+        }
+    }
+    int hint_x = l->lbl_x + l->lbl_w + 10;
+    int hint_w = (l->body_x + l->body_w) - hint_x;
+    if (hint_w > 60) {
+        char hclip[96];
+        utf8_clip_by_pixels(
+            inst->zh ? "(点击可修改，最多11位英文/数字)" : "(Click to edit, max 11 chars)",
+            hint_w, 1, hclip, sizeof(hclip));
+        pxe_draw_text_small(surf, hint_x, l->lbl_y + 8, hclip, RGB_COL(0x64748B));
+    }
 }
 
 static void render_step_confirm(const pxe_win_surface_t* surf, const installer_t* inst,
@@ -759,8 +862,12 @@ static void render_step_confirm(const pxe_win_surface_t* surf, const installer_t
                                  : "Review the installation summary below before modifying your disk.",
                         RGB_COL(0x475569));
 
-    pxe_fill_rect(surf, bx, by + 44, bw, 184, RGB_COL(0xFFFFFF));
-    pxe_draw_rect(surf, bx, by + 44, bw, 184, RGB_COL(0x94A3B8));
+    int compact = (l->cw < 720 || l->ch < 500);
+    int sum_y = by + (compact ? 38 : 44);
+    int sum_h = compact ? 164 : 184;
+    int row_step = compact ? 24 : 28;
+    pxe_fill_rect(surf, bx, sum_y, bw, sum_h, RGB_COL(0xFFFFFF));
+    pxe_draw_rect(surf, bx, sum_y, bw, sum_h, RGB_COL(0x94A3B8));
 
     if (inst->sel_part >= 0 && inst->sel_part < inst->part_count) {
         const pxe_r0_part_info_t* p = &inst->parts[inst->sel_part];
@@ -779,46 +886,61 @@ static void render_step_confirm(const pxe_win_surface_t* surf, const installer_t
                        ? (inst->zh ? "格式化为 FAT32" : "Format as FAT32")
                        : (inst->zh ? "格式化为 FAT16" : "Format as FAT16"));
         snprintf(r3, sizeof(r3), "%s", fs_action);
-        snprintf(r4, sizeof(r4), "%s", inst->preserved_label);
+        snprintf(r4, sizeof(r4), "%s",
+                 inst->volume_label[0] ? inst->volume_label
+                                       : (inst->zh ? "(无卷标)" : "(Unlabeled)"));
         snprintf(r5, sizeof(r5),
                  inst->zh ? "Limine BIOS Stage 1/2 + 本地离线引导配置"
                           : "Limine BIOS Stage 1/2 + Local Offline Boot Config");
 
-        int y0 = by + 58;
-        pxe_draw_text_small(surf, bx + 16, y0 + 0,   inst->zh ? "目标分区:" : "Target Partition:", RGB_COL(0x475569));
-        pxe_draw_text_small(surf, bx + 150, y0 + 0,  r1, RGB_COL(0x0F172A));
-        pxe_draw_text_small(surf, bx + 16, y0 + 28,  inst->zh ? "分区几何/大小:" : "Geometry / Size:", RGB_COL(0x475569));
-        pxe_draw_text_small(surf, bx + 150, y0 + 28, r2, RGB_COL(0x0F172A));
-        pxe_draw_text_small(surf, bx + 16, y0 + 56,  inst->zh ? "文件系统处理:" : "Filesystem Mode:", RGB_COL(0x475569));
-        pxe_draw_text_small(surf, bx + 150, y0 + 56, r3,
+        int y0 = sum_y + (compact ? 10 : 14);
+        int vx = bx + (compact ? 128 : 150);
+        int vw = bw - (vx - bx) - 10;
+        char cbuf[96];
+        pxe_draw_text_small(surf, bx + 14, y0 + 0 * row_step, inst->zh ? "目标分区:" : "Target Partition:", RGB_COL(0x475569));
+        utf8_clip_by_pixels(r1, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 0 * row_step, cbuf, RGB_COL(0x0F172A));
+        pxe_draw_text_small(surf, bx + 14, y0 + 1 * row_step, inst->zh ? "分区几何/大小:" : "Geometry / Size:", RGB_COL(0x475569));
+        utf8_clip_by_pixels(r2, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 1 * row_step, cbuf, RGB_COL(0x0F172A));
+        pxe_draw_text_small(surf, bx + 14, y0 + 2 * row_step, inst->zh ? "文件系统处理:" : "Filesystem Mode:", RGB_COL(0x475569));
+        utf8_clip_by_pixels(r3, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 2 * row_step, cbuf,
                             inst->fs_choice == 0 ? RGB_COL(0x166534) : RGB_COL(0xB91C1C));
-        pxe_draw_text_small(surf, bx + 16, y0 + 84,  inst->zh ? "分区卷标:" : "Partition Label:", RGB_COL(0x475569));
-        pxe_draw_text_small(surf, bx + 150, y0 + 84, r4, RGB_COL(0x0F172A));
-        pxe_draw_text_small(surf, bx + 16, y0 + 112, inst->zh ? "引导加载器:" : "Bootloader:", RGB_COL(0x475569));
-        pxe_draw_text_small(surf, bx + 150, y0 + 112, r5, RGB_COL(0x0F172A));
-        pxe_draw_text_small(surf, bx + 16, y0 + 140, inst->zh ? "安装源介质:" : "Payload Source:", RGB_COL(0x475569));
+        pxe_draw_text_small(surf, bx + 14, y0 + 3 * row_step, inst->zh ? "系统盘名称:" : "Volume Label:", RGB_COL(0x475569));
+        utf8_clip_by_pixels(r4, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 3 * row_step, cbuf, RGB_COL(0x0B5ED7));
+        pxe_draw_text_small(surf, bx + 14, y0 + 4 * row_step, inst->zh ? "引导加载器:" : "Bootloader:", RGB_COL(0x475569));
+        utf8_clip_by_pixels(r5, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 4 * row_step, cbuf, RGB_COL(0x0F172A));
+        pxe_draw_text_small(surf, bx + 14, y0 + 5 * row_step, inst->zh ? "安装源介质:" : "Payload Source:", RGB_COL(0x475569));
         char r6[64];
         snprintf(r6, sizeof(r6),
                  inst->zh ? "光盘 / Live 介质 (%c:\\payload)" : "Optical / Live Media (%c:\\payload)",
                  inst->sysinfo.cdrom_drive ? inst->sysinfo.cdrom_drive : '-');
-        pxe_draw_text_small(surf, bx + 150, y0 + 140, r6, RGB_COL(0x0F172A));
+        utf8_clip_by_pixels(r6, vw, 1, cbuf, sizeof(cbuf));
+        pxe_draw_text_small(surf, vx, y0 + 5 * row_step, cbuf, RGB_COL(0x0F172A));
     }
 
-    int nw_y = by + 240;
+    int nw_y = sum_y + sum_h + (compact ? 10 : 12);
+    int nw_h = compact ? 36 : 42;
+    char wclip[128];
     if (inst->fs_choice != 0) {
-        pxe_fill_rect(surf, bx, nw_y, bw, 42, RGB_COL(0xFEF2F2));
-        pxe_draw_rect(surf, bx, nw_y, bw, 42, RGB_COL(0xDC2626));
-        pxe_draw_text_small(surf, bx + 12, nw_y + 16,
-                            inst->zh ? "警告: 点击 [开始安装] 将格式化所选分区并清空其中所有数据!"
-                                     : "Warning: Clicking [Install] will FORMAT the selected partition and erase all data!",
-                            RGB_COL(0x991B1B));
+        pxe_fill_rect(surf, bx, nw_y, bw, nw_h, RGB_COL(0xFEF2F2));
+        pxe_draw_rect(surf, bx, nw_y, bw, nw_h, RGB_COL(0xDC2626));
+        utf8_clip_by_pixels(
+            inst->zh ? "警告: 点击 [开始安装] 将格式化所选分区并清空其中所有数据!"
+                     : "Warning: Clicking [Install] will FORMAT the selected partition and erase all data!",
+            bw - 20, 1, wclip, sizeof(wclip));
+        pxe_draw_text_small(surf, bx + 10, nw_y + (nw_h - 10) / 2, wclip, RGB_COL(0x991B1B));
     } else {
-        pxe_fill_rect(surf, bx, nw_y, bw, 42, RGB_COL(0xECFDF5));
-        pxe_draw_rect(surf, bx, nw_y, bw, 42, RGB_COL(0x16A34A));
-        pxe_draw_text_small(surf, bx + 12, nw_y + 16,
-                            inst->zh ? "现有 FAT 分区数据将被保留。点击 [开始安装] 部署系统文件与引导。"
-                                     : "Existing FAT partition preserved. Click [Install] to release files & update boot.",
-                            RGB_COL(0x166534));
+        pxe_fill_rect(surf, bx, nw_y, bw, nw_h, RGB_COL(0xECFDF5));
+        pxe_draw_rect(surf, bx, nw_y, bw, nw_h, RGB_COL(0x16A34A));
+        utf8_clip_by_pixels(
+            inst->zh ? "现有 FAT 分区数据将被保留。点击 [开始安装] 部署系统文件与引导。"
+                     : "Existing FAT partition preserved. Click [Install] to release files & update boot.",
+            bw - 20, 1, wclip, sizeof(wclip));
+        pxe_draw_text_small(surf, bx + 10, nw_y + (nw_h - 10) / 2, wclip, RGB_COL(0x166534));
     }
 }
 
@@ -966,26 +1088,27 @@ static void render_installer(const installer_t* inst) {
 
     /* Card top header */
     pxe_fill_rect(surf, l.card_x + 1, l.card_y + 1, l.card_w - 2, l.hdr_h, RGB_COL(0xFFFFFF));
-    draw_neko_badge(surf, l.card_x + 14, l.card_y + 10);
-    pxe_draw_text(surf, l.card_x + 52, l.card_y + 8,
+    draw_neko_badge(surf, l.card_x + 14, l.card_y + (l.hdr_h - 28) / 2);
+    pxe_draw_text(surf, l.card_x + 52, l.card_y + (l.hdr_h <= 42 ? 5 : 8),
                   inst->zh ? "安装 Pixel Neko OS" : "Install Pixel Neko OS", RGB_COL(0x0F172A));
-    pxe_draw_text_small(surf, l.card_x + 52, l.card_y + 28,
+    pxe_draw_text_small(surf, l.card_x + 52, l.card_y + (l.hdr_h <= 42 ? 25 : 28),
                         inst->zh ? "系统引导安装向导 (Ring 0)" : "Guided Setup Wizard (Ring 0)",
                         RGB_COL(0x64748B));
 
     /* Two-phase NT6 setup progress breadcrumb bar */
     int sy = l.card_y + l.hdr_h;
+    int st_ty = sy + (l.step_h - 8) / 2;
     pxe_fill_rect(surf, l.card_x + 1, sy, l.card_w - 2, l.step_h, RGB_COL(0xE6EEF6));
     pxe_draw_hline(surf, l.card_x + 1, sy, l.card_w - 2, RGB_COL(0xCBD5E1));
     pxe_draw_hline(surf, l.card_x + 1, sy + l.step_h - 1, l.card_w - 2, RGB_COL(0xB8C9DB));
 
     int phase_collect = (inst->step <= STEP_CONFIRM);
     int phase_install = (inst->step >= STEP_PROGRESS);
-    pxe_draw_text_small(surf, l.card_x + 20, sy + 9,
+    pxe_draw_text_small(surf, l.card_x + 20, st_ty,
                         phase_collect ? (inst->zh ? "[*] 1. 收集信息" : "[*] 1. Collecting information")
                                       : (inst->zh ? "[OK] 1. 收集信息" : "[OK] 1. Collecting information"),
                         phase_collect ? RGB_COL(0x0B5ED7) : RGB_COL(0x15803D));
-    pxe_draw_text_small(surf, l.card_x + 250, sy + 9,
+    pxe_draw_text_small(surf, l.card_x + 250, st_ty,
                         inst->step == STEP_COMPLETE && inst->install_error == 0
                             ? (inst->zh ? "[OK] 2. 正在安装 Pixel Neko OS" : "[OK] 2. Installing Pixel Neko OS")
                             : (phase_install ? (inst->zh ? "[*] 2. 正在安装 Pixel Neko OS" : "[*] 2. Installing Pixel Neko OS")
@@ -1327,18 +1450,27 @@ static int run_installation(installer_t* inst) {
             add_log(inst, "Error: Skip Format requires existing FAT16/FAT32.");
             return -2;
         }
-        set_stage(inst, 10, "Keeping existing filesystem...", "Remounting VFS volumes");
+        set_stage(inst, 10, "Keeping existing filesystem...", "Applying volume label & remounting");
         add_log(inst, "Skipping format on existing FAT partition.");
+        if (inst->label_modified && inst->volume_label[0]) {
+            if (pxe_r0_format_partition(target.part_index, 0, inst->volume_label) == 0) {
+                char lmsg[80];
+                snprintf(lmsg, sizeof(lmsg), "Updated volume label to '%s'.", inst->volume_label);
+                add_log(inst, lmsg);
+            }
+        }
     } else {
         set_stage(inst, 6, "Formatting target partition...",
                   inst->fs_choice == PART_FS_FAT32 ? "Creating FAT32 filesystem"
                                                    : "Creating FAT16 filesystem");
         char fmsg[80];
-        snprintf(fmsg, sizeof(fmsg), "Formatting P%d (%s, preserving label)...",
+        snprintf(fmsg, sizeof(fmsg), "Formatting P%d (%s, label='%s')...",
                  target.part_index,
-                 inst->fs_choice == PART_FS_FAT32 ? "FAT32" : "FAT16");
+                 inst->fs_choice == PART_FS_FAT32 ? "FAT32" : "FAT16",
+                 inst->volume_label[0] ? inst->volume_label : "NO NAME");
         add_log(inst, fmsg);
-        if (pxe_r0_format_partition(target.part_index, inst->fs_choice, NULL) != 0) {
+        if (pxe_r0_format_partition(target.part_index, inst->fs_choice,
+                                    inst->volume_label[0] ? inst->volume_label : "") != 0) {
             add_log(inst, "Format partition failed!");
             return -2;
         }
@@ -1696,6 +1828,11 @@ static void handle_installer_click(installer_t* inst, int mx, int my, int* runni
             const pxe_r0_part_info_t* p =
                 (inst->sel_part >= 0 && inst->sel_part < inst->part_count)
                     ? &inst->parts[inst->sel_part] : NULL;
+            if (pxe_point_in_rect(mx, my, l.lbl_x, l.lbl_y, l.lbl_w, l.lbl_h)) {
+                inst->label_focused = 1;
+                return;
+            }
+            inst->label_focused = 0;
             if (pxe_point_in_rect(mx, my, l.fcard_x, l.fcard_y0, l.fcard_w, l.fcard_h)) {
                 if (part_supports_fat32(p)) {
                     inst->skip_format = 0;
@@ -1718,11 +1855,13 @@ static void handle_installer_click(installer_t* inst, int mx, int my, int* runni
                 return;
             }
             if (pxe_point_in_rect(mx, my, l.back_x, l.back_y, l.back_w, l.back_h)) {
+                inst->label_focused = 0;
                 inst->step = (inst->sel_part >= 0 && inst->existing_on_disk[inst->sel_part])
                                  ? STEP_REINSTALL_WARN : STEP_SELECT;
                 return;
             }
             if (pxe_point_in_rect(mx, my, l.next_x, l.next_y, l.next_w, l.next_h)) {
+                inst->label_focused = 0;
                 sync_fs_choice_to_selection(inst);
                 inst->step = STEP_CONFIRM;
             }
@@ -1870,8 +2009,35 @@ int main(int argc, char** argv) {
                     dirty = 1;
                     break;
                 }
-                case PXE_EV_KEY_DOWN:
+                case PXE_EV_KEY_DOWN: {
+                    if (inst->step == STEP_FORMAT && inst->label_focused &&
+                        inst->state != STATE_INSTALLING) {
+                        int k = ev.key;
+                        if (k == PXE_KEY_BACKSPACE) {
+                            size_t len = strlen(inst->volume_label);
+                            if (len > 0) {
+                                inst->volume_label[len - 1] = '\0';
+                                inst->label_modified = 1;
+                                dirty = 1;
+                            }
+                        } else if (k == PXE_KEY_ENTER || k == PXE_KEY_ESC) {
+                            inst->label_focused = 0;
+                            dirty = 1;
+                        } else if (is_valid_fat_label_char(k)) {
+                            size_t len = strlen(inst->volume_label);
+                            if (len < 11) {
+                                if (k >= 'a' && k <= 'z') k -= 32;
+                                if (!(len == 0 && k == ' ')) {
+                                    inst->volume_label[len] = (char)k;
+                                    inst->volume_label[len + 1] = '\0';
+                                    inst->label_modified = 1;
+                                    dirty = 1;
+                                }
+                            }
+                        }
+                    }
                     break;
+                }
                 default:
                     break;
             }

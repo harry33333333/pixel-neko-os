@@ -13,6 +13,7 @@
 #include "spinlock.h"
 #include "wav_dec.h"
 #include "string.h"
+#include "ui_compat.h"
 
 #define DEC_NONE       0
 #define DEC_WAV        1
@@ -277,6 +278,11 @@ void audio_init(void) {
     g_vu_r = 0;
 
     g_active_driver = 0;
+    if (ui_install_mode_requested()) {
+        audio_set_probe_status("Disabled (Installer Mode)");
+        log_printf("[AUDIO] Installer mode: skipping audio driver probe.\n");
+        return;
+    }
     driver_probe_category(DRIVER_CATEGORY_AUDIO);
 
     for (int i = 0; i < g_pdv_audio_count; i++) {

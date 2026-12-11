@@ -1316,10 +1316,13 @@ static int r0_api_enum_disks_and_parts(pxe_r0_part_info_t* out, int max_count) {
 }
 
 static int r0_api_format_partition(int part_idx, int fs_type, const char* label) {
-    (void)label;
     partition_entry_t* pe = part_get(part_idx);
     if (!pe || !pe->dev) return -1;
-    return format_partition(pe->dev, pe->start_lba, pe->total_sectors, (part_fs_type_t)fs_type);
+    if (fs_type == 0) {
+        return set_partition_volume_label(pe->dev, pe->start_lba, pe->total_sectors, label);
+    }
+    return format_partition_with_label(pe->dev, pe->start_lba, pe->total_sectors,
+                                       (part_fs_type_t)fs_type, label);
 }
 
 static int r0_api_raw_disk_rw(int disk_id, uint64_t lba, uint32_t count, void* buf, int is_write) {

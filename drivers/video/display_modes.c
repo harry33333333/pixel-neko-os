@@ -680,12 +680,12 @@ static void display_add_virtual_presets(display_mode_t* modes, int* count) {
 }
 
 static void display_add_conservative_presets(display_mode_t* modes, int* count) {
-    static const uint16_t k_width[] = { 800, 1024 };
-    static const uint16_t k_height[] = { 600, 768 };
+    static const uint16_t k_width[] = { 640, 800, 1024 };
+    static const uint16_t k_height[] = { 480, 600, 768 };
     for (size_t index = 0;
          index < sizeof(k_width) / sizeof(k_width[0]); index++) {
         display_mode_add(modes, count, k_width[index], k_height[index],
-                         DISPLAY_BPP_MASK_16, false, false);
+                         DISPLAY_BPP_MASK_16 | DISPLAY_BPP_MASK_32, false, false);
     }
 }
 

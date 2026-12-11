@@ -365,8 +365,159 @@ static int write_fat16(uint64_t sectors, uint32_t hidden,
     return 0;
 }
 
-int format_partition(block_device_t* dev, uint64_t start_lba,
-                     uint64_t sector_count, part_fs_type_t type) {
+static int normalize_custom_label11(const char* src, char out11[11]) {
+    memset(out11, ' ', 11);
+    if (!src) return 0;
+
+    int pos = 0;
+    int has_nonspace = 0;
+    for (int i = 0; src[i] != '\0' && pos < 11; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20 || c >= 0x7F) continue;
+        if (c == '*' || c == '?' || c == '/' || c == '\\' || c == '|' ||
+            c == ',' || c == '.' || c == ';' || c == ':' || c == '+' ||
+            c == '=' || c == '[' || c == ']' || c == '<' || c == '>' ||
+            c == '"') {
+            continue;
+        }
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
+        if (pos == 0 && c == ' ') continue;
+        out11[pos++] = (char)c;
+        if (c != ' ') has_nonspace = 1;
+    }
+    if (!has_nonspace) {
+        memcpy(out11, "NO NAME    ", 11);
+        return 0;
+    }
+    if (memcmp(out11, "NO NAME    ", 11) == 0) return 0;
+    return 1;
+}
+
+static int update_fat_dir_label(block_device_t* dev, uint64_t lba,
+                                uint32_t sectors, const char label11[11]) {
+    uint8_t sec[FORMAT_SECTOR_SIZE];
+    int free_sec = -1;
+    int free_idx = -1;
+
+    for (uint32_t s = 0; s < sectors; s++) {
+        if (block_read(dev, lba + s, 1, sec) != 0) return -1;
+        for (int i = 0; i < 16; i++) {
+            uint8_t* ent = &sec[i * 32];
+            if (ent[0] == 0x00) {
+                if (free_sec < 0) {
+                    free_sec = (int)s;
+                    free_idx = i;
+                }
+                goto write_new;
+            }
+            if (ent[0] == 0xE5) {
+                if (free_sec < 0) {
+                    free_sec = (int)s;
+                    free_idx = i;
+                }
+                continue;
+            }
+            if (ent[11] == 0x0F) continue;
+            if (ent[11] & 0x08) {
+                memcpy(ent, label11, 11);
+                return block_write(dev, lba + s, 1, sec);
+            }
+        }
+    }
+
+write_new:
+    if (free_sec < 0 || free_idx < 0) return 0;
+    if (block_read(dev, lba + (uint32_t)free_sec, 1, sec) != 0) return -1;
+    uint8_t* ent = &sec[free_idx * 32];
+    memset(ent, 0, 32);
+    memcpy(ent, label11, 11);
+    ent[11] = 0x08;
+    return block_write(dev, lba + (uint32_t)free_sec, 1, sec);
+}
+
+int set_partition_volume_label(block_device_t* dev, uint64_t start_lba,
+                               uint64_t sector_count, const char* custom_label) {
+    if (!dev || !dev->read_sectors || !dev->write_sectors || dev->is_readonly ||
+        dev->sector_size != FORMAT_SECTOR_SIZE || !sector_count) {
+        return -1;
+    }
+    if (start_lba >= dev->total_sectors ||
+        sector_count > dev->total_sectors - start_lba) {
+        return -1;
+    }
+
+    char label11[11];
+    int has_label = normalize_custom_label11(custom_label, label11);
+    if (!has_label) return 0;
+
+    uint8_t boot[FORMAT_SECTOR_SIZE];
+    if (block_read(dev, start_lba, 1, boot) != 0) return -1;
+    if (boot[510] != 0x55 || boot[511] != 0xAA) return -1;
+
+    uint16_t bps = get_le16(boot + 11);
+    uint8_t spc = boot[13];
+    uint16_t reserved = get_le16(boot + 14);
+    uint8_t num_fats = boot[16];
+    uint16_t root_entries = get_le16(boot + 17);
+    uint16_t fat_sz16 = get_le16(boot + 22);
+    if (bps != FORMAT_SECTOR_SIZE || spc == 0 || reserved == 0 || num_fats == 0) {
+        return -1;
+    }
+
+    if (root_entries == 0 && fat_sz16 == 0) {
+        /* FAT32 */
+        if (boot[66] == 0x29) {
+            memcpy(boot + 71, label11, 11);
+            if (block_write(dev, start_lba, 1, boot) != 0) return -1;
+            uint16_t bk = get_le16(boot + 50);
+            if (bk > 0 && bk < reserved && (uint64_t)bk < sector_count) {
+                (void)block_write(dev, start_lba + bk, 1, boot);
+            }
+        }
+        uint32_t fat_sz32 = get_le32(boot + 36);
+        uint32_t root_clus = get_le32(boot + 44);
+        uint64_t data_rel = (uint64_t)reserved + (uint64_t)num_fats * fat_sz32;
+        if (fat_sz32 > 0 && root_clus >= 2 && data_rel < sector_count) {
+            uint64_t root_rel = data_rel + (uint64_t)(root_clus - 2) * spc;
+            if (root_rel < sector_count) {
+                uint32_t scan_secs = spc;
+                if (root_rel + scan_secs > sector_count) {
+                    scan_secs = (uint32_t)(sector_count - root_rel);
+                }
+                if (scan_secs > 64) scan_secs = 64;
+                if (update_fat_dir_label(dev, start_lba + root_rel, scan_secs, label11) != 0) {
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (root_entries > 0 && fat_sz16 > 0) {
+        /* FAT16 */
+        if (boot[38] == 0x29) {
+            memcpy(boot + 43, label11, 11);
+            if (block_write(dev, start_lba, 1, boot) != 0) return -1;
+        }
+        uint64_t root_rel = (uint64_t)reserved + (uint64_t)num_fats * fat_sz16;
+        uint32_t root_secs = ((uint32_t)root_entries * 32u + FORMAT_SECTOR_SIZE - 1u) / FORMAT_SECTOR_SIZE;
+        if (root_rel < sector_count) {
+            if (root_rel + root_secs > sector_count) {
+                root_secs = (uint32_t)(sector_count - root_rel);
+            }
+            if (update_fat_dir_label(dev, start_lba + root_rel, root_secs, label11) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+
+    return -1;
+}
+
+int format_partition_with_label(block_device_t* dev, uint64_t start_lba,
+                                uint64_t sector_count, part_fs_type_t type,
+                                const char* custom_label) {
     if (!dev || !dev->write_sectors || dev->is_readonly ||
         dev->sector_size != FORMAT_SECTOR_SIZE || !sector_count) {
         return -1;
@@ -378,13 +529,18 @@ int format_partition(block_device_t* dev, uint64_t start_lba,
     if (sector_count > UINT32_MAX) sector_count = UINT32_MAX;
     char label11[11];
     int has_label = 0;
-    read_existing_volume_label(dev, start_lba, sector_count, label11, &has_label);
+    if (custom_label != NULL) {
+        has_label = normalize_custom_label11(custom_label, label11);
+    } else {
+        read_existing_volume_label(dev, start_lba, sector_count, label11, &has_label);
+    }
     uint32_t sectors_per_cluster =
         pick_sectors_per_cluster(sector_count, type);
-    log_printf("[FORMAT] Formatting LBA %llu, %llu sectors as %s\n",
+    log_printf("[FORMAT] Formatting LBA %llu, %llu sectors as %s (label='%.11s')\n",
                (unsigned long long)start_lba,
                (unsigned long long)sector_count,
-               type == PART_FS_FAT32 ? "FAT32" : "FAT16");
+               type == PART_FS_FAT32 ? "FAT32" : "FAT16",
+               label11);
     if (type == PART_FS_FAT32) {
         return write_fat32(sector_count, (uint32_t)start_lba, dev, start_lba,
                            sectors_per_cluster, label11, has_label);
@@ -394,4 +550,9 @@ int format_partition(block_device_t* dev, uint64_t start_lba,
                            sectors_per_cluster, label11, has_label);
     }
     return -1;
+}
+
+int format_partition(block_device_t* dev, uint64_t start_lba,
+                     uint64_t sector_count, part_fs_type_t type) {
+    return format_partition_with_label(dev, start_lba, sector_count, type, NULL);
 }

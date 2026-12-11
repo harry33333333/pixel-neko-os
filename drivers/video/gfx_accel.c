@@ -7,6 +7,7 @@
 #include "pdv.h"
 #include "scheduler.h"
 #include "string.h"
+#include "ui_compat.h"
 
 extern int screen_w;
 extern int screen_h;
@@ -67,8 +68,10 @@ static int gfx_fallback_max_h(void) {
 }
 
 static int gfx_compat_reboot_mode(int w, int h, int bpp) {
-    return bpp == 16 &&
-           ((w == 800 && h == 600) || (w == 1024 && h == 768));
+    return (bpp == 16 || bpp == 32) &&
+           ((w == 640 && h == 480) ||
+            (w == 800 && h == 600) ||
+            (w == 1024 && h == 768));
 }
 
 static void gfx_build_synth_modes(pdv_display_mode_t* out_modes, int* out_count, int max_out) {
@@ -100,8 +103,8 @@ static void gfx_build_synth_modes(pdv_display_mode_t* out_modes, int* out_count,
             }
         }
     } else {
-        static const uint16_t k_width[] = { 800, 1024 };
-        static const uint16_t k_height[] = { 600, 768 };
+        static const uint16_t k_width[] = { 640, 800, 1024 };
+        static const uint16_t k_height[] = { 480, 600, 768 };
         for (size_t index = 0;
              index < sizeof(k_width) / sizeof(k_width[0]) && cnt < max_out;
              index++) {
@@ -109,7 +112,7 @@ static void gfx_build_synth_modes(pdv_display_mode_t* out_modes, int* out_count,
             for (int mode = 0; mode < cnt; mode++) {
                 if (out_modes[mode].width == k_width[index] &&
                     out_modes[mode].height == k_height[index]) {
-                    out_modes[mode].bpp_mask |= PDV_BPP_MASK_16;
+                    out_modes[mode].bpp_mask |= PDV_BPP_MASK_16 | PDV_BPP_MASK_32;
                     exists = 1;
                     break;
                 }
@@ -117,7 +120,7 @@ static void gfx_build_synth_modes(pdv_display_mode_t* out_modes, int* out_count,
             if (exists) continue;
             out_modes[cnt].width = k_width[index];
             out_modes[cnt].height = k_height[index];
-            out_modes[cnt].bpp_mask = PDV_BPP_MASK_16;
+            out_modes[cnt].bpp_mask = PDV_BPP_MASK_16 | PDV_BPP_MASK_32;
             out_modes[cnt].preferred = 0U;
             out_modes[cnt].refresh_hz = 60U;
             cnt++;
@@ -248,8 +251,16 @@ static void detect_generic_vga_info(void) {
 void gfx_accel_init(void) {
     if (g_initialized) return;
 
-    detect_generic_vga_info();
     g_active_drv = NULL;
+    if (ui_install_mode_requested()) {
+        g_initialized = 1;
+        g_fallback_reason = "Installer Mode (Fixed LFB)";
+        klog_info("[GFX ] Installer mode: skipping GPU driver probe; using Fixed LFB %dx%dx%d",
+                  screen_w, screen_h, screen_bpp);
+        return;
+    }
+
+    detect_generic_vga_info();
 
     if (driver_probe_category(DRIVER_CATEGORY_DISPLAY)) {
         for (int i = 0; i < g_pdv_display_count; i++) {
@@ -282,13 +293,23 @@ void gfx_accel_init(void) {
                   g_generic_vga_name, screen_w, screen_h, screen_bpp);
     } else {
         if (!gfx_accel_can_change_mode(screen_w, screen_h, screen_bpp)) {
-            int cnt = gfx_accel_get_mode_count();
+            static const int pref_w[3] = { 1024, 800, 640 };
+            static const int pref_h[3] = { 768, 600, 480 };
+            static const int try_bpps[4] = { 32, 16, 24, 8 };
             int picked = 0;
-            for (int i = cnt - 1; i >= 0; i--) {
+            for (int p = 0; p < 3 && !picked; p++) {
+                for (int b = 0; b < 4; b++) {
+                    if (gfx_accel_try_set_mode(pref_w[p], pref_h[p], try_bpps[b])) {
+                        picked = 1;
+                        break;
+                    }
+                }
+            }
+            int cnt = gfx_accel_get_mode_count();
+            for (int i = cnt - 1; i >= 0 && !picked; i--) {
                 int mw = 0, mh = 0;
                 unsigned char mask = 0;
                 if (gfx_accel_get_mode(i, &mw, &mh, &mask, NULL) && mask != 0) {
-                    static const int try_bpps[4] = { 16, 32, 24, 8 };
                     for (int b = 0; b < 4; b++) {
                         if (mask & (unsigned char)gfx_bpp_to_mask_byte(try_bpps[b])) {
                             if (gfx_accel_try_set_mode(mw, mh, try_bpps[b])) {
@@ -297,7 +318,6 @@ void gfx_accel_init(void) {
                             }
                         }
                     }
-                    if (picked) break;
                 }
             }
         }

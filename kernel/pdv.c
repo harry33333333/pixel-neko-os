@@ -19,6 +19,7 @@
 #include "settings.h"
 #include "string.h"
 #include "timer.h"
+#include "ui_compat.h"
 #include "usb_core.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -949,6 +950,16 @@ int pdv_load_file(const char* vfs_path, bool safe_mode, bool check_hw_match) {
     if (safe_mode && !(hdr->flags & PDV_FLAG_SAFE_MODE_OK)) {
         pmm_free_pages(buf_phys, buf_pages);
         return 1; /* Skipped by safe_mode policy */
+    }
+
+    if (ui_install_mode_requested() &&
+        (hdr->driver_class == PDV_CLASS_DISPLAY ||
+         hdr->driver_class == PDV_CLASS_AUDIO ||
+         hdr->driver_class == PDV_CLASS_NETWORK)) {
+        log_printf("[PDV ] Installer mode: skipping non-essential driver %s (class=%u)\n",
+                   base_name, (unsigned)hdr->driver_class);
+        pmm_free_pages(buf_phys, buf_pages);
+        return 1;
     }
 
     char dname[33];
