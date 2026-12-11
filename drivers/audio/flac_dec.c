@@ -531,10 +531,6 @@ int flac_dec_read_samples(void* out_samples, unsigned int max_samples) {
     }
 
     g_cur_sample_idx += frames_to_copy;
-    if (g_flac_info.sample_rate > 0) {
-        audio_set_time((int)(g_cur_sample_idx /
-                             (unsigned int)g_flac_info.sample_rate));
-    }
 
     return (int)frames_to_copy;
 }

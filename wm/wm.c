@@ -5,6 +5,7 @@
 #include "wm.h"
 static int in_cl(int mx, int my, int cx, int cy);
 static int in_mi(int mx, int my, int cx, int cy);
+static int in_mx(int mx, int my, int cx, int cy);
 static int rs_dir(int mx, int my, int wx, int wy, int ww, int wh);
 #include "font.h"
 #include "utf8.h"
@@ -99,6 +100,11 @@ typedef struct {
     uint32_t        format;
     uint32_t        flags;
     int             shaded;
+    bool            maximized;
+    int             restore_x;
+    int             restore_y;
+    int             restore_w;
+    int             restore_h;
     char            title[48];
     phys_addr_t     canvas_phys;
     size_t          canvas_pages;
@@ -219,6 +225,7 @@ static int dragging=0, dgo=0, dgoy=0, dgw=0;
 static int drag_active=0, drag_bx=0, drag_by=0, drag_bw=0, drag_bh=0;
 static int clp=0, clcx=0, clcy=0, clw=0;
 static int mip=0, miw=0;
+static int mxp=0, mxw=0;
 
 static int resizing=0, rs_win_id=-1;
 static int rs_active=0, rs_bx=0, rs_by=0, rs_bw=0, rs_bh=0;
@@ -658,6 +665,21 @@ static void mi_btn(unsigned char* v, int cx, int cy, int p)
     }
 }
 
+static void mx_btn(unsigned char* v, int cx, int cy, int p)
+{
+    for(int y=cy;y<cy+11;y++)for(int x=cx;x<cx+11;x++)PUT_PIXEL(v, x, y, 15);
+    for(int i=0;i<11;i++){ PUT_PIXEL(v, cx+i, cy, 0); PUT_PIXEL(v, cx+i, cy+10, 0); PUT_PIXEL(v, cx, cy+i, 0); PUT_PIXEL(v, cx+10, cy+i, 0); }
+    if(p){
+        for(int y=cy+1;y<cy+10;y++)for(int x=cx+1;x<cx+10;x++)PUT_PIXEL(v, x, y, 0);
+    }else{
+        /* Classic Mac OS Zoom/Maximize box: inner top-left square inside frame */
+        for(int i=0;i<7;i++){
+            PUT_PIXEL(v, cx+i, cy+6, 0);
+            PUT_PIXEL(v, cx+6, cy+i, 0);
+        }
+    }
+}
+
 static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, int wh, int rs, int active, int no_close)
 {
     // 1px black outline + inner background
@@ -677,6 +699,7 @@ static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, i
     
     int tw_px = font_text_width(t);
     int tx = wx + (ww - tw_px) / 2;
+    int right_guard = rs ? 32 : 18;
     
     if (active) {
         // Draw stripes
@@ -684,7 +707,7 @@ static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, i
             if (y < 0 || y >= screen_h) continue;
             for (int x = wx+2; x < wx+ww-2 && x < screen_w; x++) {
                 if (x < 0) continue;
-                if ((!no_close && ((x >= wx+4 && x <= wx+16) || (x >= wx+ww-18 && x <= wx+ww-6))) ||
+                if ((!no_close && ((x >= wx+4 && x <= wx+16) || (x >= wx+ww-right_guard && x <= wx+ww-6))) ||
                     (x >= tx-4 && x <= tx+tw_px+4)) continue;
                 PUT_PIXEL(v, x, y, 0);
             }
@@ -693,6 +716,9 @@ static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, i
     
     if (!no_close) {
         cl_btn(v,wx+4,wy+4,0);
+        if (rs) {
+            mx_btn(v,wx+ww-30,wy+4,0);
+        }
         mi_btn(v,wx+ww-16,wy+4,0);
     }
     
@@ -1330,8 +1356,9 @@ static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active
     int ww_cur = dw->client_w + 2;
     int wh_cur = dw->shaded ? 20 : (dw->client_h + 20);
     int no_cl = (dw->flags & PXE_WIN_NO_CLOSE) ? 1 : 0;
+    int is_rs = (dw->flags & PXE_WIN_RESIZABLE) ? 1 : 0;
 
-    window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, 0, active, no_cl);
+    window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, is_rs, active, no_cl);
     blit_dyn_client_rect(v, dw, 0, 0, dw->client_w, dw->client_h);
 }
 
@@ -1842,6 +1869,23 @@ void wm_on_resolution_change(int w, int h) {
         int old_cw = dw->client_w;
         int old_ch = dw->client_h;
         if (dw->flags & PXE_WIN_RESIZABLE) {
+            if (dw->maximized) {
+                int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
+                int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
+                if (ncw < dw->min_w) ncw = dw->min_w;
+                if (nch < dw->min_h) nch = dw->min_h;
+                if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
+                if (nch > dw->alloc_h) nch = dw->alloc_h;
+                dw->x = 0;
+                dw->y = 20;
+                dw->client_w = ncw;
+                dw->client_h = nch;
+                if (ncw != old_cw || nch != old_ch) {
+                    wm_dyn_push_simple(dw, PXE_EV_RESIZE);
+                    wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+                }
+                continue;
+            }
             clamp_win_pos(&dw->x, &dw->y, &ow, &oh, dw->min_w + 2, dw->min_h + 20);
             int ncw = ow - 2;
             int nch = oh - 20;
@@ -2236,6 +2280,52 @@ static void draw_desktop_context_menu(unsigned char* v) {
 
 static int in_cl(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
 static int in_mi(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
+static int in_mx(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
+
+static void wm_toggle_maximize_dyn(wm_dyn_win_t* dw) {
+    if (!dw || !dw->used || !(dw->flags & PXE_WIN_RESIZABLE)) return;
+    int old_cw = dw->client_w;
+    int old_ch = dw->client_h;
+    dw->shaded = 0;
+    if (!dw->maximized) {
+        dw->restore_x = dw->x;
+        dw->restore_y = dw->y;
+        dw->restore_w = dw->client_w;
+        dw->restore_h = dw->client_h;
+        int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
+        int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
+        if (ncw < dw->min_w) ncw = dw->min_w;
+        if (nch < dw->min_h) nch = dw->min_h;
+        if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
+        if (nch > dw->alloc_h) nch = dw->alloc_h;
+        dw->x = 0;
+        dw->y = 20;
+        dw->client_w = ncw;
+        dw->client_h = nch;
+        dw->maximized = true;
+    } else {
+        int rx = dw->restore_x;
+        int ry = dw->restore_y;
+        int rw = (dw->restore_w >= dw->min_w ? dw->restore_w : dw->min_w) + 2;
+        int rh = (dw->restore_h >= dw->min_h ? dw->restore_h : dw->min_h) + 20;
+        clamp_win_pos(&rx, &ry, &rw, &rh, dw->min_w + 2, dw->min_h + 20);
+        int ncw = rw - 2;
+        int nch = rh - 20;
+        if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
+        if (nch > dw->alloc_h) nch = dw->alloc_h;
+        dw->x = rx;
+        dw->y = ry;
+        dw->client_w = ncw;
+        dw->client_h = nch;
+        dw->maximized = false;
+    }
+    if (dw->client_w != old_cw || dw->client_h != old_ch) {
+        wm_dyn_push_simple(dw, PXE_EV_RESIZE);
+    }
+    wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+    redraw = 1;
+    need_mr = 1;
+}
 static int rs_dir(int mx, int my, int wx, int wy, int ww, int wh) {
     if(mx>=wx+ww-10 && mx<wx+ww && my>=wy+wh-10 && my<wy+wh) return 1;
     return 0;
@@ -2497,8 +2587,13 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         }
     }
 
-    if (g_pxe_present_dirty && !wm_is_dragging()) {
+    if (!wm_is_dragging()) {
+        int present_pending = 0;
+        uint64_t pfl = wm_irq_save();
+        present_pending = g_pxe_present_dirty;
         g_pxe_present_dirty = 0;
+        wm_irq_restore(pfl);
+        if (present_pending) {
         if (redraw || !v || power_confirm || crash_dialog_active ||
             r0_confirm_active || uninit_dialog_active || menu_open ||
             volume_popup_open || icon_dragging != -1 || opened_msg[0] != 0 ||
@@ -2590,6 +2685,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 redraw = 1;
                 need_mr = 1;
             }
+        }
         }
     }
 
@@ -3442,6 +3538,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                         if (ncw != dw->client_w || nch != dw->client_h) {
                             dw->client_w = ncw;
                             dw->client_h = nch;
+                            dw->maximized = false;
                             wm_dyn_push_simple(dw, PXE_EV_RESIZE);
                             wm_dyn_push_simple(dw, PXE_EV_REDRAW);
                         }
@@ -3488,6 +3585,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     if (dw->used) {
                         dw->x = drag_bx;
                         dw->y = drag_by;
+                        dw->maximized = false;
                     }
                 }
             }
@@ -3534,8 +3632,25 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         return;
     }
 
+    if (mb_release && mxp) {
+        int win_id = mxw - 1;
+        if (win_id >= WM_DYN_BASE && win_id < WM_DYN_BASE + WM_DYN_MAX) {
+            wm_dyn_win_t* dw = &g_dyn_wins[win_id - WM_DYN_BASE];
+            int mxx = dw->x + (dw->client_w + 2) - 30;
+            int mxy = dw->y + 4;
+            if (dw->used && (dw->flags & PXE_WIN_RESIZABLE) && in_mx(mx, my, mxx, mxy)) {
+                wm_toggle_maximize_dyn(dw);
+            }
+        }
+        mxp = 0;
+        mxw = 0;
+        redraw = 1;
+        need_mr = 1;
+        return;
+    }
+
     // Handle new mouse button press: check topmost window first, then desktop icons
-    if (mb_press && !clp && !mip) {
+    if (mb_press && !clp && !mip && !mxp) {
         int top_id = -1;
         int win_x = 0, win_y = 0, win_w = 0, win_h = 0, win_min = 0;
         for (int i = WM_Z_COUNT - 1; i >= 0; i--) {
@@ -3568,7 +3683,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 }
             }
 
-            // 1. Check Close & Minimize buttons on title bar
+            // 1. Check Close, Maximize (resizable only) & Minimize buttons on title bar
             if (!no_close) {
                 int cx = win_x + 4, cy = win_y + 3;
                 if (in_cl(mx, my, cx, cy)) {
@@ -3576,6 +3691,16 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     cl_btn(v, cx, cy, 1);
                     need_mr = 1;
                     return;
+                }
+                if (top_id >= WM_DYN_BASE && top_id < WM_DYN_BASE + WM_DYN_MAX &&
+                    (g_dyn_wins[top_id - WM_DYN_BASE].flags & PXE_WIN_RESIZABLE)) {
+                    int mxx = win_x + win_w - 30, mxy = win_y + 4;
+                    if (in_mx(mx, my, mxx, mxy)) {
+                        mxp = 1; mxw = top_id + 1;
+                        mx_btn(v, mxx, mxy, 1);
+                        need_mr = 1;
+                        return;
+                    }
                 }
                 int mcx = win_x + win_w - 16, mcy = win_y + 4;
                 if (in_mi(mx, my, mcx, mcy)) {
@@ -4081,6 +4206,7 @@ int wm_pxe_win_present(uint32_t owner_pid, int win_id, int rx, int ry, int rw, i
         g_pxe_present_dirty = 1;
     }
     wm_irq_restore(flags);
+    scheduler_wake_compositor();
     return 0;
 }
 

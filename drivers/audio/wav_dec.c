@@ -129,11 +129,6 @@ int wav_dec_read_samples(void* out_samples, unsigned int max_samples) {
     unsigned int frames_read =
         (unsigned int)bytes_read / g_wav_bytes_per_frame;
 
-    unsigned int cur_sample =
-        (g_wav_stream.current_offset - g_wav_info.data_offset) /
-        g_wav_bytes_per_frame;
-    audio_set_time((int)(cur_sample / (unsigned int)g_wav_info.sample_rate));
-
     return (int)frames_read;
 }
 

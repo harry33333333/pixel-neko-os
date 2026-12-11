@@ -888,7 +888,9 @@ void audio_seek_sec(unsigned int seconds) {
     }
     g_audio_info.current_time_s = (int)seconds;
     g_total_frames_played =
-        seconds * (unsigned int)g_audio_info.target_rate;
+        (uint64_t)seconds * (uint64_t)(unsigned int)g_audio_info.target_rate;
+    g_submitted_audio_frames = g_total_frames_played;
+    g_dac_frames_played = g_total_frames_played;
     g_eof_reached = 0;
 
     static unsigned char dec_temp_buf[16384];
@@ -1026,8 +1028,12 @@ void audio_service_dma_irq(void) {
         } else {
             int tr = g_audio_info.target_rate;
             if (tr > 0) {
-                g_audio_info.current_time_s =
-                    (int)(g_total_frames_played / (unsigned int)tr);
+                int sec = (int)(g_total_frames_played / (uint64_t)(unsigned int)tr);
+                if (g_audio_info.total_duration_s > 0 &&
+                    sec > g_audio_info.total_duration_s) {
+                    sec = g_audio_info.total_duration_s;
+                }
+                g_audio_info.current_time_s = sec;
             }
         }
     }
@@ -1045,8 +1051,12 @@ int audio_handle_dma_half_irq(int half_idx) {
 
     int tr = g_audio_info.target_rate;
     if (tr > 0) {
-        g_audio_info.current_time_s =
-            (int)(g_total_frames_played / (unsigned int)tr);
+        int sec = (int)(g_total_frames_played / (uint64_t)(unsigned int)tr);
+        if (g_audio_info.total_duration_s > 0 &&
+            sec > g_audio_info.total_duration_s) {
+            sec = g_audio_info.total_duration_s;
+        }
+        g_audio_info.current_time_s = sec;
     }
 
     if (status < 0) {

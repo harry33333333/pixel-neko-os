@@ -381,7 +381,7 @@ static void event(const pxe_event_t* ev) {
 
 int main(int argc, char** argv) {
     pxe_win_desc_t desc = { .x = -1, .y = -1, .w = 680, .h = 430, .min_w = 460, .min_h = 220,
-        .format = PXE_CANVAS_RGB32, .title = "Neko Browse" };
+        .format = PXE_CANVAS_RGB32, .flags = PXE_WIN_RESIZABLE, .title = "Neko Browse" };
     b.wid = pxe_win_create(&desc, &b.surf);
     if (b.wid < 0) return 1;
     b.hist_count = 1;

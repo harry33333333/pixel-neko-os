@@ -374,6 +374,11 @@ void copy_rect_to_lfb(const unsigned char* source, int x, int y,
 bool copy_direct_surface_to_lfb(const void* src_pixels, int src_pitch, uint32_t src_format,
                                 int src_x, int src_y, int dst_x, int dst_y,
                                 int width, int height) {
+    /* Direct scanout bypasses the compositor backbuffer; only safe when the
+     * pointer is rendered by a hardware cursor overlay.  In software-cursor
+     * modes (standard VGA / installer LFB), always composite through
+     * backbuffer so pointer save/restore and dirty rects stay in sync. */
+    if (!g_hw_cursor_active) return false;
     if (!src_pixels || !lfb || width <= 0 || height <= 0) return false;
     int hw_w = (int)g_main_surface.width;
     int hw_h = (int)g_main_surface.height;
