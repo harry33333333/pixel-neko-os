@@ -29,6 +29,10 @@ jobs:
           fi
       - name: Install cloud build and QEMU tools
         run: |
+          # GitHub's Ubuntu 26.04 image carries a packages.microsoft.com apt
+          # source that intermittently returns 403 and breaks `apt-get update`.
+          # No Microsoft packages are needed by this workflow.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -delete
           sudo apt-get update
           sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg tcpdump
       - name: Verify NV43 driver logic
