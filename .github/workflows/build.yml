@@ -44,6 +44,22 @@ jobs:
             -Isdk/include -Iapps/browser scripts/test_browser.c \
             apps/browser/web.c apps/browser/layout.c sdk/libpxe/str.c -o "$RUNNER_TEMP/test-browser"
           "$RUNNER_TEMP/test-browser"
+      - name: Verify browser engine
+        run: |
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Iapps/browser -Iapps/browser/third_party/stb \
+            apps/browser/engine/test_engine.c \
+            apps/browser/engine/dom.c apps/browser/engine/style.c apps/browser/engine/font.c \
+            apps/browser/engine/img.c apps/browser/engine/forms.c apps/browser/engine/layout.c \
+            apps/browser/engine/paint.c apps/browser/engine/engine.c \
+            -o "$RUNNER_TEMP/test-engine"
+          "$RUNNER_TEMP/test-engine"
+          gcc -std=gnu11 -O1 -g -Wall -Wextra -Iapps/browser -Iapps/browser/third_party/stb \
+            apps/browser/js/test_js.c apps/browser/js/js_runtime.c apps/browser/js/js_dom.c \
+            apps/browser/engine/dom.c apps/browser/engine/style.c apps/browser/engine/font.c \
+            apps/browser/engine/img.c apps/browser/engine/forms.c apps/browser/engine/layout.c \
+            apps/browser/engine/paint.c apps/browser/engine/engine.c \
+            -o "$RUNNER_TEMP/test-js"
+          "$RUNNER_TEMP/test-js"
       - name: Verify AAC-LC playback adapter
         run: |
           set -euo pipefail

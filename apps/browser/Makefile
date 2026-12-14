@@ -30,6 +30,9 @@ ENGINE_SRCS := engine/dom.c \
                engine/paint.c \
                engine/engine.c
 
+JS_SRCS := js/js_runtime.c \
+           js/js_dom.c
+
 # Mbed TLS 3.6.8 (Apache-2.0) client stack for compat/browser_mbedtls_config.h.
 # Only library sources for the enabled modules are compiled; tests, programs,
 # server/TLS1.2-server code and net_sockets/entropy/DRBG/file-I/O modules are
@@ -103,6 +106,7 @@ APP_SRCS := browser.c \
             $(COMPAT_SRCS) \
             $(NET_SRCS) \
             $(ENGINE_SRCS) \
+            $(JS_SRCS) \
             $(MBEDTLS_SRCS) \
             $(MINIZ_SRCS) \
             $(BROTLI_SRCS)

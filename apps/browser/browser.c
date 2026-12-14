@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include "browser_net.h"
 #include "browser_engine.h"
+#include "browser_js.h"
 #include "sysutil.h"
 
 #define TABS_H        24
@@ -78,6 +79,8 @@ typedef struct {
     int find_len;
     int find_result;
     int find_len_total;
+    bjs_runtime_t* js;
+    bjs_host_t js_host;
 } tab_t;
 
 typedef struct {
@@ -141,6 +144,10 @@ static const char* home_html =
     "<div class='card'><h3>Try it</h3><p><a href='https://example.com/'>https://example.com</a><br>"
     "<a href='http://neverssl.com/'>http://neverssl.com</a></p></div>"
     "</div></body></html>";
+
+static void tab_load(tab_t* tab, const char* address);
+static void tab_doc_changed(tab_t* tab);
+static void flash_status(const char* text);
 
 /* ------------------------------------------------------------------ */
 /* Utility helpers                                                     */
@@ -301,6 +308,10 @@ static void* fetch_thread_main(void* arg) {
 }
 
 static void tab_free_doc(tab_t* tab) {
+    if (tab->js) {
+        bjs_destroy(tab->js);
+        tab->js = NULL;
+    }
     if (tab->doc) {
         bengine_free(tab->doc);
         tab->doc = NULL;
@@ -316,6 +327,207 @@ static void tab_doc_changed(tab_t* tab) {
     const char* t = bengine_title(tab->doc);
     if (t && t[0]) copy_str(tab->title, sizeof(tab->title), t);
     g_dirty = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* JavaScript host integration (browser_js.h)                          */
+/* ------------------------------------------------------------------ */
+#define LS_MAX 64
+typedef struct {
+    char origin[96];
+    char key[64];
+    char value[256];
+    int  used;
+} ls_entry_t;
+static ls_entry_t g_ls[LS_MAX];
+static int g_ls_loaded = 0;
+
+static void ls_load(void) {
+    if (g_ls_loaded) return;
+    g_ls_loaded = 1;
+    char path[220];
+    path_join(path, sizeof(path), g_browser_dir, "localstorage.ini");
+    void* raw = NULL; size_t len = 0;
+    if (bsys_read_file(path, &raw, &len, 131072) != 0) return;
+    char* p = (char*)raw;
+    char* end = p + len;
+    int count = 0;
+    while (p < end && count < LS_MAX) {
+        char* nl = p;
+        while (nl < end && *nl != '\n' && *nl != '\r') ++nl;
+        char* next = nl;
+        while (next < end && (*next == '\n' || *next == '\r')) ++next;
+        char* t1 = p; while (t1 < nl && *t1 != '\t') ++t1;
+        char* t2 = t1 < nl ? t1 + 1 : t1; while (t2 < nl && *t2 != '\t') ++t2;
+        if (t1 < nl && t2 < nl) {
+            ls_entry_t* e = &g_ls[count];
+            memset(e, 0, sizeof(*e));
+            size_t n1 = (size_t)(t1 - p), n2 = (size_t)(t2 - t1 - 1), n3 = (size_t)(nl - t2 - 1);
+            if (n1 >= sizeof(e->origin)) n1 = sizeof(e->origin) - 1;
+            if (n2 >= sizeof(e->key)) n2 = sizeof(e->key) - 1;
+            if (n3 >= sizeof(e->value)) n3 = sizeof(e->value) - 1;
+            memcpy(e->origin, p, n1); e->origin[n1] = 0;
+            memcpy(e->key, t1 + 1, n2); e->key[n2] = 0;
+            memcpy(e->value, t2 + 1, n3); e->value[n3] = 0;
+            e->used = 1;
+            count++;
+        }
+        p = next;
+    }
+    free(raw);
+}
+
+static void ls_save(void) {
+    char path[220];
+    path_join(path, sizeof(path), g_browser_dir, "localstorage.ini");
+    char* buf = (char*)malloc(65536);
+    if (!buf) return;
+    size_t len = 0;
+    for (int i = 0; i < LS_MAX; ++i) {
+        if (!g_ls[i].used) continue;
+        int n = snprintf(buf + len, 65536 - len, "%s\t%s\t%s\n",
+                         g_ls[i].origin, g_ls[i].key, g_ls[i].value);
+        if (n <= 0 || (size_t)n >= 65536 - len) break;
+        len += (size_t)n;
+    }
+    (void)bsys_write_file(path, buf, len);
+    free(buf);
+}
+
+static int js_storage_get(void* user, const char* origin, const char* key,
+                          char* out, size_t cap) {
+    (void)user;
+    if (!origin || !key || !out || !cap) return 0;
+    ls_load();
+    for (int i = 0; i < LS_MAX; ++i) {
+        if (g_ls[i].used && strcmp(g_ls[i].origin, origin) == 0 &&
+            strcmp(g_ls[i].key, key) == 0) {
+            copy_str(out, cap, g_ls[i].value);
+            return 1;
+        }
+    }
+    out[0] = 0;
+    return 0;
+}
+
+static void js_storage_set(void* user, const char* origin, const char* key,
+                           const char* value) {
+    (void)user;
+    if (!origin || !key) return;
+    ls_load();
+    int slot = -1;
+    for (int i = 0; i < LS_MAX; ++i) {
+        if (g_ls[i].used && strcmp(g_ls[i].origin, origin) == 0 &&
+            strcmp(g_ls[i].key, key) == 0) { slot = i; break; }
+    }
+    if (!value || !value[0]) {
+        if (slot >= 0) g_ls[slot].used = 0;
+        ls_save();
+        return;
+    }
+    if (slot < 0) {
+        for (int i = 0; i < LS_MAX; ++i) if (!g_ls[i].used) { slot = i; break; }
+        if (slot < 0) return;
+        memset(&g_ls[slot], 0, sizeof(g_ls[slot]));
+        g_ls[slot].used = 1;
+    }
+    copy_str(g_ls[slot].origin, sizeof(g_ls[slot].origin), origin);
+    copy_str(g_ls[slot].key, sizeof(g_ls[slot].key), key);
+    copy_str(g_ls[slot].value, sizeof(g_ls[slot].value), value);
+    ls_save();
+}
+
+static int js_fetch_cb(void* user, const char* method, const char* url,
+                       const char* body, size_t body_len,
+                       char** out_body, size_t* out_len, int* out_status) {
+    (void)user;
+    if (!url) return -1;
+    bnet_request_t req;
+    bnet_request_init(&req);
+    req.timeout_ms = 8000;
+    req.follow_redirects = 1;
+    if (method && (strcmp(method, "POST") == 0 || strcmp(method, "post") == 0)) {
+        req.method = BNET_METHOD_POST;
+        req.body = body;
+        req.body_len = body_len;
+        req.post_content_type = "application/x-www-form-urlencoded";
+    }
+    uint8_t* buf = NULL;
+    size_t len = 0;
+    int rc = bnet_fetch(url, &req, &buf, &len);
+    if (rc != BNET_OK) {
+        if (buf) bnet_free(buf);
+        return -1;
+    }
+    if (out_body) *out_body = (char*)buf;
+    if (out_len) *out_len = len;
+    if (out_status) *out_status = req.status;
+    return 0;
+}
+
+static void js_navigate_cb(void* user, const char* url) {
+    tab_t* tab = (tab_t*)user;
+    if (tab && url && url[0]) tab_load(tab, url);
+}
+
+static void js_alert_cb(void* user, const char* message) {
+    (void)user;
+    if (message) flash_status(message);
+}
+
+static void js_log_cb(void* user, const char* text) {
+    (void)user;
+    if (text) pxe_debug_log(text);
+}
+
+static uint32_t js_now_ms_cb(void* user) {
+    (void)user;
+    return (uint32_t)(now_ns() / 1000000ULL);
+}
+
+static void tab_js_init(tab_t* tab) {
+    memset(&tab->js_host, 0, sizeof(tab->js_host));
+    tab->js_host.user = tab;
+    tab->js_host.fetch = js_fetch_cb;
+    tab->js_host.navigate = js_navigate_cb;
+    tab->js_host.alert = js_alert_cb;
+    tab->js_host.log = js_log_cb;
+    tab->js_host.storage_get = js_storage_get;
+    tab->js_host.storage_set = js_storage_set;
+    tab->js_host.now_ms = js_now_ms_cb;
+}
+
+static void tab_js_start(tab_t* tab) {
+    if (!tab || !tab->doc) return;
+    if (tab->js) bjs_destroy(tab->js);
+    tab_js_init(tab);
+    tab->js = bjs_create(tab->doc, tab->active_url, &tab->js_host);
+    if (!tab->js) return;
+    (void)bjs_run_document_scripts(tab->js);
+    if (bjs_dom_dirty(tab->js)) {
+        bjs_clear_dom_dirty(tab->js);
+        tab_doc_changed(tab);
+    }
+}
+
+static void tab_js_tick(tab_t* tab) {
+    if (!tab || !tab->js) return;
+    if (!bjs_has_pending_timers(tab->js)) return;
+    bjs_tick(tab->js, (uint32_t)(now_ns() / 1000000ULL));
+    if (bjs_dom_dirty(tab->js)) {
+        bjs_clear_dom_dirty(tab->js);
+        tab_doc_changed(tab);
+    }
+}
+
+static int tab_js_event(tab_t* tab, bnode_t* target, const char* type) {
+    if (!tab || !tab->js || !target) return 0;
+    int prevented = bjs_dispatch_event(tab->js, target, type);
+    if (bjs_dom_dirty(tab->js)) {
+        bjs_clear_dom_dirty(tab->js);
+        tab_doc_changed(tab);
+    }
+    return prevented;
 }
 
 static int fetch_page_sync(const char* url, uint8_t** body, size_t* len,
@@ -436,6 +648,7 @@ static void browser_parse_document(tab_t* tab, const uint8_t* body, size_t len,
     if (title && title[0]) copy_str(tab->title, sizeof(tab->title), title);
     (void)content_type;
     tab_doc_changed(tab);
+    tab_js_start(tab);
 }
 
 static void tab_fetch_done(tab_t* tab) {
@@ -576,6 +789,7 @@ static void tab_go_history(tab_t* tab, int delta) {
 
 static void tab_submit_form(tab_t* tab, bnode_t* form, bnode_t* submitter) {
     if (!tab->doc || tab->task) return;
+    if (form && tab->js && tab_js_event(tab, form, "submit")) return;
     bengine_submit_t sub;
     if (bengine_form_submit(tab->doc, form, submitter, &sub) != 0) return;
     if (strcmp(sub.method, "POST") == 0) {
@@ -898,6 +1112,20 @@ static void page_mouse_down(tab_t* tab, int x, int y) {
     bhit_result_t hit;
     memset(&hit, 0, sizeof(hit));
     int flags = bengine_mouse_down(tab->doc, x, y - TOP_H, tab->scroll_y, &hit);
+    if (hit.target) {
+        if (tab_js_event(tab, hit.target, "mousedown")) {
+            if (flags & BENGINE_MOUSE_CHANGED) tab_doc_changed(tab);
+            return;
+        }
+    }
+    if (hit.target && tab_js_event(tab, hit.target, "click")) {
+        if (flags & BENGINE_MOUSE_CHANGED) tab_doc_changed(tab);
+        return;
+    }
+    if (hit.target && (flags & BENGINE_MOUSE_CHANGED)) {
+        (void)tab_js_event(tab, hit.target, "change");
+        (void)tab_js_event(tab, hit.target, "input");
+    }
     if (flags & BENGINE_MOUSE_SUBMIT) {
         bnode_t* submitter = hit.submitter ? hit.submitter : bengine_pending_submitter(tab->doc);
         tab_submit_form(tab, hit.form, submitter);
@@ -960,6 +1188,11 @@ static void page_key(tab_t* tab, const pxe_event_t* ev) {
         }
         return;
     }
+    if (tab->js) {
+        bnode_t* focus = bengine_focused_node(tab->doc);
+        bnode_t* target = focus ? focus : bengine_body_node(tab->doc);
+        if (target && tab_js_event(tab, target, "keydown")) return;
+    }
     if (mapped >= 0) {
         int res = bengine_key_input(tab->doc, mapped, utf8 ? utf8 : ev->text,
                                     (ev->modifiers & PXE_MOD_CTRL) != 0,
@@ -972,7 +1205,11 @@ static void page_key(tab_t* tab, const pxe_event_t* ev) {
             tab_submit_form(tab, form, submitter);
             return;
         }
-        if (res & BENGINE_INPUT_CHANGED) tab_doc_changed(tab);
+        if (res & BENGINE_INPUT_CHANGED) {
+            tab_doc_changed(tab);
+            bnode_t* focus = bengine_focused_node(tab->doc);
+            if (focus) (void)tab_js_event(tab, focus, "input");
+        }
         else if (res & BENGINE_INPUT_HANDLED) g_dirty = 1;
         if (!(res & (BENGINE_INPUT_HANDLED | BENGINE_INPUT_CHANGED)) && !bengine_focused_node(tab->doc)) {
             if (key == PXE_KEY_DOWN) page_scroll_by(tab, 60);
@@ -1258,6 +1495,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < g_tab_count; ++i) {
             if (g_tabs[i].task) tab_fetch_done(&g_tabs[i]);
         }
+        for (int i = 0; i < g_tab_count; ++i) tab_js_tick(&g_tabs[i]);
         downloads_tick();
         if (g_status_flash_ms > 0) {
             uint64_t now = now_ns();
@@ -1275,6 +1513,8 @@ int main(int argc, char** argv) {
         if (g_dirty) render();
         int busy = 0;
         for (int i = 0; i < g_tab_count; ++i) if (g_tabs[i].task) busy = 1;
+        for (int i = 0; i < g_tab_count; ++i)
+            if (g_tabs[i].js && bjs_has_pending_timers(g_tabs[i].js)) busy = 1;
         for (int i = 0; i < g_download_count; ++i) if (g_downloads[i].job) busy = 1;
         if (busy || g_status_flash_ms > 0) {
             pxe_sleep_ms(5);
