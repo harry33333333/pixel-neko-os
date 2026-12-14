@@ -2270,23 +2270,6 @@ static jval_t f_alert(bjs_runtime_t* rt, jval_t thisv, int argc, jval_t* argv) {
     return js_undef();
 }
 
-static jval_t f_console_log(bjs_runtime_t* rt, jval_t thisv, int argc, jval_t* argv) {
-    (void)thisv;
-    char buf[800];
-    size_t len = 0;
-    buf[0] = 0;
-    for (int i = 0; i < argc && len + 8 < sizeof(buf); ++i) {
-        if (i > 0 && len + 2 < sizeof(buf)) { buf[len++] = ' '; buf[len] = 0; }
-        jstr_t* s = js_tostr(rt, argv[i]);
-        size_t room = sizeof(buf) - 1 - len;
-        size_t n = s->len < room ? s->len : room;
-        memcpy(buf + len, s->data, n);
-        len += n; buf[len] = 0;
-    }
-    if (rt->host.log) rt->host.log(rt->host.user, buf);
-    return js_undef();
-}
-
 static uint32_t js_now(bjs_runtime_t* rt) {
     if (rt->host.now_ms) return rt->host.now_ms(rt->host.user);
     return rt->clock_ms;

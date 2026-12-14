@@ -217,10 +217,6 @@ static int glyph_is_zero_width(uint32_t cp) {
            (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0100u && cp <= 0xE01EFu);
 }
 
-static int glyph_is_space(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x00A0u || cp == 0x3000u;
-}
-
 static void glyph_empty(bfont_glyph_t* g, float advance) {
     g->w = g->h = 0;
     g->left = g->top = 0;

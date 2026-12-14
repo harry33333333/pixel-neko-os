@@ -614,13 +614,6 @@ int bdom_url_scheme(const char* url, char* scheme_out, size_t cap) {
     return 1;
 }
 
-static int url_is_abs(const char* s, const char* scheme) {
-    size_t n = strlen(scheme);
-    if (strlen(s) < n + 1) return 0;
-    if (bdom_strncasecmp(s, scheme, n) != 0) return 0;
-    return s[n] == ':';
-}
-
 /* Normalize dot segments in a path component. Returns 0 / -1. */
 static int url_normalize_path(const char* path, char* out, size_t cap) {
     if (!cap) return -1;
@@ -1056,11 +1049,6 @@ typedef struct hparser {
     bnode_t* fragment_parent;
 } hparser_t;
 
-static const char* const g_head_tags[] = {
-    "base", "basefont", "bgsound", "link", "meta", "title", "style", "script",
-    "noscript", "template", NULL
-};
-
 static const char* const g_p_closers[] = {
     "address", "article", "aside", "blockquote", "details", "dialog", "div",
     "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
@@ -1228,12 +1216,6 @@ static const char* hp_find_raw_close(const char* p, const char* end, const char*
         ++p;
     }
     return end;
-}
-
-static void hp_skip_to_gt(hparser_t* ps, const char* p) {
-    while (p < ps->end && *p != '>') ++p;
-    if (p < ps->end) ++p;
-    ps->p = p;
 }
 
 /* Reads raw content for script/style/title/textarea/xmp/iframe/plaintext.

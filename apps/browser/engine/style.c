@@ -777,15 +777,6 @@ static int css_copy_lower(const char* s, char* out, size_t cap) {
     return 1;
 }
 
-static int css_copy_raw(const char* s, char* out, size_t cap) {
-    const char* st; size_t n;
-    css_trim(s, &st, &n);
-    if (n >= cap) return 0;
-    memcpy(out, st, n);
-    out[n] = 0;
-    return 1;
-}
-
 /* Parse a float; returns 1 if at least one digit was consumed. */
 static int css_parse_float(const char* s, float* out, const char** endp) {
     const char* p = s;
@@ -804,10 +795,6 @@ static int css_parse_float(const char* s, float* out, const char** endp) {
     if (!digits) return 0;
     *out = neg ? -v : v;
     return 1;
-}
-
-static void css_lower_inplace(char* s) {
-    for (; *s; ++s) if (*s >= 'A' && *s <= 'Z') *s = (char)(*s + 32);
 }
 
 static int css_hexval(int c) {

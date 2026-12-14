@@ -25,9 +25,9 @@
   - 顶栏网络图标区分有线/ Wi-Fi 信号格数/未连接，悬停显示接口与 SSID/IP，点击打开控制面板 Wi-Fi 页。
 - **Neko Browse v2（Phase 5）**：
   - 集成 Mbed TLS 3.6 LTS（Apache-2.0）与 CCADB 根证书库、HTTP/1.1 并发/Keep-Alive/重定向/分块/gzip/deflate/br 解压、HTTP/SOCKS5 代理、CookieJar、表单 GET/POST。
-  - HTML5 DOM + CSS3 级联样式、盒模型/Flexbox/表格/定位/浮动/行内混排布局、stb_truetype 字体与图像解码、表单交互、多标签、书签/历史、流式下载到 `Downloads`。
+  - 自研容错 HTML5 DOM + CSS3 级联样式引擎：盒模型/Flexbox/表格/定位/浮动/行内混排布局、stb_image 图像解码、点阵 ASCII 与内核 CJK 共享字体（可选 stb_truetype 接入）、表单交互、多标签、书签/历史与下载到 `Downloads`；Lexbor 2.7.0 源码已一并引入备选。
 - **交互增强（Phase 6）**：
-  - 集成 QuickJS-NG 轻量 JavaScript 运行时与 DOM/Fetch/事件绑定、localStorage；新增 PCIe MSI/MSI-X 基础设施、内核固件加载器与 HE/EHT/PMF 解析扩展。
+  - 内置紧凑 JavaScript 运行时（DOM/事件/Fetch/XHR/定时器/localStorage、200ms 执行上限与 64 MiB 堆限制，支持内联/外链脚本与 on* 事件属性），QuickJS-NG 0.18.0 源码已一并引入备选；新增 PCIe MSI/MSI-X 与动态 LAPIC 向量路由、内核固件加载器，以及 WPA3-SAE/PMF/HE/EHT 能力解析预留接口。
 - **版本与合规**：
   - 版本号更新为 `v26A400a`，GitHub Actions 支持 `beta` 分支自动构建并在全量测试通过后发布 pre-release；新增第三方组件均登记于 `THIRD_PARTY_LICENSES.md`，全项目保持零 GPL/LGPL。
 

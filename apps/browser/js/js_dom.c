@@ -14,11 +14,6 @@ static const char* arg_cstr(bjs_runtime_t* rt, int argc, jval_t* argv, int idx, 
     return s ? s->data : def;
 }
 
-static double arg_num(bjs_runtime_t* rt, int argc, jval_t* argv, int idx, double def) {
-    if (idx < 0 || idx >= argc) return def;
-    return js_tonum(rt, argv[idx]);
-}
-
 static bnode_t* host_node(jval_t v) {
     if (v.tag != JV_OBJECT || !v.u.obj || !v.u.obj->is_host) return NULL;
     return v.u.obj->node;
