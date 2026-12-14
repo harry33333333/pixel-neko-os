@@ -161,6 +161,13 @@ typedef struct {
 
     int               drag_seek;
     int               ui_dirty;
+    /* Fullscreen / auto-hiding transport bar */
+    int               fullscreen;
+    int               controls_visible;
+    uint64_t          last_mouse_ns;
+    uint64_t          last_click_ns;
+    int               last_click_x;
+    int               last_click_y;
 } vplayer_t;
 
 /* =========================================================================
@@ -1036,8 +1043,9 @@ static void vp_draw_frame_and_ui(vplayer_t* vp, const vp_yuv_frame_t* frame) {
     pxe_win_surface_t* s = &vp->surf;
     if (!s->pixels || s->width <= 0 || s->height <= 0) return;
 
+    int hide_bar = vp->fullscreen && !vp->controls_visible;
     int area_w = s->width;
-    int area_h = s->height - VP_CTRL_BAR_H;
+    int area_h = s->height - (hide_bar ? 0 : VP_CTRL_BAR_H);
     if (area_h < 0) area_h = 0;
 
     /* 1. Video Canvas */
@@ -1091,6 +1099,9 @@ static void vp_draw_frame_and_ui(vplayer_t* vp, const vp_yuv_frame_t* frame) {
     }
 
     /* 2. Bottom Transport Bar */
+    if (hide_bar) {
+        /* Controls auto-hide during fullscreen playback. */
+    } else {
     int bar_y = area_h;
     pxe_fill_rect(s, 0, bar_y, area_w, VP_CTRL_BAR_H, 0xD4D0C8);
     pxe_draw_hline(s, 0, bar_y, area_w, 0xFFFFFF);
@@ -1131,6 +1142,7 @@ static void vp_draw_frame_and_ui(vplayer_t* vp, const vp_yuv_frame_t* frame) {
         snprintf(info_line, sizeof(info_line), "00:00 / 00:00");
     }
     pxe_draw_text(s, 258, by + 3, info_line, 0x101010);
+    }
 
     /* 3. Open Path Modal */
     if (vp->open_modal) {
@@ -1207,6 +1219,22 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
             vp->ui_dirty = 1;
             break;
 
+        case PXE_EV_STATE_CHANGE:
+            vp->fullscreen = (ev->arg0 == PXE_WIN_STATE_FULLSCREEN);
+            vp->controls_visible = 1;
+            vp->last_mouse_ns = pxe_get_time_ns();
+            pxe_win_get_surface(vp->win_id, &vp->surf);
+            vp->ui_dirty = 1;
+            break;
+
+        case PXE_EV_MOUSE_MOVE:
+            vp->last_mouse_ns = pxe_get_time_ns();
+            if (!vp->controls_visible) {
+                vp->controls_visible = 1;
+                vp->ui_dirty = 1;
+            }
+            break;
+
         case PXE_EV_REDRAW:
             vp->ui_dirty = 1;
             break;
@@ -1271,6 +1299,37 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
                 }
                 break;
             }
+            if ((ev->key == 'f' || ev->key == 'F') && vp->fullscreen == 0) {
+                if (pxe_win_set_state(vp->win_id, PXE_WIN_STATE_FULLSCREEN) == 0) {
+                    vp->fullscreen = 1;
+                    vp->controls_visible = 1;
+                    vp->last_mouse_ns = pxe_get_time_ns();
+                    vp->ui_dirty = 1;
+                }
+                break;
+            } else if ((ev->key == 'f' || ev->key == 'F') && vp->fullscreen) {
+                if (pxe_win_set_state(vp->win_id, PXE_WIN_STATE_NORMAL) == 0) {
+                    vp->fullscreen = 0;
+                    vp->controls_visible = 1;
+                    vp->ui_dirty = 1;
+                }
+                break;
+            } else if (ev->key == PXE_KEY_F11) {
+                int target = vp->fullscreen ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
+                if (pxe_win_set_state(vp->win_id, target) == 0) {
+                    vp->fullscreen = !vp->fullscreen;
+                    vp->controls_visible = 1;
+                    vp->ui_dirty = 1;
+                }
+                break;
+            } else if (ev->key == PXE_KEY_ESC && vp->fullscreen) {
+                if (pxe_win_set_state(vp->win_id, PXE_WIN_STATE_NORMAL) == 0) {
+                    vp->fullscreen = 0;
+                    vp->controls_visible = 1;
+                    vp->ui_dirty = 1;
+                }
+                break;
+            }
             if (ev->key == ' ') {
                 vp_toggle_pause(vp);
             } else if (ev->key == 'o' || ev->key == 'O') {
@@ -1292,6 +1351,31 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
 
         case PXE_EV_MOUSE_DOWN: {
             int x = ev->x, y = ev->y;
+            uint64_t click_ns = pxe_get_time_ns();
+            int cdx = x - vp->last_click_x;
+            int cdy = y - vp->last_click_y;
+            if (cdx < 0) cdx = -cdx;
+            if (cdy < 0) cdy = -cdy;
+            int is_double = (click_ns - vp->last_click_ns < 450000000ULL) &&
+                            cdx < 8 && cdy < 8;
+            vp->last_click_ns = click_ns;
+            vp->last_click_x = x;
+            vp->last_click_y = y;
+            vp->last_mouse_ns = click_ns;
+            if (is_double && !vp->open_modal && !vp->err_modal) {
+                int target = vp->fullscreen ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
+                if (pxe_win_set_state(vp->win_id, target) == 0) {
+                    vp->fullscreen = !vp->fullscreen;
+                    vp->controls_visible = 1;
+                    vp->ui_dirty = 1;
+                }
+                break;
+            }
+            if (vp->fullscreen && !vp->controls_visible) {
+                vp->controls_visible = 1;
+                vp->ui_dirty = 1;
+                break;
+            }
             int area_w = vp->surf.width;
             int area_h = vp->surf.height - VP_CTRL_BAR_H;
             if (vp->err_modal) {
@@ -1377,7 +1461,8 @@ int main(int argc, char** argv) {
     desc.min_w  = 420;
     desc.min_h  = 280;
     desc.format = PXE_CANVAS_RGB32;
-    desc.flags  = PXE_WIN_RESIZABLE | PXE_WIN_CENTERED | PXE_WIN_TRIPLE_BUF;
+    desc.flags  = PXE_WIN_RESIZABLE | PXE_WIN_CENTERED | PXE_WIN_TRIPLE_BUF |
+                  PXE_WIN_ALLOW_FULLSCREEN;
     strncpy(desc.title, vp->zh ? "NekoVideo 视频播放器" : "NekoVideo Player", sizeof(desc.title) - 1);
 
     vp->win_id = pxe_win_create(&desc, &vp->surf);
@@ -1388,6 +1473,8 @@ int main(int argc, char** argv) {
 
     vp_setup_menu(vp);
     vp->ui_dirty = 1;
+    vp->controls_visible = 1;
+    vp->last_mouse_ns = pxe_get_time_ns();
 
     if (argc >= 2 && argv[1] && argv[1][0]) {
         vp_open_file(vp, argv[1]);
@@ -1403,6 +1490,17 @@ int main(int argc, char** argv) {
             vp_handle_event(vp, &ev);
         }
         if (!vp->running) break;
+
+        if (vp->fullscreen && vp->controls_visible &&
+            vp->playing && !vp->paused && !vp->buffering &&
+            !vp->open_modal && !vp->err_modal) {
+            uint64_t now_ns = pxe_get_time_ns();
+            if (now_ns - vp->last_mouse_ns >= 3000000000ULL) {
+                vp->controls_visible = 0;
+                vp->ui_dirty = 1;
+                vp_present_now(vp, vp->has_last_frame ? &vp->last_frame : NULL);
+            }
+        }
 
         if (vp->loaded && vp->playing && !vp->paused && !vp->buffering && vp->threads_active) {
             uint64_t master_us = vp_get_master_clock_us(vp);
@@ -1470,4 +1568,3 @@ int main(int argc, char** argv) {
     pxe_exit(0);
     return 0;
 }
-

@@ -1860,7 +1860,7 @@ int main(int argc, char** argv) {
     desc.min_w = 320;
     desc.min_h = 220;
     desc.format = PXE_CANVAS_RGB32;
-    desc.flags = PXE_WIN_RESIZABLE;
+    desc.flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN;
     strcpy(desc.title, VW_TR(vw, "图片查看器", "Image Viewer"));
 
     pxe_win_surface_t surf;
@@ -1895,6 +1895,9 @@ int main(int argc, char** argv) {
                 running = 0;
                 break;
             case PXE_EV_RESIZE:
+                if (pxe_win_get_surface(vw->win_id, &surf) == 0) dirty = 1;
+                break;
+            case PXE_EV_STATE_CHANGE:
                 if (pxe_win_get_surface(vw->win_id, &surf) == 0) dirty = 1;
                 break;
             case PXE_EV_REDRAW:
@@ -2065,6 +2068,14 @@ int main(int argc, char** argv) {
                 } else if (ev.key == 'o' || ev.key == 'O') {
                     vw->open_modal = 1;
                     dirty = 1;
+                } else if (ev.key == PXE_KEY_F11) {
+                    int cur = pxe_win_get_state(vw->win_id);
+                    int target = cur == PXE_WIN_STATE_FULLSCREEN
+                                     ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
+                    if (pxe_win_set_state(vw->win_id, target) == 0) {
+                        pxe_win_get_surface(vw->win_id, &surf);
+                        dirty = 1;
+                    }
                 } else if (ev.key == PXE_KEY_UP) {
                     if (vw->zoom_pct == 0) vw->zoom_pct = 100;
                     vw->pan_y += 24;
@@ -2085,6 +2096,11 @@ int main(int argc, char** argv) {
                     if (vw->wp_menu_open) {
                         vw->wp_menu_open = 0;
                         dirty = 1;
+                    } else if (pxe_win_get_state(vw->win_id) == PXE_WIN_STATE_FULLSCREEN) {
+                        if (pxe_win_set_state(vw->win_id, PXE_WIN_STATE_NORMAL) == 0) {
+                            pxe_win_get_surface(vw->win_id, &surf);
+                            dirty = 1;
+                        }
                     } else {
                         running = 0;
                     }

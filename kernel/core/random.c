@@ -219,7 +219,7 @@ void random_add_entropy(const void* data, size_t len) {
 void random_init(void) {
     sha256_ctx_t c;
     uint8_t seed[32];
-    uint64_t words[16];
+    uint64_t words[32];
     size_t count = 0;
 
     memset(words, 0, sizeof(words));
@@ -255,8 +255,9 @@ void random_init(void) {
         uint64_t b = read_tsc();
         words[count++] = a ^ (b << 1);
     }
+    if (count > 32) count = 32;
     sha256_init(&c);
-    sha256_update(&c, words, sizeof(words));
+    sha256_update(&c, words, count * sizeof(words[0]));
     sha256_final(&c, seed);
     memcpy(g_chacha_key, seed, sizeof(g_chacha_key));
     memcpy(g_chacha_nonce, seed + 24, sizeof(g_chacha_nonce));
