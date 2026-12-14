@@ -78,7 +78,7 @@ flowchart TD
 | 组件 / 参考来源 | 用途 | 许可证 | 集成方式与理由 |
 | :--- | :--- | :--- | :--- |
 | **Mbed TLS 3.6 LTS** | TLS 1.2 / 1.3、X.509 校验、AES-CCMP / SHA-256 / PBKDF2 / ECC | **Apache-2.0**（双许可中显式选用 Apache-2.0） | 纯 C99 freestanding 友好，原生支持 TLS 1.3 与现代密码套件；加密原语同时可供内核 Wi-Fi WPA2/WPA3 复用或独立编译。 |
-| **CCADB Public Root CSV** | 构建期生成 `system/CAROOTS.PEM` 根证书信任库 | **CC0 / Public Domain** | 由宿主 Python 脚本从 CCADB 公开数据筛选主流根证书生成，避免引入 MPL-2.0/GPL 证书包。 |
+| **CCADB Public Root CSV** | 构建期生成 `system/CAROOTS.PEM` 根证书信任库 | **CDLA-Permissive-2.0**（CCADB 当前公开数据许可；宽松非 GPL，署名要求已登记） | 由宿主 Python 脚本从 CCADB 公开数据筛选主流根证书生成，避免引入 MPL-2.0/GPL 证书包。 |
 | **Lexbor** | HTML5 DOM 树构建、CSS3 解析与选择器、URL/字符集编码 | **Apache-2.0** | 纯 C99、零外部依赖、符合 WHATWG HTML5/CSS3 规范，无需引入庞大 C++ STL，完美契合 freestanding Ring 3。 |
 | **QuickJS-NG** | 现代网站交互所需的 ES2023 JavaScript 引擎 | **MIT** | 纯 C11、体积小、启动快、内存占用低，通过 `compat/` 轻量数学与 libc shim 即可在 Ring 3 运行。 |
 | **stb_truetype** | TrueType 矢量字体光栅化（多字号/字重排版） | **MIT / Unlicense** | 单头文件纯 C，搭配字形图集缓存与 SIL OFL 1.1 轻量字体（回退至 `FONT_CJK.FNT`）。 |
@@ -373,4 +373,3 @@ flowchart TD
 4. **许可证传染风险**：
    - *风险*：部分开源库为双许可（如 Mbed TLS 的 Apache-2.0/GPL-2.0）或包含可选 GPL 测试脚本/子模块。
    - *缓解*：引入第三方库时仅保留核心源码目录，剔除多余测试与构建脚本，在 `THIRD_PARTY_LICENSES.md` 中明确记录上游 Commit、所选许可证（如 Apache-2.0）与裁剪清单，并在 CI/构建前增加许可证关键字检查。
-

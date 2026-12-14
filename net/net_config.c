@@ -246,7 +246,20 @@ static int parse_ini_buffer(char* buf) {
 int net_config_load(void) {
     net_config_init();
     const char* path = net_config_path();
-    if (!path[0]) { g_config_loaded = 1; return -1; }
+    char fallback[64];
+    if (!path[0]) {
+        /* Live CD: try the boot medium read-only so an ISO-provided net.ini
+         * can still be honored (saving remains disabled on read-only media). */
+        char cd = vfs_get_boot_cdrom_letter();
+        if (cd) {
+            fallback[0] = cd; fallback[1] = ':'; fallback[2] = '\\';
+            cfg_copy(fallback + 3, sizeof(fallback) - 3, "system\\net.ini");
+            path = fallback;
+        } else {
+            g_config_loaded = 1;
+            return -1;
+        }
+    }
     char* buf = (char*)kmalloc(NET_CFG_BUF);
     if (!buf) return -1;
     int n = vfs_read_file(path, (unsigned char*)buf, NET_CFG_BUF - 1);

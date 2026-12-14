@@ -134,6 +134,15 @@ if [ -f "system/assoc.ini" ]; then
     cp system/assoc.ini iso_root/system/assoc.ini
     cp system/assoc.ini iso_root/payload/system/assoc.ini
 fi
+if [ -f "system/CAROOTS.PEM" ]; then
+    cp system/CAROOTS.PEM iso_root/system/CAROOTS.PEM
+    cp system/CAROOTS.PEM iso_root/payload/system/CAROOTS.PEM
+fi
+if [ -d "system/firmware" ]; then
+    mkdir -p iso_root/system/firmware iso_root/payload/system/firmware
+    cp -r system/firmware/. iso_root/system/firmware/
+    cp -r system/firmware/. iso_root/payload/system/firmware/
+fi
 cat > iso_root/payload/system/PAYLOAD.TXT <<EOF
 Pixel Neko OS ${BUILD_ID} complete offline payload
 

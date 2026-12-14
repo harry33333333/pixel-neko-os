@@ -7,6 +7,8 @@ static int in_cl(int mx, int my, int cx, int cy);
 static int in_mi(int mx, int my, int cx, int cy);
 static int in_mx(int mx, int my, int cx, int cy);
 static int rs_dir(int mx, int my, int wx, int wy, int ww, int wh);
+static int top_visible_win_id(void);
+static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, int* min);
 #include "font.h"
 #include "utf8.h"
 #include "version.h"
@@ -100,7 +102,9 @@ typedef struct {
     uint32_t        format;
     uint32_t        flags;
     int             shaded;
-    bool            maximized;
+    uint8_t         win_state;      /* PXE_WIN_STATE_* */
+    uint8_t         restore_shaded;
+    uint8_t         pre_fs_state;   /* state before entering fullscreen */
     int             restore_x;
     int             restore_y;
     int             restore_w;
@@ -130,6 +134,43 @@ typedef struct {
 static wm_dyn_win_t g_dyn_wins[WM_DYN_MAX];
 static volatile int g_pxe_present_dirty = 0;
 static volatile int g_pxe_layout_dirty = 0;
+static int g_fs_menubar_reveal = 0;
+
+static inline int win_is_fullscreen(const wm_dyn_win_t* dw) {
+    return dw && dw->win_state == PXE_WIN_STATE_FULLSCREEN;
+}
+static inline int win_is_maximized(const wm_dyn_win_t* dw) {
+    return dw && dw->win_state == PXE_WIN_STATE_MAXIMIZED;
+}
+static inline void win_client_origin(const wm_dyn_win_t* dw, int* cx, int* cy) {
+    if (win_is_fullscreen(dw)) {
+        if (cx) *cx = dw->x;
+        if (cy) *cy = dw->y;
+    } else {
+        if (cx) *cx = dw->x + 1;
+        if (cy) *cy = dw->y + 19;
+    }
+}
+static inline int win_can_maximize(const wm_dyn_win_t* dw) {
+    return dw && (dw->flags & PXE_WIN_RESIZABLE) &&
+           !(dw->flags & PXE_WIN_NO_MAXIMIZE);
+}
+static inline int win_can_fullscreen(const wm_dyn_win_t* dw) {
+    return dw && (dw->flags & PXE_WIN_ALLOW_FULLSCREEN) &&
+           !(dw->flags & PXE_WIN_NO_CLOSE);
+}
+static wm_dyn_win_t* top_fullscreen_win(void) {
+    int id = top_visible_win_id();
+    if (id >= WM_DYN_BASE && id < WM_DYN_BASE + WM_DYN_MAX) {
+        wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
+        if (dw->used && !dw->shaded && win_is_fullscreen(dw)) return dw;
+    }
+    return NULL;
+}
+static int wm_menubar_visible(void) {
+    return desktop_shell_is_active() &&
+           (!top_fullscreen_win() || g_fs_menubar_reveal || menu_open);
+}
 
 #define WM_DIRTY_RECT_CAP 32
 typedef struct {
@@ -169,6 +210,8 @@ int wm_pop_dirty_rect(int* x, int* y, int* w, int* h) {
 static int g_pxe_capture_win = -1;
 static int g_last_pxe_mx = -1;
 static int g_last_pxe_my = -1;
+static int g_last_title_click_win = -1;
+static int g_last_title_click_tick = 0;
 
 /* Crash Bomb Dialog State */
 static volatile int crash_dialog_active = 0;
@@ -199,6 +242,7 @@ static int z_order[WM_Z_COUNT] = {
 };
 
 static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, int* min);
+static int top_visible_win_id(void);
 
 void bring_to_top(int id) {
     int i;
@@ -416,6 +460,33 @@ static void draw_net_indicator(unsigned char* v) {
 
     int icon_x = x + (w - 20) / 2;
     int icon_y = 2;
+
+    if (info.type == NEKO_NET_IFACE_TYPE_WIFI) {
+        if (info.link_up && info.wifi_enabled) {
+            int level = 1;
+            int32_t rssi = info.wifi_rssi;
+            if (rssi >= -55) level = 4;
+            else if (rssi >= -65) level = 3;
+            else if (rssi >= -78) level = 2;
+            for (int bar = 0; bar < 4; ++bar) {
+                int bh = 4 + bar * 3;
+                int bx = icon_x + bar * 4;
+                unsigned char color = (bar < level) ? 10 : 8;
+                for (int yy = 0; yy < bh; ++yy) {
+                    for (int xx = 0; xx < 2; ++xx) {
+                        PUT_PIXEL(v, bx + xx, icon_y + 15 - yy, color);
+                    }
+                }
+            }
+        } else {
+            draw_net_globe(v, icon_x + 8, icon_y + 7, 6);
+            for (int i = 0; i < 5; i++) {
+                PUT_PIXEL(v, icon_x + 13 + i, icon_y + 9 + i, 12);
+                PUT_PIXEL(v, icon_x + 17 - i, icon_y + 9 + i, 12);
+            }
+        }
+        return;
+    }
 
     if (info.link_up) {
         /* Computer (left) + link cable + globe (right). */
@@ -680,7 +751,8 @@ static void mx_btn(unsigned char* v, int cx, int cy, int p)
     }
 }
 
-static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, int wh, int rs, int active, int no_close)
+static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, int wh,
+                      int rs, int active, int no_close, int zm)
 {
     // 1px black outline + inner background
     for(int y=wy;y<wy+wh&&y<screen_h;y++)for(int x=wx;x<wx+ww&&x<screen_w;x++) {
@@ -699,7 +771,7 @@ static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, i
     
     int tw_px = font_text_width(t);
     int tx = wx + (ww - tw_px) / 2;
-    int right_guard = rs ? 32 : 18;
+    int right_guard = zm ? 32 : 18;
     
     if (active) {
         // Draw stripes
@@ -716,7 +788,7 @@ static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, i
     
     if (!no_close) {
         cl_btn(v,wx+4,wy+4,0);
-        if (rs) {
+        if (zm) {
             mx_btn(v,wx+ww-30,wy+4,0);
         }
         mi_btn(v,wx+ww-16,wy+4,0);
@@ -1229,9 +1301,10 @@ static inline void put_rgb32_pixel(unsigned char* v, int px, int py, uint32_t rg
 static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
                                  int rx0, int ry0, int rw, int rh) {
     if (!v || dw->shaded || !dw->canvas_kvirt) return;
-    int ww_cur = dw->client_w + 2;
-    int wh_cur = dw->client_h + 20;
-    int is_rs = (dw->flags & PXE_WIN_RESIZABLE) ? 1 : 0;
+    int fs = win_is_fullscreen(dw);
+    int ww_cur = fs ? dw->client_w : (dw->client_w + 2);
+    int wh_cur = fs ? dw->client_h : (dw->client_h + 20);
+    int is_rs = (!fs && (dw->flags & PXE_WIN_RESIZABLE)) ? 1 : 0;
 
     int cw = dw->client_w;
     int ch = dw->client_h;
@@ -1246,8 +1319,8 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
     if (ry1 > ch) ry1 = ch;
     if (rx0 >= rx1 || ry0 >= ry1) return;
 
-    int cx0 = dw->x + 1;
-    int cy0 = dw->y + 19;
+    int cx0 = 0, cy0 = 0;
+    win_client_origin(dw, &cx0, &cy0);
     const uint8_t* front_base = (const uint8_t*)dw->canvas_kvirt +
                                 (size_t)dw->front_buf * dw->slot_bytes;
 
@@ -1353,12 +1426,16 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
 }
 
 static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active) {
-    int ww_cur = dw->client_w + 2;
-    int wh_cur = dw->shaded ? 20 : (dw->client_h + 20);
+    int fs = win_is_fullscreen(dw);
+    int ww_cur = fs ? dw->client_w : (dw->client_w + 2);
+    int wh_cur = fs ? dw->client_h : (dw->shaded ? 20 : (dw->client_h + 20));
     int no_cl = (dw->flags & PXE_WIN_NO_CLOSE) ? 1 : 0;
-    int is_rs = (dw->flags & PXE_WIN_RESIZABLE) ? 1 : 0;
+    int is_rs = (!fs && (dw->flags & PXE_WIN_RESIZABLE)) ? 1 : 0;
 
-    window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, is_rs, active, no_cl);
+    if (!fs) {
+        window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, is_rs, active, no_cl,
+                  win_can_maximize(dw));
+    }
     blit_dyn_client_rect(v, dw, 0, 0, dw->client_w, dw->client_h);
 }
 
@@ -1604,11 +1681,37 @@ static void draw_net_tooltip(unsigned char* v) {
     char line2[64];
     line2[0] = '\0';
 
-    if (info.link_up) {
+    if (info.type == NEKO_NET_IFACE_TYPE_WIFI && info.link_up) {
+        strcpy(line1, WM_TR("Wi-Fi 已连接", "Wi-Fi connected"));
+        if (info.ssid[0]) {
+            strncpy(line1, info.ssid, sizeof(line1) - 1);
+            line1[sizeof(line1) - 1] = '\0';
+        }
+        line2[0] = 0;
+        if (info.name[0]) {
+            strncpy(line2, info.name, sizeof(line2) - 1);
+            line2[sizeof(line2) - 1] = '\0';
+        }
+        if (info.ip) {
+            size_t used = strlen(line2);
+            if (used + 6 < sizeof(line2)) {
+                strcpy(line2 + used, " · ");
+                format_ipv4_text(info.ip, line2 + used + 3, sizeof(line2) - used - 3);
+            }
+        }
+    } else if (info.link_up) {
         strcpy(line1, WM_TR("网络已连接", "Network connected"));
+        line2[0] = 0;
+        if (info.name[0]) {
+            strncpy(line2, info.name, sizeof(line2) - 1);
+            line2[sizeof(line2) - 1] = '\0';
+        }
         if (info.ip != 0) {
-            strcpy(line2, "IPv4 ");
-            format_ipv4_text(info.ip, line2 + 5, sizeof(line2) - 5);
+            size_t used = strlen(line2);
+            if (used + 7 < sizeof(line2)) {
+                strcpy(line2 + used, " IPv4 ");
+                format_ipv4_text(info.ip, line2 + used + 6, sizeof(line2) - used - 6);
+            }
         } else {
             strcpy(line2, WM_TR("等待 DHCP 地址", "Waiting for DHCP"));
         }
@@ -1753,6 +1856,13 @@ static void draw_menubar(unsigned char* v)
     if (clock_x < 24) clock_x = 24;
     draw_net_indicator(v);
     draw_ime_indicator(v);
+    if (top_fullscreen_win()) {
+        const char* hint = WM_TR("全屏 · F11 退出", "Fullscreen · F11 exits");
+        int hw = font_text_width(hint);
+        int hx = screen_w / 2 - hw / 2;
+        if (hx < 26) hx = 26;
+        font_draw_text(v, hx, 2, hint, 8);
+    }
     int volume_x = 0;
     notification_volume_span(&volume_x, NULL);
     draw_volume_icon(v, volume_x, 2);
@@ -1855,9 +1965,66 @@ static void wm_sync_volume_state(void) {
     }
 }
 
+/* Grow a window's backing surface when the display resolution increases.
+ * The Ring 3 mapping keeps its virtual address so the application only needs
+ * to re-query pxe_win_get_surface() after the RESIZE notification. */
+static int wm_grow_canvas(wm_dyn_win_t* dw, int need_stride, int need_h) {
+    if (!dw || !dw->used) return 0;
+    if (need_stride < dw->alloc_stride) need_stride = dw->alloc_stride;
+    if (need_h < dw->alloc_h) need_h = dw->alloc_h;
+    if (need_stride == dw->alloc_stride && need_h == dw->alloc_h) return 0;
+
+    int bpp_bytes = (dw->format == PXE_CANVAS_RGB32) ? 4 :
+                    (dw->format == PXE_CANVAS_RGB565 ? 2 : 1);
+    uint32_t req_bufs = dw->buf_count ? dw->buf_count : 1U;
+    uint64_t slot_raw = (uint64_t)(unsigned int)need_stride *
+                        (uint64_t)(unsigned int)need_h *
+                        (uint64_t)(unsigned int)bpp_bytes;
+    uint64_t slot_aligned = (slot_raw + PAGE_SIZE - 1ULL) & ~(uint64_t)(PAGE_SIZE - 1ULL);
+    if (!slot_aligned || slot_aligned * req_bufs > NEKO_SHM_STRIDE) return -1;
+    size_t new_pages = (size_t)((slot_aligned * req_bufs + PAGE_SIZE - 1ULL) / PAGE_SIZE);
+    phys_addr_t new_phys = pmm_alloc_pages(new_pages);
+    if (!new_phys) return -1;
+    uint8_t* new_kvirt = (uint8_t*)phys_to_virt(new_phys);
+    memset(new_kvirt, 0, new_pages * PAGE_SIZE);
+    /* Preserve both front and back buffer contents across the resize. */
+    size_t copy_bytes = (size_t)((uint64_t)dw->slot_bytes < slot_aligned
+                                     ? (uint64_t)dw->slot_bytes : slot_aligned);
+    for (uint32_t b = 0; b < req_bufs; ++b) {
+        if ((uint8_t*)dw->canvas_kvirt + (size_t)b * dw->slot_bytes + copy_bytes >
+            (uint8_t*)dw->canvas_kvirt + dw->canvas_pages * PAGE_SIZE) continue;
+        memcpy(new_kvirt + (size_t)b * (size_t)slot_aligned,
+               (uint8_t*)dw->canvas_kvirt + (size_t)b * dw->slot_bytes,
+               copy_bytes);
+    }
+
+    process_t* owner = process_find_by_pid(dw->owner_pid);
+    if (owner && owner->exec_ring == 3 && dw->canvas_uvirt) {
+        if (!process_map_shared(owner, new_phys, dw->canvas_uvirt, new_pages * PAGE_SIZE)) {
+            pmm_free_pages(new_phys, new_pages);
+            return -1;
+        }
+        if (owner->mem_pages_used >= dw->canvas_pages) {
+            owner->mem_pages_used -= dw->canvas_pages;
+        } else {
+            owner->mem_pages_used = 0;
+        }
+        owner->mem_pages_used += new_pages;
+    }
+    if (dw->canvas_phys && dw->canvas_pages) {
+        pmm_free_pages(dw->canvas_phys, dw->canvas_pages);
+    }
+    dw->canvas_phys = new_phys;
+    dw->canvas_pages = new_pages;
+    dw->canvas_kvirt = new_kvirt;
+    dw->alloc_stride = need_stride;
+    dw->alloc_h = need_h;
+    dw->pitch = need_stride * bpp_bytes;
+    dw->slot_bytes = (size_t)slot_aligned;
+    return 1;
+}
+
 void wm_on_resolution_change(int w, int h) {
-    (void)w;
-    (void)h;
     volume_popup_open = 0;
     volume_drag_active = 0;
     desktop_on_resolution_change(w, h);
@@ -1868,8 +2035,28 @@ void wm_on_resolution_change(int w, int h) {
         int oh = dw->client_h + 20;
         int old_cw = dw->client_w;
         int old_ch = dw->client_h;
+        int grew = 0;
         if (dw->flags & PXE_WIN_RESIZABLE) {
-            if (dw->maximized) {
+            if (dw->win_state == PXE_WIN_STATE_FULLSCREEN) {
+                grew = wm_grow_canvas(dw, screen_w, screen_h);
+                int ncw = (screen_w > 64) ? screen_w : dw->min_w;
+                int nch = (screen_h > 64) ? screen_h : dw->min_h;
+                if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
+                if (nch > dw->alloc_h) nch = dw->alloc_h;
+                dw->x = 0;
+                dw->y = 0;
+                dw->client_w = ncw;
+                dw->client_h = nch;
+                if (ncw != old_cw || nch != old_ch || grew > 0) {
+                    wm_dyn_push_simple(dw, PXE_EV_RESIZE);
+                    wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+                } else {
+                    wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+                }
+                continue;
+            }
+            if (dw->win_state == PXE_WIN_STATE_MAXIMIZED) {
+                grew = wm_grow_canvas(dw, screen_w, screen_h);
                 int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
                 int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
                 if (ncw < dw->min_w) ncw = dw->min_w;
@@ -1880,12 +2067,15 @@ void wm_on_resolution_change(int w, int h) {
                 dw->y = 20;
                 dw->client_w = ncw;
                 dw->client_h = nch;
-                if (ncw != old_cw || nch != old_ch) {
+                if (ncw != old_cw || nch != old_ch || grew > 0) {
                     wm_dyn_push_simple(dw, PXE_EV_RESIZE);
+                    wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+                } else {
                     wm_dyn_push_simple(dw, PXE_EV_REDRAW);
                 }
                 continue;
             }
+            grew = wm_grow_canvas(dw, screen_w, screen_h);
             clamp_win_pos(&dw->x, &dw->y, &ow, &oh, dw->min_w + 2, dw->min_h + 20);
             int ncw = ow - 2;
             int nch = oh - 20;
@@ -1893,7 +2083,7 @@ void wm_on_resolution_change(int w, int h) {
             if (nch > dw->alloc_h) nch = dw->alloc_h;
             dw->client_w = ncw;
             dw->client_h = nch;
-            if (ncw != old_cw || nch != old_ch) {
+            if (ncw != old_cw || nch != old_ch || grew > 0) {
                 wm_dyn_push_simple(dw, PXE_EV_RESIZE);
                 wm_dyn_push_simple(dw, PXE_EV_REDRAW);
             }
@@ -2026,7 +2216,10 @@ void wm_draw(unsigned char* v){
         }
         draw_all(v);
         if (desktop_shell_is_active()) {
-            draw_menubar(v);
+            wm_dyn_win_t* fsw = top_fullscreen_win();
+            if (!fsw || g_fs_menubar_reveal || menu_open) {
+                draw_menubar(v);
+            }
         }
         if (!uninit_dialog_checked && !ui_install_mode_requested()) {
             uninit_dialog_checked = 1;
@@ -2057,13 +2250,15 @@ void wm_draw(unsigned char* v){
                 if (act >= WM_DYN_BASE && act < WM_DYN_BASE + WM_DYN_MAX &&
                     g_dyn_wins[act - WM_DYN_BASE].used) {
                     const wm_dyn_win_t* dw = &g_dyn_wins[act - WM_DYN_BASE];
+                    int ocx = 0, ocy = 0;
+                    win_client_origin(dw, &ocx, &ocy);
                     if (g_ime_anchor_win == act && g_ime_anchor_x >= 0 && g_ime_anchor_y >= 0) {
-                        ax = dw->x + 1 + g_ime_anchor_x;
-                        ay = dw->y + 19 + g_ime_anchor_y;
+                        ax = ocx + g_ime_anchor_x;
+                        ay = ocy + g_ime_anchor_y;
                     } else {
-                        ax = dw->x + 12;
-                        ay = dw->y + dw->client_h + 22;
-                        if (ay + 48 > screen_h) ay = dw->y + 24;
+                        ax = ocx + 12;
+                        ay = ocy + dw->client_h + 22;
+                        if (ay + 48 > screen_h) ay = ocy + 24;
                     }
                 }
             }
@@ -2282,16 +2477,69 @@ static int in_cl(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 &&
 static int in_mi(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
 static int in_mx(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
 
-static void wm_toggle_maximize_dyn(wm_dyn_win_t* dw) {
-    if (!dw || !dw->used || !(dw->flags & PXE_WIN_RESIZABLE)) return;
+static void wm_push_state_change(wm_dyn_win_t* dw) {
+    if (!dw || !dw->used) return;
+    pxe_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = PXE_EV_STATE_CHANGE;
+    ev.win_id = dw->win_id;
+    ev.arg0 = (int32_t)dw->win_state;
+    ev.w = dw->client_w;
+    ev.h = dw->client_h;
+    wm_dyn_push_event(dw, &ev);
+}
+
+/* Change a dynamic window's presentation state. Geometry is restored exactly
+ * when leaving maximized/fullscreen. Returns 1 if state changed. */
+static int wm_apply_win_state(wm_dyn_win_t* dw, int new_state) {
+    if (!dw || !dw->used) return 0;
+    if (new_state != PXE_WIN_STATE_NORMAL &&
+        new_state != PXE_WIN_STATE_MAXIMIZED &&
+        new_state != PXE_WIN_STATE_FULLSCREEN) return 0;
+    if (new_state == PXE_WIN_STATE_MAXIMIZED && !win_can_maximize(dw)) return 0;
+    if (new_state == PXE_WIN_STATE_FULLSCREEN && !win_can_fullscreen(dw)) return 0;
+    if (dw->win_state == (uint8_t)new_state) return 0;
+
+    int old_state = dw->win_state;
     int old_cw = dw->client_w;
     int old_ch = dw->client_h;
-    dw->shaded = 0;
-    if (!dw->maximized) {
+    int old_x = dw->x;
+    int old_y = dw->y;
+
+    /* Remember the normal geometry and shade state before leaving NORMAL. */
+    if (old_state == PXE_WIN_STATE_NORMAL) {
         dw->restore_x = dw->x;
         dw->restore_y = dw->y;
         dw->restore_w = dw->client_w;
         dw->restore_h = dw->client_h;
+        dw->restore_shaded = (uint8_t)(dw->shaded ? 1 : 0);
+    }
+    if (old_state == PXE_WIN_STATE_FULLSCREEN && new_state == PXE_WIN_STATE_NORMAL) {
+        /* Exiting fullscreen restores the pre-fullscreen state (Normal or Max). */
+        if (dw->pre_fs_state == PXE_WIN_STATE_MAXIMIZED) new_state = PXE_WIN_STATE_MAXIMIZED;
+    }
+
+    if (new_state == PXE_WIN_STATE_FULLSCREEN) {
+        dw->pre_fs_state = (uint8_t)(old_state == PXE_WIN_STATE_FULLSCREEN
+                                         ? dw->pre_fs_state
+                                         : (old_state == PXE_WIN_STATE_MAXIMIZED
+                                                ? PXE_WIN_STATE_MAXIMIZED
+                                                : PXE_WIN_STATE_NORMAL));
+        dw->shaded = 0;
+        int ncw = screen_w > 64 ? screen_w : dw->min_w;
+        int nch = screen_h > 64 ? screen_h : dw->min_h;
+        if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
+        if (nch > dw->alloc_h) nch = dw->alloc_h;
+        dw->x = 0;
+        dw->y = 0;
+        dw->client_w = ncw;
+        dw->client_h = nch;
+        dw->win_state = PXE_WIN_STATE_FULLSCREEN;
+        g_fs_menubar_reveal = 0;
+        menu_open = 0;
+        menu_index = -1;
+    } else if (new_state == PXE_WIN_STATE_MAXIMIZED) {
+        dw->shaded = 0;
         int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
         int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
         if (ncw < dw->min_w) ncw = dw->min_w;
@@ -2302,12 +2550,14 @@ static void wm_toggle_maximize_dyn(wm_dyn_win_t* dw) {
         dw->y = 20;
         dw->client_w = ncw;
         dw->client_h = nch;
-        dw->maximized = true;
+        dw->win_state = PXE_WIN_STATE_MAXIMIZED;
+        dw->pre_fs_state = PXE_WIN_STATE_NORMAL;
+        if (old_state == PXE_WIN_STATE_FULLSCREEN) g_fs_menubar_reveal = 0;
     } else {
-        int rx = dw->restore_x;
-        int ry = dw->restore_y;
         int rw = (dw->restore_w >= dw->min_w ? dw->restore_w : dw->min_w) + 2;
         int rh = (dw->restore_h >= dw->min_h ? dw->restore_h : dw->min_h) + 20;
+        int rx = dw->restore_x;
+        int ry = dw->restore_y;
         clamp_win_pos(&rx, &ry, &rw, &rh, dw->min_w + 2, dw->min_h + 20);
         int ncw = rw - 2;
         int nch = rh - 20;
@@ -2317,14 +2567,45 @@ static void wm_toggle_maximize_dyn(wm_dyn_win_t* dw) {
         dw->y = ry;
         dw->client_w = ncw;
         dw->client_h = nch;
-        dw->maximized = false;
+        dw->shaded = dw->restore_shaded ? 1 : 0;
+        dw->win_state = PXE_WIN_STATE_NORMAL;
+        if (old_state == PXE_WIN_STATE_FULLSCREEN) {
+            g_fs_menubar_reveal = 0;
+            menu_open = 0;
+            menu_index = -1;
+        }
     }
-    if (dw->client_w != old_cw || dw->client_h != old_ch) {
+    wm_push_state_change(dw);
+    if (dw->client_w != old_cw || dw->client_h != old_ch ||
+        dw->x != old_x || dw->y != old_y) {
         wm_dyn_push_simple(dw, PXE_EV_RESIZE);
     }
     wm_dyn_push_simple(dw, PXE_EV_REDRAW);
+    g_pxe_layout_dirty = 1;
+    g_pxe_present_dirty = 1;
     redraw = 1;
     need_mr = 1;
+    return 1;
+}
+
+static void wm_toggle_maximize_dyn(wm_dyn_win_t* dw) {
+    if (!dw || !dw->used || !win_can_maximize(dw)) return;
+    int target = (dw->win_state == PXE_WIN_STATE_MAXIMIZED)
+                     ? PXE_WIN_STATE_NORMAL
+                     : PXE_WIN_STATE_MAXIMIZED;
+    (void)wm_apply_win_state(dw, target);
+}
+
+static void wm_toggle_fullscreen_dyn(wm_dyn_win_t* dw) {
+    if (!dw || !dw->used || !win_can_fullscreen(dw)) return;
+    if (dw->win_state == PXE_WIN_STATE_FULLSCREEN) {
+        int target = dw->pre_fs_state == PXE_WIN_STATE_MAXIMIZED
+                         ? PXE_WIN_STATE_MAXIMIZED
+                         : PXE_WIN_STATE_NORMAL;
+        (void)wm_apply_win_state(dw, target);
+    } else {
+        (void)wm_apply_win_state(dw, PXE_WIN_STATE_FULLSCREEN);
+    }
 }
 static int rs_dir(int mx, int my, int wx, int wy, int ww, int wh) {
     if(mx>=wx+ww-10 && mx<wx+ww && my>=wy+wh-10 && my<wy+wh) return 1;
@@ -2368,10 +2649,15 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
         if (dw->used) {
             *rx = dw->x;
             *ry = dw->y;
-            *rw = dw->client_w + 2;
-            *rh = dw->shaded ? 20 : (dw->client_h + 20);
+            if (win_is_fullscreen(dw)) {
+                *rw = dw->client_w;
+                *rh = dw->client_h;
+            } else {
+                *rw = dw->client_w + 2;
+                *rh = dw->shaded ? 20 : (dw->client_h + 20);
+            }
             *vis = 1;
-            *min = dw->shaded;
+            *min = win_is_fullscreen(dw) ? 0 : dw->shaded;
         }
     }
 }
@@ -2415,8 +2701,10 @@ void wm_mouse_wheel(int mx, int my, int wheel) {
         }
         wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
         if (!dw->used) return;
-        int client_x = mx - (x + 1);
-        int client_y = my - (y + 19);
+        int ocx = 0, ocy = 0;
+        win_client_origin(dw, &ocx, &ocy);
+        int client_x = mx - ocx;
+        int client_y = my - ocy;
         if (client_x < 0 || client_x >= dw->client_w ||
             client_y < 0 || client_y >= dw->client_h) {
             return;
@@ -2501,6 +2789,27 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         g_net_last_zh = net_zh;
         redraw = 1;
         need_mr = 1;
+    }
+
+    /* Fullscreen top-edge menubar reveal with hysteresis: entering the top
+     * row (or clicking it) reveals the bar; moving below y=24 hides it. */
+    {
+        wm_dyn_win_t* fs_top = top_fullscreen_win();
+        if (fs_top) {
+            int want = g_fs_menubar_reveal;
+            if (my <= 0) want = 1;
+            else if (my > 24) want = 0;
+            if (menu_open || volume_popup_open) want = 1;
+            if (want != g_fs_menubar_reveal) {
+                g_fs_menubar_reveal = want;
+                redraw = 1;
+                need_mr = 1;
+            }
+        } else if (g_fs_menubar_reveal) {
+            g_fs_menubar_reveal = 0;
+            redraw = 1;
+            need_mr = 1;
+        }
     }
 
     if (dt > 0) {
@@ -2638,8 +2947,10 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 }
                 if (drw <= 0 || drh <= 0) continue;
 
-                int sx = dw->x + 1 + drx;
-                int sy = dw->y + 19 + dry;
+                int d_cx = 0, d_cy = 0;
+                win_client_origin(dw, &d_cx, &d_cy);
+                int sx = d_cx + drx;
+                int sy = d_cy + dry;
                 if (dyn_rect_occluded(i, sx, sy, drw, drh)) {
                     need_full = true;
                     break;
@@ -2721,7 +3032,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     }
                     int tx = screen_w - new_width - 10;
                     if (tx < 24) tx = 24;
-                    if (desktop_shell_is_active()) {
+                    if (wm_menubar_visible()) {
                         draw_ime_indicator(v);
                         draw_volume_icon(v, volume_x, 2);
                         font_draw_text(v, tx, 2, next_clock, 0);
@@ -2941,12 +3252,22 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         return;
     }
 
-    if (desktop_shell_is_active() && mb_press && my < 20) {
+    if (desktop_shell_is_active() && wm_menubar_visible() && mb_press && my < 20) {
         bool inst_mode = ui_install_mode_requested();
         int ime_x = 0, ime_width = 0;
         notification_ime_span(&ime_x, &ime_width);
         int volume_x = 0, volume_width = 0;
         notification_volume_span(&volume_x, &volume_width);
+        int net_x = 0, net_width = 0;
+        notification_net_span(&net_x, &net_width);
+        if (mx >= net_x && mx < net_x + net_width) {
+            menu_open = 0;
+            volume_popup_open = 0;
+            (void)pxe_launch_builtin_app("cpanel.pxe", "wifi", false);
+            redraw = 1;
+            need_mr = 1;
+            return;
+        }
         if (mx >= ime_x && mx < ime_x + ime_width) {
             ime_toggle();
             menu_open = 0;
@@ -2998,8 +3319,10 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         if (target_id >= WM_DYN_BASE && target_id < WM_DYN_BASE + WM_DYN_MAX) {
             wm_dyn_win_t* dw = &g_dyn_wins[target_id - WM_DYN_BASE];
             if (dw->used && !dw->shaded) {
-                int cx = mx - (dw->x + 1);
-                int cy = my - (dw->y + 19);
+                int ocx = 0, ocy = 0;
+                win_client_origin(dw, &ocx, &ocy);
+                int cx = mx - ocx;
+                int cy = my - ocy;
                 if (g_pxe_capture_win == target_id ||
                     (cx >= 0 && cx < dw->client_w && cy >= 0 && cy < dw->client_h)) {
                     pxe_event_t ev;
@@ -3023,8 +3346,10 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 memset(&ev, 0, sizeof(ev));
                 ev.type = PXE_EV_MOUSE_UP;
                 ev.win_id = dw->win_id;
-                ev.x = mx - (dw->x + 1);
-                ev.y = my - (dw->y + 19);
+                int ocx = 0, ocy = 0;
+                win_client_origin(dw, &ocx, &ocy);
+                ev.x = mx - ocx;
+                ev.y = my - ocy;
                 ev.buttons = (uint32_t)mb_release;
                 wm_dyn_push_event(dw, &ev);
             }
@@ -3256,6 +3581,21 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             }
         }
         if (active_win >= WM_DYN_BASE && active_win < WM_DYN_BASE + WM_DYN_MAX) {
+            wm_dyn_win_t* s_dw = &g_dyn_wins[active_win - WM_DYN_BASE];
+            if (s_dw->used) {
+                if (key == INPUT_CODE_F11 && win_can_fullscreen(s_dw)) {
+                    wm_toggle_fullscreen_dyn(s_dw);
+                    key = keyboard_get_key();
+                    continue;
+                }
+                if (key == INPUT_CODE_F10 && keyboard_get_alt() && win_can_maximize(s_dw)) {
+                    wm_toggle_maximize_dyn(s_dw);
+                    key = keyboard_get_key();
+                    continue;
+                }
+            }
+        }
+        if (active_win >= WM_DYN_BASE && active_win < WM_DYN_BASE + WM_DYN_MAX) {
             wm_dyn_win_t* dw = &g_dyn_wins[active_win - WM_DYN_BASE];
             if (dw->used && !dw->shaded) {
                 int pxe_key = key;
@@ -3265,10 +3605,16 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     pxe_key = PXE_KEY_F2;
                 } else if (pxe_key == INPUT_CODE_F5) {
                     pxe_key = PXE_KEY_F5;
+                } else if (pxe_key == INPUT_CODE_F10) {
+                    pxe_key = PXE_KEY_F10;
+                } else if (pxe_key == INPUT_CODE_F11) {
+                    pxe_key = PXE_KEY_F11;
                 } else if (pxe_key >= INPUT_CODE_UP && pxe_key <= INPUT_CODE_DELETE) {
                     pxe_key = PXE_KEY_UP + (pxe_key - INPUT_CODE_UP);
                 }
-                int mods = keyboard_get_ctrl() ? PXE_MOD_CTRL : 0;
+                int mods = (keyboard_get_ctrl() ? PXE_MOD_CTRL : 0) |
+                           (keyboard_get_shift() ? PXE_MOD_SHIFT : 0) |
+                           (keyboard_get_alt() ? PXE_MOD_ALT : 0);
                 char ime_commit[80];
                 if (ime_process_key(key, mods, ime_commit, sizeof(ime_commit))) {
                     if (ime_commit[0]) wm_push_ime_commit(dw, ime_commit);
@@ -3538,7 +3884,9 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                         if (ncw != dw->client_w || nch != dw->client_h) {
                             dw->client_w = ncw;
                             dw->client_h = nch;
-                            dw->maximized = false;
+                            if (dw->win_state != PXE_WIN_STATE_NORMAL) {
+                                dw->win_state = PXE_WIN_STATE_NORMAL;
+                            }
                             wm_dyn_push_simple(dw, PXE_EV_RESIZE);
                             wm_dyn_push_simple(dw, PXE_EV_REDRAW);
                         }
@@ -3585,7 +3933,9 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     if (dw->used) {
                         dw->x = drag_bx;
                         dw->y = drag_by;
-                        dw->maximized = false;
+                        if (dw->win_state != PXE_WIN_STATE_NORMAL) {
+                            dw->win_state = PXE_WIN_STATE_NORMAL;
+                        }
                     }
                 }
             }
@@ -3675,16 +4025,22 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
 
             bool no_close = false;
             bool no_drag = false;
+            bool top_fs = false;
+            wm_dyn_win_t* top_dw = NULL;
             if (top_id >= WM_DYN_BASE && top_id < WM_DYN_BASE + WM_DYN_MAX) {
-                uint32_t wflags = g_dyn_wins[top_id - WM_DYN_BASE].flags;
+                top_dw = &g_dyn_wins[top_id - WM_DYN_BASE];
+                uint32_t wflags = top_dw->flags;
                 no_close = (wflags & PXE_WIN_NO_CLOSE) != 0;
+                top_fs = win_is_fullscreen(top_dw) != 0;
+                if (top_fs || top_dw->shaded) no_drag = true;
+                if (win_is_maximized(top_dw)) no_drag = true;
                 if (ui_install_mode_requested() && no_close) {
                     no_drag = true;
                 }
             }
 
             // 1. Check Close, Maximize (resizable only) & Minimize buttons on title bar
-            if (!no_close) {
+            if (!no_close && !top_fs) {
                 int cx = win_x + 4, cy = win_y + 3;
                 if (in_cl(mx, my, cx, cy)) {
                     clp = 1; clw = top_id + 1; clcx = cx; clcy = cy;
@@ -3692,8 +4048,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     need_mr = 1;
                     return;
                 }
-                if (top_id >= WM_DYN_BASE && top_id < WM_DYN_BASE + WM_DYN_MAX &&
-                    (g_dyn_wins[top_id - WM_DYN_BASE].flags & PXE_WIN_RESIZABLE)) {
+                if (top_dw && win_can_maximize(top_dw)) {
                     int mxx = win_x + win_w - 30, mxy = win_y + 4;
                     if (in_mx(mx, my, mxx, mxy)) {
                         mxp = 1; mxw = top_id + 1;
@@ -3712,7 +4067,18 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             }
 
             // 2. Check Title Bar for Window Dragging (full 19px height)
-            if (!no_drag && my >= win_y && my < win_y + 19) {
+            if (!top_fs && top_dw && my >= win_y && my < win_y + 19) {
+                int tick = wm_get_input_event_tick();
+                if (g_last_title_click_win == top_id &&
+                    tick - g_last_title_click_tick < WM_DOUBLE_CLICK_TICKS) {
+                    g_last_title_click_win = -1;
+                    wm_toggle_maximize_dyn(top_dw);
+                    return;
+                }
+                g_last_title_click_win = top_id;
+                g_last_title_click_tick = tick;
+            }
+            if (!no_drag && !top_fs && my >= win_y && my < win_y + 19) {
                 dragging = 1;
                 drag_active = 0;
                 dgw = top_id + 1;
@@ -3730,7 +4096,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 int real_h = win_h;
                 bool can_resize = false;
                 if (top_id >= WM_DYN_BASE && top_id < WM_DYN_BASE + WM_DYN_MAX) {
-                    can_resize = (g_dyn_wins[top_id - WM_DYN_BASE].flags & PXE_WIN_RESIZABLE) != 0;
+                    can_resize = (g_dyn_wins[top_id - WM_DYN_BASE].flags & PXE_WIN_RESIZABLE) != 0 &&
+                                 g_dyn_wins[top_id - WM_DYN_BASE].win_state == PXE_WIN_STATE_NORMAL;
                 }
                 if (can_resize && rs_dir(mx, my, win_x, win_y, win_w, real_h)) {
                     resizing = 1;
@@ -3753,8 +4120,10 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                         memset(&ev, 0, sizeof(ev));
                         ev.type = PXE_EV_MOUSE_DOWN;
                         ev.win_id = dw->win_id;
-                        ev.x = mx - (dw->x + 1);
-                        ev.y = my - (dw->y + 19);
+                        int ocx = 0, ocy = 0;
+                        win_client_origin(dw, &ocx, &ocy);
+                        ev.x = mx - ocx;
+                        ev.y = my - ocy;
                         ev.buttons = (uint32_t)(mb ? mb : mb_press);
                         wm_dyn_push_event(dw, &ev);
                     }
@@ -4097,6 +4466,38 @@ int wm_pxe_win_set_menu(uint32_t owner_pid, int win_id, const pxe_menu_bar_t* me
     }
     g_pxe_layout_dirty = 1;
     g_pxe_present_dirty = 1;
+    return 0;
+}
+
+int wm_pxe_win_set_state(uint32_t owner_pid, int win_id, int state) {
+    int slot = win_id - WM_DYN_BASE;
+    if (slot < 0 || slot >= WM_DYN_MAX) return -NEKO_EINVAL;
+    uint64_t flags = wm_irq_save();
+    wm_dyn_win_t* dw = &g_dyn_wins[slot];
+    if (!dw->used || dw->owner_pid != owner_pid) {
+        wm_irq_restore(flags);
+        return -NEKO_ENOENT;
+    }
+    if (state == PXE_WIN_STATE_QUERY) {
+        int cur = (int)dw->win_state;
+        wm_irq_restore(flags);
+        return cur;
+    }
+    if (state != PXE_WIN_STATE_NORMAL && state != PXE_WIN_STATE_MAXIMIZED &&
+        state != PXE_WIN_STATE_FULLSCREEN) {
+        wm_irq_restore(flags);
+        return -NEKO_EINVAL;
+    }
+    if (state == PXE_WIN_STATE_MAXIMIZED && !win_can_maximize(dw)) {
+        wm_irq_restore(flags);
+        return -NEKO_EPERM;
+    }
+    if (state == PXE_WIN_STATE_FULLSCREEN && !win_can_fullscreen(dw)) {
+        wm_irq_restore(flags);
+        return -NEKO_EPERM;
+    }
+    wm_irq_restore(flags);
+    wm_apply_win_state(dw, state);
     return 0;
 }
 

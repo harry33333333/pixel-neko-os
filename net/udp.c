@@ -27,8 +27,6 @@ int net_udp_send_on(netif_t* nif, uint32_t src, uint32_t dst, uint16_t sport,
     if (dst != 0xffffffffu && !(nif->netmask && nif->ip && dst == (nif->ip | ~nif->netmask))) {
         uint32_t hop = net_route_next_hop(nif, dst);
         if (!hop) return -1;
-        if (!net_arp_resolve(nif, hop, NULL, cpu_monotonic_ns())) return -NEKO_EAGAIN;
-        /* Re-fetch into a stack buffer so the ARP lookup cannot race. */
         uint8_t mac[6];
         if (!net_arp_resolve(nif, hop, mac, cpu_monotonic_ns())) return -NEKO_EAGAIN;
         uint8_t local_mac[6];

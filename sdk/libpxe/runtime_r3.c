@@ -589,10 +589,25 @@ int pxe_sock_close(int fd) {
 }
 
 int pxe_sock_poll(int fd, int events, int timeout_ms) {
-    pxe_pollfd_t pfd = { .fd = fd, .events = (int16_t)events, .revents = 0 };
-    int rc = (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_POLL, (long)&pfd, 1, (long)timeout_ms);
-    if (rc <= 0) return rc;
-    return (int)pfd.revents;
+    uint64_t deadline = timeout_ms > 0
+        ? pxe_get_time_ns() + (uint64_t)timeout_ms * 1000000ULL : 0;
+    for (;;) {
+        pxe_pollfd_t pfd = { .fd = fd, .events = (int16_t)events, .revents = 0 };
+        int rc = (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_POLL, (long)&pfd, 1, 0);
+        if (rc < 0) return rc;
+        if (pfd.revents) return (int)pfd.revents;
+        if (timeout_ms <= 0) return 0;
+        uint64_t now = pxe_get_time_ns();
+        if (now >= deadline) return 0;
+        uint64_t remain_ms = (deadline - now + 999999ULL) / 1000000ULL;
+        uint32_t slice = remain_ms > 20ULL ? 20u : (uint32_t)remain_ms;
+        if (!slice) slice = 1;
+        /* Kernel blocks this syscall for a slice and returns 0 on wake. */
+        pxe_pollfd_t wait_fd = { .fd = fd, .events = (int16_t)events, .revents = 0 };
+        rc = (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_POLL, (long)&wait_fd, 1, (long)slice);
+        if (rc < 0) return rc;
+        if (wait_fd.revents) return (int)wait_fd.revents;
+    }
 }
 
 void pxe_net_ctrl_init(pxe_net_ctrl_t* req, uint32_t cmd) {

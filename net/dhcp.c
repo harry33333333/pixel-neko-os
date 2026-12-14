@@ -200,7 +200,7 @@ void net_dhcp_input(netif_t* nif, uint32_t src, const void* packet, size_t len) 
     int end = 0;
     while (left) {
         uint8_t code = *p++;
-        if (!--left && 0) { }
+        left--;
         if (!code) continue;
         if (code == 255) { end = 1; break; }
         if (!left) return;
@@ -240,7 +240,10 @@ void net_dhcp_input(netif_t* nif, uint32_t src, const void* packet, size_t len) 
         d->retry_at = 0;
         return;
     }
-    if (msg == DHCP_ACK && d->wanted == DHCP_ACK && ip == d->ip && server == d->server) {
+    if (msg == DHCP_ACK && d->wanted == DHCP_ACK &&
+        (ip == d->ip || (ip == 0 && d->request_is_renew && nif->ip == d->ip)) &&
+        server == d->server) {
+        if (!ip) ip = d->ip;
         if (!mask) mask = d->mask;
         if (!gateway) gateway = d->gateway;
         if (!dns1) { dns1 = d->dns1; dns2 = d->dns2; }
