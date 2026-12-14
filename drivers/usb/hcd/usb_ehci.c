@@ -5,6 +5,7 @@
 #include "dma.h"
 #include "log.h"
 #include "string.h"
+#include "spinlock.h"
 
 #define EHCI_MAX_CONTROLLERS 4
 #define EHCI_MAX_INTR_SLOTS  12
@@ -51,6 +52,15 @@ typedef struct {
     uint8_t buffer[64] __attribute__((aligned(32)));
 } ehci_intr_t;
 
+#define EHCI_MAX_ASYNC_URBS 16
+
+typedef struct {
+    usb_urb_t* urb;
+    ehci_qh_t qh;
+    ehci_qtd_t qtd;
+    ehci_qtd_t dummy;
+} ehci_async_urb_t;
+
 typedef struct {
     uint32_t periodic[1024] __attribute__((aligned(4096)));
     ehci_qh_t async_qh;
@@ -64,6 +74,7 @@ typedef struct {
     uint8_t setup_buffer[8] __attribute__((aligned(32)));
     uint8_t data_buffer[16384] __attribute__((aligned(4096)));
     ehci_intr_t interrupts[EHCI_MAX_INTR_SLOTS];
+    ehci_async_urb_t async_urbs[EHCI_MAX_ASYNC_URBS];
 } ehci_dma_t;
 
 typedef struct {
@@ -78,6 +89,7 @@ typedef struct {
     uint64_t retry_tick[16];
     uint64_t next_port_poll_tick;
     bool companion_present;
+    spinlock_t async_lock;
 } ehci_controller_t;
 
 static ehci_controller_t g_ehci[EHCI_MAX_CONTROLLERS];
@@ -128,17 +140,18 @@ static uint32_t ehci_qh_link(ehci_controller_t* c, ehci_qh_t* qh) {
     return ehci_phys(c, qh) | 2u;
 }
 
-static void ehci_qtd_init(ehci_controller_t* c, ehci_qtd_t* qtd,
-                          uint32_t pid, const void* buffer, int length,
-                          bool toggle) {
+static void ehci_qtd_init_phys(ehci_controller_t* c, ehci_qtd_t* qtd,
+                               uint32_t pid, uint32_t first_phys, int length,
+                               bool toggle) {
+    (void)c;
     memset((void*)qtd, 0, sizeof(*qtd));
     qtd->next = 1;
     qtd->alt_next = 1;
     qtd->token = EHCI_QTD_ACTIVE | (3u << 10) | (pid << 8) |
                  ((uint32_t)length << 16) |
                  (toggle ? (1u << 31) : 0);
-    if (length > 0 && buffer) {
-        uint32_t first = ehci_phys(c, buffer);
+    if (length > 0 && first_phys) {
+        uint32_t first = first_phys;
         uint32_t last = first + (uint32_t)length - 1u;
         qtd->buffer[0] = first;
         uint32_t page = (first & 0xFFFFF000u) + 0x1000u;
@@ -147,6 +160,14 @@ static void ehci_qtd_init(ehci_controller_t* c, ehci_qtd_t* qtd,
             qtd->buffer[idx] = page;
         }
     }
+}
+
+static void ehci_qtd_init(ehci_controller_t* c, ehci_qtd_t* qtd,
+                          uint32_t pid, const void* buffer, int length,
+                          bool toggle) {
+    ehci_qtd_init_phys(c, qtd, pid,
+                       (length > 0 && buffer) ? ehci_phys(c, buffer) : 0,
+                       length, toggle);
 }
 
 static int ehci_qtd_complete(const ehci_qtd_t* qtd) {
@@ -223,6 +244,44 @@ static void ehci_doorbell_wait(ehci_controller_t* c) {
     }
 }
 
+/* Insert a QH at the head of the asynchronous schedule, preserving any
+ * other QHs already linked (control, bulk and async URBs). */
+static void ehci_async_insert(ehci_controller_t* c, ehci_qh_t* qh) {
+    uint64_t flags = spin_lock_irqsave(&c->async_lock);
+    qh->head = c->mem->async_qh.head;
+    dma_sync_for_device(&c->dma);
+    c->mem->async_qh.head = ehci_qh_link(c, qh);
+    dma_sync_for_device(&c->dma);
+    spin_unlock_irqrestore(&c->async_lock, flags);
+    ehci_doorbell_wait(c);
+}
+
+/* Unlink a QH from the asynchronous schedule without disturbing others. */
+static void ehci_async_unlink(ehci_controller_t* c, ehci_qh_t* qh) {
+    if (!c || !qh) return;
+    uint64_t flags = spin_lock_irqsave(&c->async_lock);
+    uint32_t target = ehci_phys(c, qh);
+    uint32_t base_phys = (uint32_t)c->dma.phys_addr;
+    volatile uint32_t* prev_link = &c->mem->async_qh.head;
+    for (int i = 0; i < 96; i++) {
+        uint32_t link = *prev_link;
+        if (link & 1u) break;
+        uint32_t addr = link & ~0x1Fu;
+        if (addr == target) {
+            *prev_link = qh->head;
+            break;
+        }
+        if (addr < base_phys) break;
+        uint32_t off = addr - base_phys;
+        if (off + sizeof(ehci_qh_t) > c->dma.size) break;
+        ehci_qh_t* node = (ehci_qh_t*)((uint8_t*)c->mem + off);
+        prev_link = &node->head;
+    }
+    dma_sync_for_device(&c->dma);
+    spin_unlock_irqrestore(&c->async_lock, flags);
+    ehci_doorbell_wait(c);
+}
+
 static int ehci_control(usb_hci_t* hci, usb_device_t* device,
                         const usb_setup_packet_t* setup, void* data,
                         int length, int direction) {
@@ -257,9 +316,7 @@ static int ehci_control(usb_hci_t* hci, usb_device_t* device,
     qh->next_qtd = ehci_phys(c, &c->mem->setup_qtd);
     qh->alt_qtd = 1;
     qh->token = 0;
-    qh->head = c->mem->async_qh.head;
-    c->mem->async_qh.head = ehci_qh_link(c, qh);
-    dma_sync_for_device(&c->dma);
+    ehci_async_insert(c, qh);
 
     int result = -1;
     bool halted = false;
@@ -291,9 +348,7 @@ static int ehci_control(usb_hci_t* hci, usb_device_t* device,
         usb_delay_ms(1);
     }
 
-    c->mem->async_qh.head = ehci_qh_link(c, &c->mem->async_qh);
-    dma_sync_for_device(&c->dma);
-    ehci_doorbell_wait(c);
+    ehci_async_unlink(c, qh);
 
     if (result != 0) {
         log_printf("[EHCI] control failed setup=0x%08x data=0x%08x status=0x%08x\n",
@@ -410,9 +465,7 @@ static int ehci_bulk(usb_hci_t* hci, usb_device_t* device,
                          false, false);
     qh->next_qtd = ehci_phys(c, &c->mem->bulk_qtd);
     qh->alt_qtd = 1;
-    qh->head = c->mem->async_qh.head;
-    c->mem->async_qh.head = ehci_qh_link(c, qh);
-    dma_sync_for_device(&c->dma);
+    ehci_async_insert(c, qh);
 
     int result = -1;
     for (int timeout = 0; timeout < 500; timeout++) {
@@ -424,9 +477,7 @@ static int ehci_bulk(usb_hci_t* hci, usb_device_t* device,
         }
         usb_delay_ms(1);
     }
-    c->mem->async_qh.head = ehci_qh_link(c, &c->mem->async_qh);
-    dma_sync_for_device(&c->dma);
-    ehci_doorbell_wait(c);
+    ehci_async_unlink(c, qh);
 
     if (result != 0) return -1;
     {
@@ -454,9 +505,116 @@ static int ehci_bulk(usb_hci_t* hci, usb_device_t* device,
     return length;
 }
 
+/* ------------------------------------------------------------------ */
+/* Asynchronous bulk URB support                                      */
+/* ------------------------------------------------------------------ */
+static ehci_async_urb_t* ehci_find_async_urb(ehci_controller_t* c,
+                                             usb_urb_t* urb) {
+    if (!c || !urb) return NULL;
+    for (int i = 0; i < EHCI_MAX_ASYNC_URBS; i++) {
+        if (c->mem->async_urbs[i].urb == urb) return &c->mem->async_urbs[i];
+    }
+    return NULL;
+}
+
+static int ehci_submit_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    ehci_controller_t* c = hci ? hci->priv : NULL;
+    if (!c || !urb || !urb->dev || !urb->endpoint || !urb->dma_phys ||
+        urb->length == 0 || urb->length > 20480) {
+        return -1;
+    }
+    if (urb->dev->speed != USB_SPEED_HIGH) return -1;
+    if (urb->dma_phys > 0xFFFFFFFFULL) return -1;
+    if (ehci_find_async_urb(c, urb)) return -1;
+    ehci_async_urb_t* slot = NULL;
+    for (int i = 0; i < EHCI_MAX_ASYNC_URBS; i++) {
+        if (!c->mem->async_urbs[i].urb) { slot = &c->mem->async_urbs[i]; break; }
+    }
+    if (!slot) return -1;
+    memset(&slot->qh, 0, sizeof(slot->qh));
+    memset(&slot->dummy, 0, sizeof(slot->dummy));
+    slot->dummy.next = 1;
+    slot->dummy.alt_next = 1;
+    uint8_t ep_num = urb->endpoint->number & 0x0F;
+    uint16_t max_pkt = urb->endpoint->max_packet ? urb->endpoint->max_packet : 64;
+    ehci_program_qh_caps(&slot->qh, urb->dev, ep_num, max_pkt, false, false);
+    ehci_qtd_init_phys(c, &slot->qtd,
+                       urb->direction == USB_DIR_IN ? EHCI_QTD_PID_IN
+                                                    : EHCI_QTD_PID_OUT,
+                       (uint32_t)urb->dma_phys, (int)urb->length,
+                       urb->endpoint->toggle != 0);
+    slot->qtd.next = ehci_phys(c, &slot->dummy);
+    slot->qh.next_qtd = ehci_phys(c, &slot->qtd);
+    slot->qh.alt_qtd = 1;
+    slot->qh.token = 0;
+    slot->urb = urb;
+    dma_sync_for_device(&c->dma);
+    ehci_async_insert(c, &slot->qh);
+    return 0;
+}
+
+static int ehci_poll_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    ehci_controller_t* c = hci ? hci->priv : NULL;
+    if (!c || !urb) return -1;
+    ehci_async_urb_t* slot = ehci_find_async_urb(c, urb);
+    if (!slot) return -1;
+    dma_sync_for_cpu(&c->dma);
+    uint32_t token = slot->qtd.token;
+    if (token & EHCI_QTD_ACTIVE) return 0;
+    int halted = (token & EHCI_QTD_HALTED) != 0;
+    ehci_async_unlink(c, &slot->qh);
+    int length = (int)urb->length;
+    if (halted) {
+        slot->urb = NULL;
+        memset(&slot->qh, 0, sizeof(slot->qh));
+        urb->status = -1;
+        urb->actual_length = 0;
+        return 1;
+    }
+    int remaining = (int)((token >> 16) & 0x7FFF);
+    int actual = length - remaining;
+    if (actual < 0) actual = 0;
+    if (actual > length) actual = length;
+    /* Data toggle advances once per packet.  A short/zero-length IN packet
+     * still toggles once, matching the EHCI DTC semantics. */
+    int mps = urb->endpoint->max_packet ? (int)urb->endpoint->max_packet : 64;
+    int packets;
+    if (urb->direction == USB_DIR_IN) {
+        packets = actual > 0 ? (actual + mps - 1) / mps : (length > 0 ? 1 : 0);
+    } else {
+        packets = (length + mps - 1) / mps;
+    }
+    if (packets & 1) urb->endpoint->toggle ^= 1;
+    urb->actual_length = (size_t)actual;
+    urb->status = 0;
+    slot->urb = NULL;
+    memset(&slot->qh, 0, sizeof(slot->qh));
+    return 1;
+}
+
+static int ehci_cancel_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    ehci_controller_t* c = hci ? hci->priv : NULL;
+    if (!c || !urb) return -1;
+    ehci_async_urb_t* slot = ehci_find_async_urb(c, urb);
+    if (!slot) return 0;
+    ehci_async_unlink(c, &slot->qh);
+    memset(&slot->qh, 0, sizeof(slot->qh));
+    memset(&slot->qtd, 0, sizeof(slot->qtd));
+    slot->urb = NULL;
+    return 0;
+}
+
 static void ehci_release(usb_hci_t* hci, usb_device_t* device) {
     ehci_controller_t* c = hci->priv;
     if (!c || !device) return;
+    for (int i = 0; i < EHCI_MAX_ASYNC_URBS; i++) {
+        ehci_async_urb_t* slot = &c->mem->async_urbs[i];
+        if (slot->urb && slot->urb->dev == device) {
+            ehci_async_unlink(c, &slot->qh);
+            memset(&slot->qh, 0, sizeof(slot->qh));
+            slot->urb = NULL;
+        }
+    }
     for (int i = 0; i < EHCI_MAX_INTR_SLOTS; i++) {
         if (c->mem->interrupts[i].used &&
             c->mem->interrupts[i].device == device) {
@@ -595,6 +753,7 @@ int ehci_probe(const pci_device_t* device) {
 
     ehci_controller_t* c = &g_ehci[g_ehci_count];
     memset(c, 0, sizeof(*c));
+    spin_lock_init(&c->async_lock);
     c->pci = device;
     c->mmio = usb_map_mmio(device->bar[bar].address, 0x1000);
     if (!c->mmio) return -1;
@@ -674,6 +833,9 @@ int ehci_probe(const pci_device_t* device) {
     c->hci.port_reset = ehci_port_reset;
     c->hci.device_release = ehci_release;
     c->hci.poll = ehci_poll;
+    c->hci.submit_urb = ehci_submit_urb;
+    c->hci.poll_urb = ehci_poll_urb;
+    c->hci.cancel_urb = ehci_cancel_urb;
     usb_register_hci(&c->hci);
     g_ehci_count++;
     ehci_poll(&c->hci);

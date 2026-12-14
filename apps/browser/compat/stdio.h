@@ -31,7 +31,7 @@ int    fseek(FILE* stream, long offset, int whence);
 long   ftell(FILE* stream);
 int    fflush(FILE* stream);
 int    fgetc(FILE* stream);
-int    fgets(char* s, int size, FILE* stream);
+char*  fgets(char* s, int size, FILE* stream);
 int    fputc(int c, FILE* stream);
 int    fputs(const char* s, FILE* stream);
 int    putchar(int c);

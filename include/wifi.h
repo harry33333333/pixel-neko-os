@@ -71,6 +71,8 @@ typedef struct wifi_dev {
     int (*hw_scan)(struct wifi_dev* dev);
     int (*hw_connect)(struct wifi_dev* dev, const uint8_t* ssid, uint8_t ssid_len);
     int (*hw_set_key)(struct wifi_dev* dev, const uint8_t* key, size_t key_len);
+    /* Optional descriptive name used for netif->driver ("rtl8187l", ...). */
+    char        driver[16];
 } wifi_dev_t;
 
 typedef struct {
@@ -142,5 +144,8 @@ int  rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
 int  rsn_ccmp_encrypt(const uint8_t key[16], const uint8_t* aad, size_t aad_len,
                       const uint8_t* data, size_t data_len, uint64_t pn,
                       uint8_t* out, size_t cap);
+
+/* Optional notification used by FullMAC drivers when a firmware scan ends. */
+void ieee80211_scan_complete(wifi_dev_t* dev);
 
 #endif

@@ -10,24 +10,67 @@
 #include <pxe/sys.h>
 
 int bsys_system_drive(void) {
+    char drives[4];
+    int n = bsys_drive_candidates(drives, 4);
+    return n > 0 ? (int)(unsigned char)drives[0] : 'C';
+}
+
+int bsys_drive_candidates(char* out, int max) {
+    if (!out || max <= 0) return 0;
     pxe_basic_sysinfo_t si;
     memset(&si, 0, sizeof(si));
+    int count = 0;
     if (pxe_sys_get_basic_info(&si) == 0) {
-        char d = si.system_drive;
-        if (d >= 'a' && d <= 'z') d = (char)(d - 'a' + 'A');
-        if (d >= 'A' && d <= 'Z') return d;
+        char cands[2];
+        cands[0] = si.system_drive;
+        cands[1] = si.cdrom_drive;
+        for (int i = 0; i < 2; i++) {
+            char d = cands[i];
+            if (d >= 'a' && d <= 'z') d = (char)(d - 'a' + 'A');
+            if (d < 'A' || d > 'Z') continue;
+            int dup = 0;
+            for (int j = 0; j < count; j++) if (out[j] == d) dup = 1;
+            if (!dup && count < max) out[count++] = d;
+        }
     }
-    return 'C';
+    if (count == 0 && max > 0) out[count++] = 'C';
+    return count;
 }
 
 int bsys_system_path(char* out, size_t cap, const char* rel) {
+    return bsys_system_path_on((char)bsys_system_drive(), out, cap, rel);
+}
+
+int bsys_system_path_on(char drive, char* out, size_t cap, const char* rel) {
     if (!out || cap < 8 || !rel) return -1;
     while (*rel == '\\' || *rel == '/') rel++;
-    int n = snprintf(out, cap, "%c:\\%s", (char)bsys_system_drive(), rel);
+    int n = snprintf(out, cap, "%c:\\%s", drive, rel);
     if (n <= 0 || (size_t)n >= cap) {
         out[0] = '\0';
         return -1;
     }
+    return 0;
+}
+
+int bsys_find_system_file(const char* rel, char* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    char drives[4];
+    int n = bsys_drive_candidates(drives, 4);
+    char first[300];
+    first[0] = '\0';
+    for (int i = 0; i < n; i++) {
+        char path[300];
+        if (bsys_system_path_on(drives[i], path, sizeof(path), rel) != 0) continue;
+        if (first[0] == '\0') {
+            memcpy(first, path, sizeof(first));
+        }
+        if (bsys_exists(path)) {
+            snprintf(out, cap, "%s", path);
+            return 1;
+        }
+    }
+    if (first[0]) snprintf(out, cap, "%s", first);
     return 0;
 }
 

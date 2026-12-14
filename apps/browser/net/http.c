@@ -1,0 +1,1773 @@
+/*
+ * HTTP/1.1 client for Neko Browse v2.
+ *
+ * Features: URL parsing/resolution, GET/POST, keep-alive connection pool,
+ * redirects, chunked + Content-Length + close-delimited bodies, streaming
+ * decode of gzip/deflate (miniz) and br (vendored Brotli), kernel proxy
+ * configuration (HTTP proxy absolute-form / CONNECT, SOCKS5), CookieJar,
+ * streaming + buffered body delivery and progress/cancel callbacks.
+ */
+#include "http.h"
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <pxe/sys.h>
+#include <pxe/thread.h>
+
+#include "cookie.h"
+#include "netutil.h"
+#include "proxy.h"
+#include "tls.h"
+
+#include "miniz.h"
+#include <brotli/decode.h>
+
+/* =========================================================================
+ * Small helpers
+ * ========================================================================= */
+
+static const char* default_err_text(int rc) {
+    switch (rc) {
+        case BNET_ERR_INVALID: return "invalid URL or request";
+        case BNET_ERR_NOMEM: return "out of memory";
+        case BNET_ERR_DNS: return "DNS lookup failed";
+        case BNET_ERR_CONNECT: return "connection failed";
+        case BNET_ERR_TIMEOUT: return "request timed out";
+        case BNET_ERR_TLS: return "TLS error";
+        case BNET_ERR_CERT: return "certificate verification failed";
+        case BNET_ERR_PROXY: return "proxy negotiation failed";
+        case BNET_ERR_HTTP: return "malformed HTTP response";
+        case BNET_ERR_TOO_LARGE: return "response body too large";
+        case BNET_ERR_DECODE: return "content decoding failed";
+        case BNET_ERR_ABORTED: return "request aborted";
+        case BNET_ERR_IO: return "connection I/O error";
+        case BNET_ERR_UNSUPPORTED: return "unsupported feature";
+        default: return "network error";
+    }
+}
+
+static int http_fail(bnet_request_t* req, int code, const char* msg) {
+    if (req) {
+        bnet_copy_error(req->error, sizeof(req->error), msg ? msg : default_err_text(code));
+    }
+    return code;
+}
+
+void bnet_free(void* ptr) { free(ptr); }
+
+void bnet_request_init(bnet_request_t* req) {
+    if (!req) return;
+    memset(req, 0, sizeof(*req));
+    req->method = BNET_METHOD_GET;
+    req->follow_redirects = 1;
+    req->max_redirects = BNET_DEFAULT_MAX_REDIRECTS;
+    req->timeout_ms = BNET_DEFAULT_TIMEOUT_MS;
+    req->content_length = -1;
+}
+
+const char* bnet_strerror(int rc) {
+    switch (rc) {
+        case BNET_OK: return "ok";
+        case BNET_ERR_INVALID: return "invalid URL or arguments";
+        case BNET_ERR_NOMEM: return "out of memory";
+        case BNET_ERR_DNS: return "DNS resolution failed";
+        case BNET_ERR_CONNECT: return "TCP connection failed";
+        case BNET_ERR_TIMEOUT: return "timeout";
+        case BNET_ERR_TLS: return "TLS handshake or record error";
+        case BNET_ERR_CERT: return "certificate verification failed";
+        case BNET_ERR_PROXY: return "proxy negotiation failed";
+        case BNET_ERR_HTTP: return "malformed HTTP response";
+        case BNET_ERR_TOO_LARGE: return "response body exceeds size cap";
+        case BNET_ERR_DECODE: return "content decoding failed";
+        case BNET_ERR_ABORTED: return "aborted";
+        case BNET_ERR_IO: return "socket I/O error";
+        case BNET_ERR_UNSUPPORTED: return "unsupported URL scheme or encoding";
+        default: return "unknown network error";
+    }
+}
+
+static int deadline_remaining(uint64_t deadline) {
+    uint64_t now = bnet_now_ms();
+    if (now >= deadline) return 0;
+    uint64_t rem = deadline - now;
+    return rem > 0x7fffffffu ? 0x7fffffff : (int)rem;
+}
+
+/* =========================================================================
+ * URL parsing / resolution
+ * ========================================================================= */
+
+int bnet_parse_ipv4(const char* s, uint32_t* out_ip) {
+    if (!s || !out_ip) return 0;
+    uint32_t parts[4];
+    int idx = 0, digits = 0;
+    uint32_t val = 0;
+    for (const char* p = s; ; p++) {
+        if (*p >= '0' && *p <= '9') {
+            val = val * 10u + (uint32_t)(*p - '0');
+            if (val > 255u) return 0;
+            digits++;
+        } else if (*p == '.' || *p == '\0') {
+            if (digits == 0 || idx >= 4) return 0;
+            parts[idx++] = val;
+            val = 0;
+            digits = 0;
+            if (*p == '\0') break;
+        } else {
+            return 0;
+        }
+    }
+    if (idx != 4) return 0;
+    *out_ip = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return 1;
+}
+
+static int path_normalize(const char* in, char* out, size_t cap) {
+    if (cap < 2) return -1;
+    size_t o = 0;
+    out[o++] = '/';
+    const char* p = in;
+    while (*p == '/') p++;
+    while (*p) {
+        const char* seg = p;
+        while (*p && *p != '/') p++;
+        size_t sl = (size_t)(p - seg);
+        const char* q = p;
+        while (*q == '/') q++;
+        int trailing_slash = (*p == '/') && (*q == '\0');
+        if (sl == 1 && seg[0] == '.') {
+            if (!*q) trailing_slash = 1;
+        } else if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (o > 1) {
+                if (out[o - 1] == '/') o--;
+                while (o > 1 && out[o - 1] != '/') o--;
+            }
+            if (!*q) trailing_slash = 1;
+        } else if (sl > 0) {
+            if (out[o - 1] != '/') {
+                if (o + 1 >= cap) return -1;
+                out[o++] = '/';
+            }
+            if (o + sl >= cap) return -1;
+            memcpy(out + o, seg, sl);
+            o += sl;
+        }
+        p = q;
+        if (!*p) {
+            if (trailing_slash && out[o - 1] != '/') {
+                if (o + 1 >= cap) return -1;
+                out[o++] = '/';
+            }
+            break;
+        }
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+int bnet_url_parse(const char* url, bnet_url_t* out) {
+    if (!url || !out) return BNET_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    while (*url == ' ' || *url == '\t' || *url == '\r' || *url == '\n') url++;
+    const char* p = url;
+    const char* colon = NULL;
+    for (const char* q = p; *q; q++) {
+        if (*q == ':') { colon = q; break; }
+        if (*q == '/' || *q == '?' || *q == '#') break;
+    }
+    if (!colon) return BNET_ERR_INVALID;
+    size_t sl = (size_t)(colon - p);
+    if (sl == 4 && strncasecmp(p, "http", 4) == 0) {
+        out->https = 0;
+        out->port = 80;
+        memcpy(out->scheme, "http", 5);
+    } else if (sl == 5 && strncasecmp(p, "https", 5) == 0) {
+        out->https = 1;
+        out->port = 443;
+        memcpy(out->scheme, "https", 6);
+    } else {
+        return BNET_ERR_UNSUPPORTED;
+    }
+    p = colon + 1;
+    if (p[0] != '/' || p[1] != '/') return BNET_ERR_INVALID;
+    p += 2;
+    const char* auth_end = p;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+    if (auth_end == p) return BNET_ERR_INVALID;
+    const char* host_start = p;
+    for (const char* q = p; q < auth_end; q++) {
+        if (*q == '@') host_start = q + 1;
+    }
+    if (host_start >= auth_end) return BNET_ERR_INVALID;
+    if (*host_start == '[') return BNET_ERR_UNSUPPORTED; /* IPv6 unsupported by the IPv4 stack */
+    const char* host_end = auth_end;
+    const char* port_colon = NULL;
+    for (const char* q = host_start; q < auth_end; q++) {
+        if (*q == ':') port_colon = q;
+    }
+    if (port_colon) {
+        host_end = port_colon;
+        if (port_colon + 1 >= auth_end) return BNET_ERR_INVALID;
+        unsigned port = 0;
+        for (const char* q = port_colon + 1; q < auth_end; q++) {
+            if (*q < '0' || *q > '9') return BNET_ERR_INVALID;
+            port = port * 10u + (unsigned)(*q - '0');
+            if (port > 65535u) return BNET_ERR_INVALID;
+        }
+        if (port == 0) return BNET_ERR_INVALID;
+        out->port = (uint16_t)port;
+    }
+    size_t hl = (size_t)(host_end - host_start);
+    if (hl == 0 || hl >= sizeof(out->host)) return BNET_ERR_INVALID;
+    for (size_t i = 0; i < hl; i++) {
+        unsigned char c = (unsigned char)host_start[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'))
+            return BNET_ERR_INVALID;
+        out->host[i] = (char)c;
+    }
+    out->host[hl] = '\0';
+    while (hl > 0 && out->host[hl - 1] == '.') out->host[--hl] = '\0';
+    if (hl == 0) return BNET_ERR_INVALID;
+
+    const char* path = auth_end;
+    const char* path_end = path;
+    while (*path_end && *path_end != '#') path_end++;
+    if (path == path_end) {
+        out->path[0] = '/';
+        out->path[1] = '\0';
+        return BNET_OK;
+    }
+    char raw[BNET_MAX_URL];
+    size_t pl = (size_t)(path_end - path);
+    if (*path == '?') {
+        if (1 + pl >= sizeof(raw)) return BNET_ERR_INVALID;
+        raw[0] = '/';
+        memcpy(raw + 1, path, pl);
+        raw[1 + pl] = '\0';
+    } else {
+        if (pl >= sizeof(raw)) return BNET_ERR_INVALID;
+        memcpy(raw, path, pl);
+        raw[pl] = '\0';
+    }
+    for (const char* q = raw; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c <= 0x20 || c == 0x7f) return BNET_ERR_INVALID;
+    }
+    char* qm = strchr(raw, '?');
+    size_t path_part_len = qm ? (size_t)(qm - raw) : strlen(raw);
+    if (path_part_len >= BNET_MAX_URL) return BNET_ERR_INVALID;
+    char pathpart[BNET_MAX_URL];
+    memcpy(pathpart, raw, path_part_len);
+    pathpart[path_part_len] = '\0';
+    char norm[BNET_MAX_URL];
+    if (path_normalize(pathpart, norm, sizeof(norm)) != 0) return BNET_ERR_INVALID;
+    int n = snprintf(out->path, sizeof(out->path), "%s%s", norm, qm ? qm : "");
+    if (n <= 0 || (size_t)n >= sizeof(out->path)) return BNET_ERR_INVALID;
+    return BNET_OK;
+}
+
+static int url_serialize(const bnet_url_t* u, char* out, size_t cap) {
+    int default_port = u->https ? 443 : 80;
+    int n;
+    if (u->port != default_port)
+        n = snprintf(out, cap, "%s://%s:%u%s", u->scheme, u->host,
+                     (unsigned)u->port, u->path);
+    else
+        n = snprintf(out, cap, "%s://%s%s", u->scheme, u->host, u->path);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int scheme_like(const char* s) {
+    if (!s || !isalpha((unsigned char)s[0])) return 0;
+    for (const char* p = s + 1; *p; p++) {
+        if (*p == ':') return 1;
+        if (!(isalnum((unsigned char)*p) || *p == '+' || *p == '-' || *p == '.'))
+            return 0;
+    }
+    return 0;
+}
+
+int bnet_resolve_url(const char* base, const char* ref, char* out, size_t out_cap) {
+    if (!base || !ref || !out || out_cap == 0) return BNET_ERR_INVALID;
+    while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n') ref++;
+    char joined[BNET_MAX_URL + 512];
+    if (ref[0] == '/' && ref[1] == '/') {
+        bnet_url_t b;
+        int rc = bnet_url_parse(base, &b);
+        if (rc != BNET_OK) return rc;
+        snprintf(joined, sizeof(joined), "%s:%s", b.scheme, ref);
+    } else if (scheme_like(ref)) {
+        int n = snprintf(joined, sizeof(joined), "%s", ref);
+        if (n <= 0 || (size_t)n >= sizeof(joined)) return BNET_ERR_INVALID;
+    } else {
+        bnet_url_t b;
+        int rc = bnet_url_parse(base, &b);
+        if (rc != BNET_OK) return rc;
+        char rb[BNET_MAX_URL];
+        size_t rl = 0;
+        for (const char* p = ref; *p && *p != '#'; p++) {
+            if (rl + 1 >= sizeof(rb)) return BNET_ERR_INVALID;
+            rb[rl++] = *p;
+        }
+        rb[rl] = '\0';
+        char origin[300];
+        int default_port = b.https ? 443 : 80;
+        if (b.port != default_port)
+            snprintf(origin, sizeof(origin), "%s://%s:%u", b.scheme, b.host, (unsigned)b.port);
+        else
+            snprintf(origin, sizeof(origin), "%s://%s", b.scheme, b.host);
+        if (rb[0] == '\0') {
+            snprintf(joined, sizeof(joined), "%s%s", origin, b.path);
+        } else if (rb[0] == '/') {
+            snprintf(joined, sizeof(joined), "%s%s", origin, rb);
+        } else if (rb[0] == '?') {
+            char bp[BNET_MAX_URL];
+            snprintf(bp, sizeof(bp), "%s", b.path);
+            char* q = strchr(bp, '?');
+            if (q) *q = '\0';
+            snprintf(joined, sizeof(joined), "%s%s%s", origin, bp, rb);
+        } else {
+            char bp[BNET_MAX_URL];
+            snprintf(bp, sizeof(bp), "%s", b.path);
+            char* q = strchr(bp, '?');
+            if (q) *q = '\0';
+            char* last = strrchr(bp, '/');
+            if (last) last[1] = '\0';
+            else snprintf(bp, sizeof(bp), "/");
+            snprintf(joined, sizeof(joined), "%s%s%s", origin, bp, rb);
+        }
+    }
+    bnet_url_t u;
+    int rc = bnet_url_parse(joined, &u);
+    if (rc != BNET_OK) return rc;
+    if (url_serialize(&u, out, out_cap) != 0) return BNET_ERR_INVALID;
+    return BNET_OK;
+}
+
+/* =========================================================================
+ * String builder
+ * ========================================================================= */
+
+typedef struct {
+    char* p;
+    size_t len;
+    size_t cap;
+    int oom;
+} sb_t;
+
+static int sb_reserve(sb_t* sb, size_t extra) {
+    if (sb->oom) return -1;
+    if (extra > (size_t)-1 - sb->len - 1) { sb->oom = 1; return -1; }
+    size_t need = sb->len + extra + 1;
+    if (need <= sb->cap) return 0;
+    size_t cap = sb->cap ? sb->cap : 512;
+    while (cap < need) {
+        if (cap > (1u << 20)) { sb->oom = 1; return -1; }
+        cap *= 2;
+    }
+    char* np = (char*)realloc(sb->p, cap);
+    if (!np) { sb->oom = 1; return -1; }
+    sb->p = np;
+    sb->cap = cap;
+    return 0;
+}
+
+static void sb_append_n(sb_t* sb, const char* s, size_t n) {
+    if (sb_reserve(sb, n) != 0) return;
+    if (n) memcpy(sb->p + sb->len, s, n);
+    sb->len += n;
+    sb->p[sb->len] = '\0';
+}
+
+static void sb_append(sb_t* sb, const char* s) {
+    sb_append_n(sb, s, strlen(s));
+}
+
+static void sb_printf(sb_t* sb, const char* fmt, ...) {
+    char tmp[768];
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if ((size_t)n < sizeof(tmp)) {
+            sb_append_n(sb, tmp, (size_t)n);
+        } else {
+            char* big = (char*)malloc((size_t)n + 1u);
+            if (!big) {
+                sb->oom = 1;
+            } else {
+                int m = vsnprintf(big, (size_t)n + 1u, fmt, ap2);
+                if (m > 0) sb_append_n(sb, big, (size_t)m);
+                free(big);
+            }
+        }
+    }
+    va_end(ap2);
+}
+
+/* =========================================================================
+ * Connection stream abstraction
+ * ========================================================================= */
+
+typedef struct {
+    int fd;
+    bnet_tls_t* tls;
+    int is_tls;
+} net_stream_t;
+
+static void stream_close(net_stream_t* s) {
+    if (!s) return;
+    if (s->tls) {
+        bnet_tls_close(s->tls);
+        s->tls = NULL;
+        s->fd = -1;
+    } else if (s->fd >= 0) {
+        pxe_sock_close(s->fd);
+        s->fd = -1;
+    }
+    s->is_tls = 0;
+}
+
+static int stream_write(net_stream_t* s, const void* data, size_t len, uint64_t deadline,
+                        bnet_request_t* req) {
+    if (len == 0) return BNET_OK;
+    if (bnet_is_canceled(req->is_canceled, req->cancel_user)) return BNET_ERR_ABORTED;
+    if (s->is_tls && s->tls) {
+        int rem = deadline_remaining(deadline);
+        if (rem <= 0) return BNET_ERR_TIMEOUT;
+        bnet_tls_set_cancel(s->tls, req->is_canceled, req->cancel_user);
+        int rc = bnet_tls_write(s->tls, data, len, rem);
+        if (rc == (int)len) return BNET_OK;
+        if (rc == BNET_TLS_ERR_TIMEOUT) return BNET_ERR_TIMEOUT;
+        if (rc == BNET_TLS_ERR_ABORTED) return BNET_ERR_ABORTED;
+        return BNET_ERR_IO;
+    }
+    int rc = bnet_fd_write_all(s->fd, data, len, deadline, req->is_canceled, req->cancel_user);
+    if (rc == 0) return BNET_OK;
+    if (rc == -1) return BNET_ERR_TIMEOUT;
+    if (rc == -2) return BNET_ERR_ABORTED;
+    return BNET_ERR_IO;
+}
+
+/* Returns >0 bytes read, 0 EOF, or negative BNET_ERR_*. */
+static int stream_read(net_stream_t* s, void* buf, size_t cap, uint64_t deadline,
+                       bnet_request_t* req) {
+    if (cap == 0) return 0;
+    if (bnet_is_canceled(req->is_canceled, req->cancel_user)) return BNET_ERR_ABORTED;
+    if (s->is_tls && s->tls) {
+        int rem = deadline_remaining(deadline);
+        if (rem <= 0) return BNET_ERR_TIMEOUT;
+        bnet_tls_set_cancel(s->tls, req->is_canceled, req->cancel_user);
+        int rc = bnet_tls_read(s->tls, buf, cap, rem);
+        if (rc >= 0) return rc;
+        if (rc == BNET_TLS_ERR_TIMEOUT) return BNET_ERR_TIMEOUT;
+        if (rc == BNET_TLS_ERR_ABORTED) return BNET_ERR_ABORTED;
+        return BNET_ERR_IO;
+    }
+    int rc = bnet_fd_read_some(s->fd, buf, cap, deadline, req->is_canceled, req->cancel_user);
+    if (rc > 0) return rc;
+    if (rc == 0) return 0;
+    if (rc == -1) return BNET_ERR_TIMEOUT;
+    if (rc == -2) return BNET_ERR_ABORTED;
+    return BNET_ERR_IO;
+}
+
+static int http_connect(const bnet_url_t* u, const bnet_proxy_t* proxy, bnet_request_t* req,
+                        uint64_t deadline, net_stream_t* out, char* err, size_t errcap) {
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+    int fd = -1;
+    if (proxy->type == BNET_PROXY_HTTP && !u->https) {
+        fd = bnet_tcp_connect(proxy->host, proxy->port, deadline, req->is_canceled,
+                              req->cancel_user, err, errcap);
+        if (fd < 0) return fd;
+        out->fd = fd;
+        out->is_tls = 0;
+        return BNET_OK;
+    }
+    if (proxy->type == BNET_PROXY_HTTP) {
+        fd = bnet_proxy_http_tunnel_open(proxy, u->host, u->port, deadline, req->is_canceled,
+                                         req->cancel_user, err, errcap);
+    } else if (proxy->type == BNET_PROXY_SOCKS5) {
+        fd = bnet_proxy_socks5_open(proxy, u->host, u->port, deadline, req->is_canceled,
+                                    req->cancel_user, err, errcap);
+    } else {
+        fd = bnet_tcp_connect(u->host, u->port, deadline, req->is_canceled, req->cancel_user,
+                              err, errcap);
+    }
+    if (fd < 0) return fd;
+    if (!u->https) {
+        out->fd = fd;
+        out->is_tls = 0;
+        return BNET_OK;
+    }
+    int rem = deadline_remaining(deadline);
+    if (rem <= 0) {
+        pxe_sock_close(fd);
+        bnet_copy_error(err, errcap, "TLS handshake timed out");
+        return BNET_ERR_TIMEOUT;
+    }
+    bnet_tls_error_t terr;
+    memset(&terr, 0, sizeof(terr));
+    unsigned tflags = req->allow_insecure ? BNET_TLS_ALLOW_INVALID_CERT : 0u;
+    bnet_tls_t* tls = bnet_tls_wrap(fd, u->host, rem, tflags, &terr);
+    if (!tls) {
+        if (terr.code == BNET_TLS_ERR_CERT || terr.code == BNET_TLS_ERR_NO_ROOTS) {
+            req->cert_warning = 1;
+            bnet_copy_error(req->cert_warning_text, sizeof(req->cert_warning_text),
+                            terr.message[0] ? terr.message : "certificate verification failed");
+            if (err && errcap)
+                snprintf(err, errcap, "certificate verification failed: %s", req->cert_warning_text);
+            return BNET_ERR_CERT;
+        }
+        if (terr.code == BNET_TLS_ERR_TIMEOUT) {
+            bnet_copy_error(err, errcap, "TLS handshake timed out");
+            return BNET_ERR_TIMEOUT;
+        }
+        if (terr.code == BNET_TLS_ERR_NOMEM) {
+            bnet_copy_error(err, errcap, "out of memory during TLS handshake");
+            return BNET_ERR_NOMEM;
+        }
+        if (err && errcap)
+            snprintf(err, errcap, "TLS handshake failed: %s",
+                     terr.message[0] ? terr.message : "unknown error");
+        return BNET_ERR_TLS;
+    }
+    if (terr.cert_warning) {
+        req->cert_warning = 1;
+        bnet_copy_error(req->cert_warning_text, sizeof(req->cert_warning_text),
+                        terr.message[0] ? terr.message : "certificate not verified");
+    }
+    out->tls = tls;
+    out->fd = bnet_tls_fd(tls);
+    out->is_tls = 1;
+    return BNET_OK;
+}
+
+/* =========================================================================
+ * Keep-alive connection pool
+ * ========================================================================= */
+
+#define HTTP_POOL_SLOTS 4
+#define HTTP_POOL_IDLE_MS 30000
+
+typedef struct {
+    char key[420];
+    net_stream_t stream;
+    uint64_t idle_since;
+} http_pool_slot_t;
+
+static http_pool_slot_t g_http_pool[HTTP_POOL_SLOTS];
+static pxe_mutex_t g_http_pool_lock = PXE_MUTEX_INIT;
+
+static void http_make_pool_key(const bnet_url_t* u, const bnet_proxy_t* proxy,
+                               char* out, size_t cap) {
+    snprintf(out, cap, "%s|%u|%d|%d|%s|%u", u->host, (unsigned)u->port,
+             u->https ? 1 : 0, proxy->type, proxy->host, (unsigned)proxy->port);
+}
+
+static int pool_get(const char* key, net_stream_t* out) {
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+    int found = 0;
+    pxe_mutex_lock(&g_http_pool_lock);
+    uint64_t now = bnet_now_ms();
+    for (int i = 0; i < HTTP_POOL_SLOTS; i++) {
+        if (g_http_pool[i].key[0] == '\0') continue;
+        if (now - g_http_pool[i].idle_since > HTTP_POOL_IDLE_MS) {
+            stream_close(&g_http_pool[i].stream);
+            g_http_pool[i].key[0] = '\0';
+            continue;
+        }
+        if (strcmp(g_http_pool[i].key, key) == 0) {
+            *out = g_http_pool[i].stream;
+            g_http_pool[i].key[0] = '\0';
+            found = 1;
+            break;
+        }
+    }
+    pxe_mutex_unlock(&g_http_pool_lock);
+    return found;
+}
+
+static void pool_put(const char* key, net_stream_t* stream) {
+    pxe_mutex_lock(&g_http_pool_lock);
+    int slot = -1;
+    for (int i = 0; i < HTTP_POOL_SLOTS; i++) {
+        if (g_http_pool[i].key[0] == '\0') {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < HTTP_POOL_SLOTS; i++) {
+            if (g_http_pool[i].idle_since < g_http_pool[slot].idle_since) slot = i;
+        }
+        stream_close(&g_http_pool[slot].stream);
+    }
+    snprintf(g_http_pool[slot].key, sizeof(g_http_pool[slot].key), "%s", key);
+    g_http_pool[slot].stream = *stream;
+    g_http_pool[slot].idle_since = bnet_now_ms();
+    stream->fd = -1;
+    stream->tls = NULL;
+    stream->is_tls = 0;
+    pxe_mutex_unlock(&g_http_pool_lock);
+}
+
+/* =========================================================================
+ * HTTP reader + headers
+ * ========================================================================= */
+
+typedef struct {
+    net_stream_t* s;
+    bnet_request_t* req;
+    uint64_t deadline;
+    size_t pos;
+    size_t len;
+    int eof;
+    uint8_t buf[8192];
+} http_reader_t;
+
+/* Returns 1 when data is available, 0 on EOF, negative BNET_ERR_* on error. */
+static int reader_more(http_reader_t* r) {
+    if (r->pos < r->len) return 1;
+    r->pos = 0;
+    r->len = 0;
+    if (r->eof) return 0;
+    int rc = stream_read(r->s, r->buf, sizeof(r->buf), r->deadline, r->req);
+    if (rc > 0) {
+        r->len = (size_t)rc;
+        return 1;
+    }
+    if (rc == 0) {
+        r->eof = 1;
+        return 0;
+    }
+    return rc;
+}
+
+static int reader_getc(http_reader_t* r, uint8_t* out) {
+    if (r->pos >= r->len) {
+        int m = reader_more(r);
+        if (m <= 0) return m;
+    }
+    *out = r->buf[r->pos++];
+    return 1;
+}
+
+/* Returns bytes read (1..n), 0 on EOF, negative BNET_ERR_*. */
+static int reader_read(http_reader_t* r, void* dst, size_t n) {
+    uint8_t* d = (uint8_t*)dst;
+    size_t got = 0;
+    while (got < n) {
+        if (r->pos >= r->len) {
+            int m = reader_more(r);
+            if (m <= 0) return got > 0 ? (int)got : m;
+        }
+        size_t avail = r->len - r->pos;
+        size_t take = n - got < avail ? n - got : avail;
+        memcpy(d + got, r->buf + r->pos, take);
+        r->pos += take;
+        got += take;
+    }
+    return (int)got;
+}
+
+/* Reads a CRLF/LF terminated line (without the terminator) for chunk sizes
+ * and trailers. Returns length >= 0, or negative BNET_ERR_* (BNET_ERR_HTTP on
+ * EOF / oversized line). */
+static int reader_getline(http_reader_t* r, char* line, size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        uint8_t c = 0;
+        int rc = reader_getc(r, &c);
+        if (rc <= 0) return rc < 0 ? rc : BNET_ERR_HTTP;
+        if (c == '\n') break;
+        if (n + 1 >= cap) return BNET_ERR_HTTP;
+        line[n++] = (char)c;
+    }
+    if (n > 0 && line[n - 1] == '\r') n--;
+    line[n] = '\0';
+    return (int)n;
+}
+
+static int header_has_token(const char* val, const char* token) {
+    size_t tl = strlen(token);
+    const char* p = val;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char* s = p;
+        while (*p && *p != ',') p++;
+        size_t n = (size_t)(p - s);
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+        if (n == tl && strncasecmp(s, token, tl) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 0 = identity, 1 = gzip, 2 = deflate, 3 = br, -1 = unsupported/complex. */
+static int parse_content_encoding(const char* val) {
+    int kind = 0, count = 0;
+    const char* p = val;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char* s = p;
+        while (*p && *p != ',') p++;
+        size_t n = (size_t)(p - s);
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+        if (n == 0) continue;
+        if (n == 8 && strncasecmp(s, "identity", 8) == 0) continue;
+        int k;
+        if (n == 4 && strncasecmp(s, "gzip", 4) == 0) k = 1;
+        else if (n == 6 && strncasecmp(s, "x-gzip", 6) == 0) k = 1;
+        else if (n == 7 && strncasecmp(s, "deflate", 7) == 0) k = 2;
+        else if (n == 2 && strncasecmp(s, "br", 2) == 0) k = 3;
+        else return -1;
+        count++;
+        if (count > 1) return -1;
+        kind = k;
+    }
+    return kind;
+}
+
+typedef struct {
+    int status;
+    int http11;
+    int64_t content_length; /* -1 = absent */
+    int chunked;
+    int conn_close;
+    int conn_keepalive;
+    int encoding;           /* 0 identity, 1 gzip, 2 deflate, 3 br, -1 unsupported */
+    char location[BNET_MAX_URL];
+    int has_location;
+    char content_type[128];
+} http_headers_t;
+
+static int http_parse_header_block(char* buf, size_t len, const char* url,
+                                   bnet_cookiejar_t* jar, http_headers_t* h) {
+    memset(h, 0, sizeof(*h));
+    h->content_length = -1;
+    h->encoding = 0;
+    char* p = buf;
+    char* end = buf + len;
+    char* line = p;
+    char* nl = (char*)memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return BNET_ERR_HTTP;
+    *nl = '\0';
+    p = nl + 1;
+    size_t ll = strlen(line);
+    if (ll > 0 && line[ll - 1] == '\r') line[ll - 1] = '\0';
+    if (strncmp(line, "HTTP/", 5) != 0) return BNET_ERR_HTTP;
+    char* sp = strchr(line, ' ');
+    if (!sp) return BNET_ERR_HTTP;
+    int status = atoi(sp + 1);
+    if (status < 100 || status > 599) return BNET_ERR_HTTP;
+    h->status = status;
+    h->http11 = !(line[5] == '1' && line[6] == '.' && line[7] == '0');
+    while (p < end) {
+        line = p;
+        nl = (char*)memchr(p, '\n', (size_t)(end - p));
+        if (nl) {
+            *nl = '\0';
+            p = nl + 1;
+        } else {
+            p = end;
+        }
+        ll = strlen(line);
+        if (ll > 0 && line[ll - 1] == '\r') line[--ll] = '\0';
+        if (ll == 0) break;
+        if (line[0] == ' ' || line[0] == '\t') continue; /* obs-fold */
+        char* colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char* name = line;
+        char* val = colon + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        size_t vl = strlen(val);
+        while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = '\0';
+        if (strcasecmp(name, "Content-Length") == 0) {
+            char* ep = NULL;
+            long long cl = strtoll(val, &ep, 10);
+            if (!ep || ep == val || cl < 0) return BNET_ERR_HTTP;
+            while (*ep == ' ' || *ep == '\t') ep++;
+            if (*ep != '\0') return BNET_ERR_HTTP;
+            if (h->content_length >= 0 && h->content_length != (int64_t)cl) return BNET_ERR_HTTP;
+            h->content_length = (int64_t)cl;
+        } else if (strcasecmp(name, "Transfer-Encoding") == 0) {
+            if (header_has_token(val, "chunked")) h->chunked = 1;
+        } else if (strcasecmp(name, "Connection") == 0) {
+            if (header_has_token(val, "close")) h->conn_close = 1;
+            if (header_has_token(val, "keep-alive")) h->conn_keepalive = 1;
+        } else if (strcasecmp(name, "Content-Type") == 0) {
+            snprintf(h->content_type, sizeof(h->content_type), "%s", val);
+        } else if (strcasecmp(name, "Location") == 0) {
+            if (strlen(val) < sizeof(h->location)) {
+                snprintf(h->location, sizeof(h->location), "%s", val);
+                h->has_location = 1;
+            }
+        } else if (strcasecmp(name, "Set-Cookie") == 0) {
+            if (jar) (void)bnet_cookie_store_header(jar, url, val);
+        } else if (strcasecmp(name, "Content-Encoding") == 0) {
+            int enc = parse_content_encoding(val);
+            h->encoding = enc;
+        }
+    }
+    return BNET_OK;
+}
+
+/* Reads one header block (up to and including the empty line) byte-wise so
+ * body bytes stay buffered in the reader. Returns BNET_OK; *empty_eof is set
+ * when EOF was seen before any byte of the response. */
+static int http_read_header_block(http_reader_t* r, char** pbuf, size_t* pcap,
+                                  size_t* out_len, int* empty_eof) {
+    *empty_eof = 0;
+    *out_len = 0;
+    if (!*pbuf) {
+        *pbuf = (char*)malloc(2048);
+        if (!*pbuf) return BNET_ERR_NOMEM;
+        *pcap = 2048;
+    }
+    size_t len = 0;
+    for (;;) {
+        if (len + 1 >= *pcap) {
+            if (*pcap >= 65536u) return BNET_ERR_HTTP;
+            size_t ncap = *pcap * 2;
+            char* nb = (char*)realloc(*pbuf, ncap);
+            if (!nb) return BNET_ERR_NOMEM;
+            *pbuf = nb;
+            *pcap = ncap;
+        }
+        uint8_t c = 0;
+        int rc = reader_getc(r, &c);
+        if (rc == 0) {
+            if (len == 0) {
+                *empty_eof = 1;
+                return BNET_OK;
+            }
+            return BNET_ERR_HTTP;
+        }
+        if (rc < 0) return rc;
+        (*pbuf)[len++] = (char)c;
+        if (len >= 4 && memcmp(*pbuf + len - 4, "\r\n\r\n", 4) == 0) {
+            (*pbuf)[len] = '\0';
+            *out_len = len;
+            return BNET_OK;
+        }
+        if (len >= 2 && memcmp(*pbuf + len - 2, "\n\n", 2) == 0) {
+            (*pbuf)[len] = '\0';
+            *out_len = len;
+            return BNET_OK;
+        }
+    }
+}
+
+/* =========================================================================
+ * Body streaming + content decoding
+ * ========================================================================= */
+
+typedef struct {
+    bnet_request_t* req;
+    uint8_t* body;
+    size_t body_len;
+    size_t body_cap;
+    int buffering;
+    int64_t total;
+    int failed;
+    int err_code;
+    char err_msg[BNET_MAX_ERROR];
+    uint64_t received;
+} body_ctx_t;
+
+static void body_fail(body_ctx_t* bc, int code, const char* msg) {
+    if (!bc || bc->failed) return;
+    bc->failed = 1;
+    bc->err_code = code;
+    bnet_copy_error(bc->err_msg, sizeof(bc->err_msg), msg ? msg : default_err_text(code));
+}
+
+static int body_emit(body_ctx_t* bc, const uint8_t* data, size_t len) {
+    if (bc->failed) return -1;
+    if (len == 0) return 0;
+    if (bc->buffering) {
+        if (bc->body_len + len > BNET_MAX_BODY_BYTES) {
+            body_fail(bc, BNET_ERR_TOO_LARGE, "response body exceeds the 8 MiB buffer limit");
+            return -1;
+        }
+        if (bc->body_len + len > bc->body_cap) {
+            size_t ncap = bc->body_cap ? bc->body_cap * 2 : 8192;
+            while (ncap < bc->body_len + len) ncap *= 2;
+            if (ncap > BNET_MAX_BODY_BYTES) ncap = BNET_MAX_BODY_BYTES;
+            uint8_t* nb = (uint8_t*)realloc(bc->body, ncap);
+            if (!nb) {
+                body_fail(bc, BNET_ERR_NOMEM, "out of memory while buffering response body");
+                return -1;
+            }
+            bc->body = nb;
+            bc->body_cap = ncap;
+        }
+        memcpy(bc->body + bc->body_len, data, len);
+        bc->body_len += len;
+    }
+    bc->received += len;
+    if (bc->req->stream && bc->req->stream(bc->req->stream_user, data, len) != 0) {
+        body_fail(bc, BNET_ERR_ABORTED, "transfer aborted by stream callback");
+        return -1;
+    }
+    if (bc->req->progress)
+        bc->req->progress(bc->req->progress_user, bc->received, bc->total);
+    return 0;
+}
+
+typedef struct {
+    int kind; /* 0 identity, 1 gzip, 2 deflate, 3 brotli */
+    tinfl_decompressor tinfl;
+    uint32_t tinfl_flags;
+    int tinfl_started;
+    int tinfl_done;
+    uint8_t dict[32768];
+    size_t dict_ofs;
+    int stage;
+    uint8_t hdr[10];
+    size_t hdr_have;
+    uint8_t extra_len[2];
+    size_t extra_len_have;
+    size_t extra_left;
+    uint8_t gz_flags;
+    size_t trailer_have;
+    uint8_t trailer[8];
+    BrotliDecoderState* br;
+    int br_done;
+} decoder_t;
+
+static void decoder_start_deflate(decoder_t* d) {
+    tinfl_init(&d->tinfl);
+    d->tinfl_started = 1;
+    d->tinfl_done = 0;
+    d->tinfl_flags = 0;
+}
+
+static void gzip_next_optional(decoder_t* d) {
+    uint8_t* fl = &d->gz_flags;
+    if (*fl & 0x04) {
+        *fl &= (uint8_t)~0x04;
+        d->stage = 1;
+        d->extra_len_have = 0;
+        return;
+    }
+    if (*fl & 0x08) {
+        *fl &= (uint8_t)~0x08;
+        d->stage = 3;
+        return;
+    }
+    if (*fl & 0x10) {
+        *fl &= (uint8_t)~0x10;
+        d->stage = 4;
+        return;
+    }
+    if (*fl & 0x02) {
+        *fl &= (uint8_t)~0x02;
+        d->stage = 5;
+        d->hdr_have = 0;
+        return;
+    }
+    d->stage = 6;
+    decoder_start_deflate(d);
+}
+
+static int decoder_init(decoder_t* d, int kind) {
+    memset(d, 0, sizeof(*d));
+    d->kind = kind;
+    if (kind == 1) {
+        d->stage = 0;
+    } else if (kind == 2) {
+        d->stage = 0;
+        d->hdr_have = 0;
+    } else if (kind == 3) {
+        d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
+        if (!d->br) return -1;
+    }
+    return 0;
+}
+
+static void decoder_free(decoder_t* d) {
+    if (!d) return;
+    if (d->br) {
+        BrotliDecoderDestroyInstance(d->br);
+        d->br = NULL;
+    }
+}
+
+static int tinfl_pump(decoder_t* d, body_ctx_t* bc, const uint8_t* in, size_t len,
+                      int more_input, size_t* consumed) {
+    size_t off = 0;
+    for (;;) {
+        size_t in_bytes = len - off;
+        size_t start = d->dict_ofs;
+        size_t out_bytes = sizeof(d->dict) - start;
+        uint32_t flags = d->tinfl_flags;
+        if (more_input) flags |= TINFL_FLAG_HAS_MORE_INPUT;
+        tinfl_status st = tinfl_decompress(&d->tinfl, in + off, &in_bytes, d->dict,
+                                           d->dict + start, &out_bytes, flags);
+        off += in_bytes;
+        if (out_bytes > 0) {
+            d->dict_ofs = (start + out_bytes) & (sizeof(d->dict) - 1);
+            if (body_emit(bc, d->dict + start, out_bytes) != 0) {
+                *consumed = off;
+                return -1;
+            }
+        }
+        if (st == TINFL_STATUS_DONE) {
+            d->tinfl_done = 1;
+            break;
+        }
+        if (st < 0) {
+            body_fail(bc, BNET_ERR_DECODE, "compressed response stream is corrupted");
+            *consumed = off;
+            return -1;
+        }
+        if (st == TINFL_STATUS_HAS_MORE_OUTPUT) continue;
+        break; /* NEEDS_MORE_INPUT */
+    }
+    *consumed = off;
+    return 0;
+}
+
+static int gzip_pump(decoder_t* d, body_ctx_t* bc, const uint8_t* in, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        if (d->stage == 0) {
+            size_t take = 10 - d->hdr_have;
+            if (take > len - off) take = len - off;
+            memcpy(d->hdr + d->hdr_have, in + off, take);
+            d->hdr_have += take;
+            off += take;
+            if (d->hdr_have < 10) break;
+            if (d->hdr[0] != 0x1f || d->hdr[1] != 0x8b || d->hdr[2] != 8 ||
+                (d->hdr[3] & 0xE0) != 0) {
+                body_fail(bc, BNET_ERR_DECODE, "invalid gzip header");
+                return -1;
+            }
+            d->gz_flags = d->hdr[3];
+            gzip_next_optional(d);
+        } else if (d->stage == 1) {
+            size_t take = 2 - d->extra_len_have;
+            if (take > len - off) take = len - off;
+            memcpy(d->extra_len + d->extra_len_have, in + off, take);
+            d->extra_len_have += take;
+            off += take;
+            if (d->extra_len_have < 2) break;
+            d->extra_left = (size_t)d->extra_len[0] | ((size_t)d->extra_len[1] << 8);
+            d->stage = 2;
+        } else if (d->stage == 2) {
+            size_t take = len - off;
+            if (take > d->extra_left) take = d->extra_left;
+            off += take;
+            d->extra_left -= take;
+            if (d->extra_left == 0) gzip_next_optional(d);
+        } else if (d->stage == 3 || d->stage == 4) {
+            const uint8_t* nul = (const uint8_t*)memchr(in + off, 0, len - off);
+            if (!nul) {
+                off = len;
+                break;
+            }
+            off = (size_t)(nul - in) + 1;
+            gzip_next_optional(d);
+        } else if (d->stage == 5) {
+            size_t take = 2 - d->hdr_have;
+            if (take > len - off) take = len - off;
+            memcpy(d->hdr + d->hdr_have, in + off, take);
+            d->hdr_have += take;
+            off += take;
+            if (d->hdr_have < 2) break;
+            gzip_next_optional(d);
+        } else if (d->stage == 6) {
+            size_t consumed = 0;
+            int rc = tinfl_pump(d, bc, in + off, len - off, 1, &consumed);
+            off += consumed;
+            if (rc != 0) return -1;
+            if (d->tinfl_done) {
+                d->stage = 7;
+                d->trailer_have = 0;
+                continue;
+            }
+            if (consumed == 0) break;
+        } else if (d->stage == 7) {
+            size_t take = 8 - d->trailer_have;
+            if (take > len - off) take = len - off;
+            memcpy(d->trailer + d->trailer_have, in + off, take);
+            d->trailer_have += take;
+            off += take;
+            if (d->trailer_have < 8) break;
+            d->stage = 8;
+        } else {
+            off = len;
+            break;
+        }
+    }
+    return 0;
+}
+
+static int deflate_pump(decoder_t* d, body_ctx_t* bc, const uint8_t* in, size_t len) {
+    size_t off = 0;
+    if (!d->tinfl_started) {
+        size_t take = 2 - d->hdr_have;
+        if (take > len) take = len;
+        memcpy(d->hdr + d->hdr_have, in, take);
+        d->hdr_have += take;
+        off += take;
+        if (d->hdr_have < 2) return 0;
+        int zlib = ((d->hdr[0] & 0x0F) == 8) && ((d->hdr[0] >> 4) <= 7) &&
+                   ((((unsigned)d->hdr[0] << 8) | d->hdr[1]) % 31 == 0);
+        decoder_start_deflate(d);
+        d->tinfl_flags = zlib ? TINFL_FLAG_PARSE_ZLIB_HEADER : 0;
+        size_t consumed = 0;
+        if (tinfl_pump(d, bc, d->hdr, d->hdr_have, 1, &consumed) != 0) return -1;
+        if (d->tinfl_done) return 0;
+    }
+    if (off < len) {
+        size_t consumed = 0;
+        if (tinfl_pump(d, bc, in + off, len - off, 1, &consumed) != 0) return -1;
+    }
+    return 0;
+}
+
+static int brotli_pump(decoder_t* d, body_ctx_t* bc, const uint8_t* in, size_t len, int finish) {
+    if (!d->br) {
+        body_fail(bc, BNET_ERR_DECODE, "brotli decoder unavailable");
+        return -1;
+    }
+    uint8_t out[8192];
+    size_t avail_in = len;
+    const uint8_t* next_in = in;
+    for (;;) {
+        uint8_t* next_out = out;
+        size_t avail_out = sizeof(out);
+        size_t total_out = 0;
+        BrotliDecoderResult r = BrotliDecoderDecompressStream(d->br, &avail_in, &next_in,
+                                                             &avail_out, &next_out, &total_out);
+        size_t produced = sizeof(out) - avail_out;
+        if (produced > 0 && body_emit(bc, out, produced) != 0) return -1;
+        if (r == BROTLI_DECODER_RESULT_SUCCESS) {
+            d->br_done = 1;
+            return 0;
+        }
+        if (r == BROTLI_DECODER_RESULT_ERROR) {
+            body_fail(bc, BNET_ERR_DECODE, "invalid brotli response stream");
+            return -1;
+        }
+        if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) continue;
+        /* NEEDS_MORE_INPUT */
+        if (finish) {
+            body_fail(bc, BNET_ERR_DECODE, "truncated brotli response stream");
+            return -1;
+        }
+        return 0;
+    }
+}
+
+static int decoder_feed(decoder_t* d, body_ctx_t* bc, const uint8_t* in, size_t len) {
+    if (len == 0) return 0;
+    if (d->kind == 0) return body_emit(bc, in, len);
+    if (d->kind == 1) return gzip_pump(d, bc, in, len);
+    if (d->kind == 2) return deflate_pump(d, bc, in, len);
+    return brotli_pump(d, bc, in, len, 0);
+}
+
+static int decoder_finish(decoder_t* d, body_ctx_t* bc) {
+    static const uint8_t empty[1] = { 0 };
+    if (d->kind == 0) return 0;
+    if (d->kind == 1) {
+        if (d->stage < 6) {
+            body_fail(bc, BNET_ERR_DECODE, "truncated gzip header");
+            return -1;
+        }
+        if (d->stage == 6 && !d->tinfl_done) {
+            size_t consumed = 0;
+            if (tinfl_pump(d, bc, empty, 0, 0, &consumed) != 0) return -1;
+            if (d->tinfl_done) {
+                d->stage = 7;
+                d->trailer_have = 0;
+            }
+        }
+        if (d->stage == 7 && d->trailer_have >= 8) d->stage = 8;
+        if (d->stage != 8) {
+            body_fail(bc, BNET_ERR_DECODE, "truncated gzip response stream");
+            return -1;
+        }
+        return 0;
+    }
+    if (d->kind == 2) {
+        if (!d->tinfl_started) {
+            body_fail(bc, BNET_ERR_DECODE, "truncated deflate response stream");
+            return -1;
+        }
+        if (!d->tinfl_done) {
+            size_t consumed = 0;
+            if (tinfl_pump(d, bc, empty, 0, 0, &consumed) != 0) return -1;
+        }
+        if (!d->tinfl_done) {
+            body_fail(bc, BNET_ERR_DECODE, "truncated deflate response stream");
+            return -1;
+        }
+        return 0;
+    }
+    if (d->kind == 3) {
+        if (d->br_done) return 0;
+        return brotli_pump(d, bc, empty, 0, 1);
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * Request / response transaction
+ * ========================================================================= */
+
+typedef struct {
+    net_stream_t stream;
+    http_reader_t reader;
+    http_headers_t hdr;
+    int keep_alive;
+    int from_pool;
+} http_txn_t;
+
+static int http_build_request(const bnet_url_t* u, const char* url, const bnet_request_t* req,
+                              int method, size_t body_len, const bnet_proxy_t* proxy,
+                              int proxy_http_plain, bnet_cookiejar_t* jar, sb_t* sb) {
+    char hostport[300];
+    int default_port = u->https ? 443 : 80;
+    if (u->port != default_port)
+        snprintf(hostport, sizeof(hostport), "%s:%u", u->host, (unsigned)u->port);
+    else
+        snprintf(hostport, sizeof(hostport), "%s", u->host);
+    char target[BNET_MAX_URL + 32];
+    if (proxy_http_plain)
+        snprintf(target, sizeof(target), "http://%s%s", hostport, u->path);
+    else
+        snprintf(target, sizeof(target), "%s", u->path);
+    const char* mname = method == BNET_METHOD_POST ? "POST" : "GET";
+    sb_printf(sb, "%s %s HTTP/1.1\r\n", mname, target);
+    sb_printf(sb, "Host: %s\r\n", hostport);
+    sb_append(sb, "User-Agent: NekoBrowse/2.0 (Pixel Neko OS)\r\n");
+    sb_append(sb, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
+    sb_append(sb, "Accept-Encoding: gzip, deflate, br\r\n");
+    if (pxe_is_zh())
+        sb_append(sb, "Accept-Language: zh-CN,zh;q=0.9,en;q=0.6\r\n");
+    else
+        sb_append(sb, "Accept-Language: en-US,en;q=0.9\r\n");
+    sb_append(sb, "Connection: keep-alive\r\n");
+    if (jar) {
+        char cookies[4096];
+        int cl = bnet_cookie_build_header(jar, url, cookies, sizeof(cookies));
+        if (cl > 0) sb_printf(sb, "Cookie: %s\r\n", cookies);
+    }
+    if (proxy_http_plain && proxy->has_auth) {
+        char auth[320];
+        if (bnet_proxy_basic_auth(proxy->user, proxy->pass, auth, sizeof(auth)) > 0)
+            sb_printf(sb, "Proxy-Authorization: %s\r\n", auth);
+    }
+    if (method == BNET_METHOD_POST) {
+        const char* ct = (req->post_content_type && req->post_content_type[0])
+                             ? req->post_content_type
+                             : "application/x-www-form-urlencoded";
+        sb_printf(sb, "Content-Type: %s\r\n", ct);
+        sb_printf(sb, "Content-Length: %llu\r\n", (unsigned long long)body_len);
+    }
+    if (req->extra_headers && req->extra_headers[0]) {
+        sb_append(sb, req->extra_headers);
+        size_t el = strlen(req->extra_headers);
+        if (!(el >= 2 && req->extra_headers[el - 2] == '\r' && req->extra_headers[el - 1] == '\n'))
+            sb_append(sb, "\r\n");
+    }
+    sb_append(sb, "\r\n");
+    return sb->oom ? -1 : 0;
+}
+
+/* Sends headers (+ POST body) and reads the final response header block.
+ * Returns BNET_OK on success (txn->hdr.status != 0), or BNET_OK with
+ * txn->hdr.status == 0 when a reused connection was closed before sending a
+ * response (caller may retry), or negative BNET_ERR_*. */
+static int http_send_and_read_headers(http_txn_t* txn, const sb_t* reqsb, const char* url,
+                                      bnet_request_t* req, int method, const void* body,
+                                      size_t body_len, bnet_cookiejar_t* jar, uint64_t deadline) {
+    int wrc = stream_write(&txn->stream, reqsb->p, reqsb->len, deadline, req);
+    if (wrc != BNET_OK) {
+        bnet_copy_error(req->error, sizeof(req->error), default_err_text(wrc));
+        return wrc;
+    }
+    if (method == BNET_METHOD_POST && body_len > 0) {
+        wrc = stream_write(&txn->stream, body, body_len, deadline, req);
+        if (wrc != BNET_OK) {
+            bnet_copy_error(req->error, sizeof(req->error), default_err_text(wrc));
+            return wrc;
+        }
+    }
+    char* hbuf = NULL;
+    size_t hcap = 0;
+    int result = BNET_ERR_HTTP;
+    int got = 0;
+    int stale = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        size_t hlen = 0;
+        int empty_eof = 0;
+        int hrc = http_read_header_block(&txn->reader, &hbuf, &hcap, &hlen, &empty_eof);
+        if (hrc != BNET_OK) {
+            bnet_copy_error(req->error, sizeof(req->error),
+                            hrc == BNET_ERR_NOMEM ? "out of memory reading headers"
+                                                  : "connection error reading HTTP headers");
+            result = hrc;
+            break;
+        }
+        if (empty_eof) {
+            stale = 1;
+            result = BNET_OK;
+            break;
+        }
+        int prc = http_parse_header_block(hbuf, hlen, url, jar, &txn->hdr);
+        if (prc != BNET_OK) {
+            bnet_copy_error(req->error, sizeof(req->error), "malformed HTTP response headers");
+            result = prc;
+            break;
+        }
+        if (txn->hdr.status >= 100 && txn->hdr.status <= 199) {
+            if (txn->hdr.status == 101) {
+                bnet_copy_error(req->error, sizeof(req->error), "unexpected protocol switch (101)");
+                result = BNET_ERR_HTTP;
+                break;
+            }
+            continue; /* 1xx informational: read the next header block */
+        }
+        got = 1;
+        result = BNET_OK;
+        break;
+    }
+    if (!stale) {
+        if (!got) {
+            if (result == BNET_OK) {
+                req->error[0] = '\0';
+                bnet_copy_error(req->error, sizeof(req->error), "too many 1xx responses");
+                result = BNET_ERR_HTTP;
+            }
+        }
+    } else {
+        txn->hdr.status = 0;
+    }
+    free(hbuf);
+    return result;
+}
+
+static int http_read_body(http_txn_t* txn, bnet_request_t* req, int method,
+                          uint8_t** out_body, size_t* out_len, uint64_t deadline,
+                          int* out_reusable) {
+    http_headers_t* h = &txn->hdr;
+    http_reader_t* r = &txn->reader;
+    (void)method;
+    *out_reusable = 0;
+    if (h->status == 204 || h->status == 304) {
+        req->content_length = -1;
+        req->received = 0;
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        *out_reusable = txn->keep_alive;
+        return BNET_OK;
+    }
+    if (h->encoding < 0) {
+        bnet_copy_error(req->error, sizeof(req->error),
+                        "unsupported Content-Encoding in response");
+        return BNET_ERR_UNSUPPORTED;
+    }
+    if (h->content_length == 0 && !h->chunked) {
+        req->content_length = 0;
+        req->received = 0;
+        if (req->progress) req->progress(req->progress_user, 0, 0);
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        *out_reusable = txn->keep_alive;
+        return BNET_OK;
+    }
+    int framing; /* 1 chunked, 2 content-length, 3 close-delimited */
+    if (h->chunked) framing = 1;
+    else if (h->content_length >= 0) framing = 2;
+    else framing = 3;
+    int64_t total = (framing == 2 && h->encoding == 0) ? h->content_length : -1;
+    req->content_length = total;
+
+    body_ctx_t bc;
+    memset(&bc, 0, sizeof(bc));
+    bc.req = req;
+    bc.total = total;
+    bc.buffering = ((req->stream == NULL || req->buffer_body) && out_body && out_len) ? 1 : 0;
+
+    decoder_t* dec = NULL;
+    if (h->encoding != 0) {
+        dec = (decoder_t*)calloc(1, sizeof(decoder_t));
+        if (!dec) {
+            bnet_copy_error(req->error, sizeof(req->error), "out of memory for decoder");
+            return BNET_ERR_NOMEM;
+        }
+        if (decoder_init(dec, h->encoding) != 0) {
+            free(dec);
+            bnet_copy_error(req->error, sizeof(req->error), "cannot initialise decoder");
+            return BNET_ERR_NOMEM;
+        }
+    }
+    if (req->progress) req->progress(req->progress_user, 0, total);
+    uint8_t tmp[4096];
+
+    if (framing == 1) {
+        char line[256];
+        for (;;) {
+            int ll = reader_getline(r, line, sizeof(line));
+            if (ll < 0) {
+                body_fail(&bc, ll, ll == BNET_ERR_HTTP ? "malformed chunked response"
+                                                     : default_err_text(ll));
+                break;
+            }
+            char* p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            uint64_t sz = 0;
+            int digits = 0;
+            while (isxdigit((unsigned char)*p)) {
+                int d = (*p >= '0' && *p <= '9') ? (*p - '0') :
+                        (*p >= 'a' && *p <= 'f') ? (*p - 'a' + 10) : (*p - 'A' + 10);
+                if (sz > (UINT64_C(0xFFFFFFFFFFFFFFFF) >> 4)) {
+                    sz = UINT64_MAX;
+                } else {
+                    sz = (sz << 4) | (uint64_t)d;
+                }
+                digits++;
+                p++;
+            }
+            if (digits == 0) {
+                body_fail(&bc, BNET_ERR_HTTP, "invalid chunk size in chunked response");
+                break;
+            }
+            if (sz == 0) {
+                for (;;) {
+                    int tl = reader_getline(r, line, sizeof(line));
+                    if (tl < 0) {
+                        body_fail(&bc, tl, "truncated chunked response trailers");
+                        break;
+                    }
+                    if (tl == 0) break;
+                }
+                break;
+            }
+            uint64_t left = sz;
+            while (left > 0) {
+                size_t want = left > sizeof(tmp) ? sizeof(tmp) : (size_t)left;
+                int got = reader_read(r, tmp, want);
+                if (got < 0) {
+                    body_fail(&bc, got, default_err_text(got));
+                    break;
+                }
+                if (got == 0) {
+                    body_fail(&bc, BNET_ERR_HTTP, "connection closed inside chunked body");
+                    break;
+                }
+                if (dec ? decoder_feed(dec, &bc, tmp, (size_t)got)
+                        : body_emit(&bc, tmp, (size_t)got)) {
+                    if (!bc.failed) body_fail(&bc, BNET_ERR_DECODE, "body delivery failed");
+                    break;
+                }
+                left -= (uint64_t)got;
+            }
+            if (bc.failed) break;
+            uint8_t c1 = 0, c2 = 0;
+            int g = reader_getc(r, &c1);
+            if (g < 0) {
+                body_fail(&bc, g, default_err_text(g));
+                break;
+            }
+            if (g == 0) {
+                body_fail(&bc, BNET_ERR_HTTP, "connection closed after chunk data");
+                break;
+            }
+            if (c1 == '\r') {
+                g = reader_getc(r, &c2);
+                if (g <= 0) {
+                    body_fail(&bc, g < 0 ? g : BNET_ERR_HTTP, "connection closed after chunk data");
+                    break;
+                }
+                if (c2 != '\n') {
+                    body_fail(&bc, BNET_ERR_HTTP, "malformed chunk terminator");
+                    break;
+                }
+            } else if (c1 != '\n') {
+                body_fail(&bc, BNET_ERR_HTTP, "malformed chunk terminator");
+                break;
+            }
+        }
+    } else if (framing == 2) {
+        uint64_t left = (uint64_t)h->content_length;
+        while (left > 0) {
+            size_t want = left > sizeof(tmp) ? sizeof(tmp) : (size_t)left;
+            int got = reader_read(r, tmp, want);
+            if (got < 0) {
+                body_fail(&bc, got, default_err_text(got));
+                break;
+            }
+            if (got == 0) {
+                body_fail(&bc, BNET_ERR_HTTP, "connection closed before Content-Length satisfied");
+                break;
+            }
+            if (dec ? decoder_feed(dec, &bc, tmp, (size_t)got)
+                    : body_emit(&bc, tmp, (size_t)got)) {
+                if (!bc.failed) body_fail(&bc, BNET_ERR_DECODE, "body delivery failed");
+                break;
+            }
+            left -= (uint64_t)got;
+        }
+    } else {
+        for (;;) {
+            int got = reader_read(r, tmp, sizeof(tmp));
+            if (got < 0) {
+                body_fail(&bc, got, default_err_text(got));
+                break;
+            }
+            if (got == 0) break;
+            if (dec ? decoder_feed(dec, &bc, tmp, (size_t)got)
+                    : body_emit(&bc, tmp, (size_t)got)) {
+                if (!bc.failed) body_fail(&bc, BNET_ERR_DECODE, "body delivery failed");
+                break;
+            }
+        }
+    }
+    if (!bc.failed && dec && decoder_finish(dec, &bc) != 0) {
+        if (!bc.failed) body_fail(&bc, BNET_ERR_DECODE, "content decoding failed");
+    }
+    req->received = bc.received;
+    if (bc.failed) {
+        int rc = bc.err_code ? bc.err_code : BNET_ERR_DECODE;
+        bnet_copy_error(req->error, sizeof(req->error), bc.err_msg);
+        free(bc.body);
+        decoder_free(dec);
+        free(dec);
+        return rc;
+    }
+    *out_reusable = (txn->keep_alive && framing != 3) ? 1 : 0;
+    if (out_body && out_len) {
+        if (bc.buffering) {
+            *out_body = bc.body;
+            *out_len = bc.body_len;
+        } else {
+            *out_body = NULL;
+            *out_len = 0;
+            free(bc.body);
+        }
+    } else {
+        free(bc.body);
+    }
+    decoder_free(dec);
+    free(dec);
+    (void)deadline;
+    return BNET_OK;
+}
+
+/* Performs a full hop up to (and including) headers. If the response is a
+ * redirect that should be followed, returns BNET_OK with *out_redirect = 1
+ * and redirect_url filled, closing the connection without reading the body.
+ * Otherwise reads and delivers the body and returns BNET_OK / negative. */
+static int http_exchange(const bnet_url_t* u, const char* url, bnet_request_t* req, int method,
+                         const void* body, size_t body_len, bnet_cookiejar_t* jar,
+                         uint64_t deadline, int follow, int redirects_left,
+                         uint8_t** out_body, size_t* out_len,
+                         int* out_redirect, char* redirect_url, size_t redirect_cap) {
+    *out_redirect = 0;
+    req->error[0] = '\0';
+    bnet_proxy_t proxy;
+    bnet_proxy_resolve(u->host, &proxy);
+    char pool_key[420];
+    http_make_pool_key(u, &proxy, pool_key, sizeof(pool_key));
+    int proxy_http_plain = (proxy.type == BNET_PROXY_HTTP && !u->https);
+
+    sb_t reqsb;
+    memset(&reqsb, 0, sizeof(reqsb));
+    if (http_build_request(u, url, req, method, body_len, &proxy, proxy_http_plain, jar, &reqsb) != 0) {
+        free(reqsb.p);
+        return http_fail(req, BNET_ERR_NOMEM, "out of memory building HTTP request");
+    }
+
+    http_txn_t txn;
+    memset(&txn, 0, sizeof(txn));
+    txn.stream.fd = -1;
+    int got_headers = 0;
+    int last_rc = BNET_ERR_HTTP;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        memset(&txn, 0, sizeof(txn));
+        txn.stream.fd = -1;
+        int used_pool = 0;
+        if (attempt == 0) used_pool = pool_get(pool_key, &txn.stream);
+        if (!used_pool) {
+            char errbuf[192];
+            errbuf[0] = '\0';
+            int crc = http_connect(u, &proxy, req, deadline, &txn.stream, errbuf, sizeof(errbuf));
+            if (crc != BNET_OK) {
+                if (req->error[0] == '\0')
+                    bnet_copy_error(req->error, sizeof(req->error),
+                                    errbuf[0] ? errbuf : default_err_text(crc));
+                free(reqsb.p);
+                return crc;
+            }
+        }
+        txn.from_pool = used_pool;
+        txn.keep_alive = 0;
+        txn.reader.s = &txn.stream;
+        txn.reader.req = req;
+        txn.reader.deadline = deadline;
+        int hrc = http_send_and_read_headers(&txn, &reqsb, url, req, method, body, body_len,
+                                             jar, deadline);
+        if (hrc != BNET_OK) {
+            int retry = (used_pool && attempt == 0 && method == BNET_METHOD_GET &&
+                         hrc == BNET_ERR_IO);
+            stream_close(&txn.stream);
+            if (retry) {
+                last_rc = hrc;
+                req->error[0] = '\0';
+                continue;
+            }
+            if (req->error[0] == '\0')
+                bnet_copy_error(req->error, sizeof(req->error), default_err_text(hrc));
+            free(reqsb.p);
+            return hrc;
+        }
+        if (txn.hdr.status == 0) {
+            /* Reused connection closed before any response byte. */
+            stream_close(&txn.stream);
+            if (used_pool && attempt == 0 && method == BNET_METHOD_GET) continue;
+            free(reqsb.p);
+            return http_fail(req, BNET_ERR_HTTP, "connection closed before HTTP response");
+        }
+        got_headers = 1;
+        break;
+    }
+    free(reqsb.p);
+    if (!got_headers) return http_fail(req, last_rc, "connection failed");
+
+    http_headers_t* h = &txn.hdr;
+    req->status = h->status;
+    bnet_copy_error(req->content_type, sizeof(req->content_type), h->content_type);
+    txn.keep_alive = h->http11 ? (!h->conn_close) : (h->conn_keepalive && !h->conn_close);
+    int is_redirect = (h->status == 301 || h->status == 302 || h->status == 303 ||
+                       h->status == 307 || h->status == 308);
+    if (follow && is_redirect && h->has_location) {
+        if (redirects_left <= 0) {
+            stream_close(&txn.stream);
+            return http_fail(req, BNET_ERR_HTTP, "too many redirects");
+        }
+        if (redirect_url && redirect_cap)
+            snprintf(redirect_url, redirect_cap, "%s", h->location);
+        *out_redirect = 1;
+        req->reused_connection = txn.from_pool;
+        req->received = 0;
+        req->content_length = -1;
+        stream_close(&txn.stream);
+        return BNET_OK;
+    }
+    int reusable = 0;
+    int brc = http_read_body(&txn, req, method, out_body, out_len, deadline, &reusable);
+    req->reused_connection = txn.from_pool;
+    if (brc != BNET_OK) {
+        stream_close(&txn.stream);
+        return brc;
+    }
+    if (reusable && txn.keep_alive) pool_put(pool_key, &txn.stream);
+    else stream_close(&txn.stream);
+    return BNET_OK;
+}
+
+int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t* out_len) {
+    if (out_body) *out_body = NULL;
+    if (out_len) *out_len = 0;
+    if (!req || !url || !url[0]) return BNET_ERR_INVALID;
+    req->error[0] = '\0';
+    req->final_url[0] = '\0';
+    req->content_type[0] = '\0';
+    req->status = 0;
+    req->content_length = -1;
+    req->received = 0;
+    req->cert_warning = 0;
+    req->cert_warning_text[0] = '\0';
+    req->redirect_count = 0;
+    req->reused_connection = 0;
+    if (req->method != BNET_METHOD_GET && req->method != BNET_METHOD_POST)
+        return http_fail(req, BNET_ERR_INVALID, "invalid HTTP method");
+    if (req->method == BNET_METHOD_POST && !req->body && req->body_len > 0)
+        return http_fail(req, BNET_ERR_INVALID, "POST body pointer is NULL");
+    int timeout = req->timeout_ms > 0 ? req->timeout_ms : BNET_DEFAULT_TIMEOUT_MS;
+    uint64_t deadline = bnet_now_ms() + (uint64_t)timeout;
+    int follow = req->follow_redirects ? 1 : 0;
+    int max_redir = req->max_redirects > 0 ? req->max_redirects
+                                           : (follow ? BNET_DEFAULT_MAX_REDIRECTS : 0);
+    bnet_cookiejar_t* jar = req->disable_cookies ? NULL
+                                                 : (req->jar ? req->jar : bnet_cookie_global());
+    int method = req->method;
+    const void* body = req->body;
+    size_t body_len = req->body_len;
+    char current[BNET_MAX_URL];
+    char next[BNET_MAX_URL];
+    if (strlen(url) >= sizeof(current))
+        return http_fail(req, BNET_ERR_INVALID, "URL too long");
+    snprintf(current, sizeof(current), "%s", url);
+    int redirects = 0;
+    for (;;) {
+        if (bnet_is_canceled(req->is_canceled, req->cancel_user))
+            return http_fail(req, BNET_ERR_ABORTED, "request canceled");
+        if (bnet_now_ms() >= deadline)
+            return http_fail(req, BNET_ERR_TIMEOUT, "request timed out");
+        bnet_url_t u;
+        int prc = bnet_url_parse(current, &u);
+        if (prc != BNET_OK && strstr(current, "://") == NULL) {
+            char tmp[BNET_MAX_URL];
+            snprintf(tmp, sizeof(tmp), "http://%s", current);
+            prc = bnet_url_parse(tmp, &u);
+            if (prc == BNET_OK) snprintf(current, sizeof(current), "%s", tmp);
+        }
+        if (prc != BNET_OK) {
+            return http_fail(req, prc, prc == BNET_ERR_UNSUPPORTED
+                                           ? "unsupported URL scheme (only http/https)"
+                                           : "invalid URL");
+        }
+        char serialized[BNET_MAX_URL];
+        if (url_serialize(&u, serialized, sizeof(serialized)) != 0)
+            return http_fail(req, BNET_ERR_INVALID, "URL too long");
+        snprintf(current, sizeof(current), "%s", serialized);
+        int redirect = 0;
+        char location[BNET_MAX_URL];
+        location[0] = '\0';
+        int rc = http_exchange(&u, current, req, method, body, body_len, jar, deadline,
+                               follow, max_redir - redirects, out_body, out_len,
+                               &redirect, location, sizeof(location));
+        if (rc != BNET_OK) {
+            if (out_body) *out_body = NULL;
+            if (out_len) *out_len = 0;
+            return rc;
+        }
+        if (redirect) {
+            if (bnet_resolve_url(current, location, next, sizeof(next)) != BNET_OK)
+                return http_fail(req, BNET_ERR_INVALID, "invalid redirect Location");
+            int st = req->status;
+            if (st == 303 || ((st == 301 || st == 302) && method == BNET_METHOD_POST)) {
+                method = BNET_METHOD_GET;
+                body = NULL;
+                body_len = 0;
+            }
+            redirects++;
+            req->redirect_count = redirects;
+            snprintf(current, sizeof(current), "%s", next);
+            if (out_body) *out_body = NULL;
+            if (out_len) *out_len = 0;
+            continue;
+        }
+        snprintf(req->final_url, sizeof(req->final_url), "%s", current);
+        req->redirect_count = redirects;
+        return BNET_OK;
+    }
+}

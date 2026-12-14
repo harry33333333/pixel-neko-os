@@ -1,426 +1,1303 @@
-/* Neko Browse, a Ring 3 static HTTP browser for Pixel Neko OS. */
+/* Neko Browse v2: native HTML/CSS browser for Pixel Neko OS (Ring 3).
+ * Uses the freestanding bengine rendering engine and bnet HTTP/TLS stack. */
 #include <pxe/gfx.h>
 #include <pxe/gui.h>
-#include <pxe/str.h>
 #include <pxe/sys.h>
-#include "web.h"
+#include <pxe/str.h>
+#include <pxe/mem.h>
+#include <pxe/fs.h>
+#include <pxe/thread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include "browser_net.h"
+#include "browser_engine.h"
+#include "sysutil.h"
 
-#define NAV_HEIGHT 54
-#define FOOT_HEIGHT 24
-#define PAGE_INSET 24
-#define LINE_HEIGHT 20
-#define HISTORY 16
-#define INK 0x20314au
-#define MUTED 0x536985u
-#define ACCENT 0x2057b9u
-#define BACKDROP 0xeef3f9u
-#define BORDER 0xc9d6e6u
-#define WHITE 0xffffffu
+#define TABS_H        24
+#define NAV_H         34
+#define TOP_H         (TABS_H + NAV_H)
+#define STATUS_H      20
+#define MAX_TABS      6
+#define MAX_BOOKMARKS 32
+#define MAX_HISTORY   24
+#define MAX_DOWNLOADS 8
 
-static const char home[] =
-    "<title>Neko Browse | Home</title>"
-    "<h1>Neko Browse</h1><p>A lightweight web reader for Pixel Neko OS.</p><br>"
-    "<p>Enter an HTTP address above. Ctrl+L selects the address.</p>"
-    "<p>Links, back/forward, reload and scrolling work on static pages.</p><br>"
-    "<p><a href='http://neverssl.com/'>Visit NeverSSL</a></p><br>"
-    "<p>Preview: HTTP only. No HTTPS, JavaScript or CSS.</p>"
-    "<p>Do not enter credentials or other sensitive information.</p>";
+#define COL_BG        0xF0F2F5u
+#define COL_TOOL      0xE4E9F0u
+#define COL_TAB       0xD3DAE3u
+#define COL_TAB_ACTIVE 0xFFFFFFu
+#define COL_BORDER    0xAAB4C0u
+#define COL_INK       0x172033u
+#define COL_MUTED     0x5A6878u
+#define COL_ACCENT    0x2563EBu
+#define COL_WHITE     0xFFFFFFu
+#define COL_LOADING   0xFEF3C7u
+#define COL_ERROR     0xFEE2E2u
+#define COL_OK        0x166534u
 
-struct browser {
-    pxe_win_surface_t surf;
-    int wid, handle, phase, focus, select_all, cursor, scroll, dirty, closed, log_render;
-    char address[WEB_URL_CAP], active[WEB_URL_CAP];
-    char history[HISTORY][WEB_URL_CAP];
-    int hist_pos, hist_count, redirects;
-    char status[100];
-    web_url_t url;
-    web_page_t page;
-    char wire[PXE_NET_REPLY_MAX];
-    const char* body;
-    size_t length, received;
-    int html;
-};
+typedef struct {
+    char url[BNET_MAX_URL];
+    char title[160];
+} link_entry_t;
 
-static struct browser b;
+typedef struct {
+    volatile int state;   /* 0 running, 1 done, 2 failed, -1 canceled */
+    int cancel;
+    pxe_thread_t tid;
+    bnet_request_t req;
+    char url[BNET_MAX_URL];
+    uint8_t* body;
+    size_t body_len;
+    int rc;
+    uint8_t* post_body;
+} fetch_task_t;
 
-static void copy_address(char dst[WEB_URL_CAP], const char* text) {
-    size_t n = strlen(text);
-    if (n >= WEB_URL_CAP) n = WEB_URL_CAP - 1;
-    memmove(dst, text, n);
+static int fetch_is_canceled(void* user) {
+    fetch_task_t* t = (fetch_task_t*)user;
+    return t && t->cancel;
+}
+
+typedef struct {
+    char url[BNET_MAX_URL];
+    char active_url[BNET_MAX_URL];
+    char title[160];
+    char status[200];
+    bengine_doc_t* doc;
+    fetch_task_t* task;
+    int scroll_y;
+    int loading;
+    int rendered_log;
+    int hist_count;
+    int hist_pos;
+    char hist_url[MAX_HISTORY][BNET_MAX_URL];
+    char hist_title[MAX_HISTORY][120];
+    int find_open;
+    char find_text[128];
+    int find_len;
+    int find_result;
+    int find_len_total;
+} tab_t;
+
+typedef struct {
+    bnet_download_t* job;
+    int state;
+    int width_tab;
+    char url[BNET_MAX_URL];
+    char path[260];
+    char name[120];
+    uint64_t received;
+    int64_t total;
+} download_item_t;
+
+static pxe_win_surface_t g_surf;
+static int g_wid = -1;
+static int g_running = 1;
+static int g_dirty = 1;
+static tab_t g_tabs[MAX_TABS];
+static int g_tab_count = 1;
+static int g_active = 0;
+
+static int g_addr_focus = 0;
+static char g_addr_edit[BNET_MAX_URL];
+static int g_addr_len = 0;
+static int g_addr_cursor = 0;
+
+static link_entry_t g_bookmarks[MAX_BOOKMARKS];
+static int g_bookmark_count = 0;
+static int g_bookmarks_open = 0;
+static int g_downloads_open = 0;
+static download_item_t g_downloads[MAX_DOWNLOADS];
+static int g_download_count = 0;
+static char g_browser_dir[96];
+static char g_downloads_dir[96];
+static char g_hover_url[BNET_MAX_URL];
+static char g_status_flash[200];
+static int g_status_flash_ms = 0;
+static uint64_t g_last_anim_ns = 0;
+static int g_pc_spin = 0;
+
+static const char* home_html =
+    "<!doctype html><html><head><title>Neko Browse</title><style>"
+    "body{margin:0;background:#f4f6fb;color:#1b2436;font-family:sans-serif}"
+    ".hero{padding:46px 40px 22px 40px;background:#e8eefc}"
+    "h1{margin:0 0 8px 0;font-size:34px;color:#1d4ed8}"
+    ".sub{color:#526178;font-size:15px}"
+    ".cards{display:flex;gap:14px;padding:18px 40px;flex-wrap:wrap}"
+    ".card{flex-grow:1;min-width:180px;background:#ffffff;border:1px solid #cfd9e8;"
+    "padding:14px 16px;border-radius:10px}"
+    ".card h3{margin:0 0 6px 0;font-size:17px;color:#111827}"
+    ".card p{margin:0;color:#516074;font-size:13px;line-height:1.5}"
+    "a{color:#2563eb;text-decoration:underline}"
+    "</style></head><body>"
+    "<div class='hero'><h1>Neko Browse v2</h1>"
+    "<div class='sub'>A native HTML5/CSS3 browser with TLS 1.3, proxy, tabs, forms and downloads.</div></div>"
+    "<div class='cards'>"
+    "<div class='card'><h3>HTTPS &amp; TLS</h3><p>Enter any http:// or https:// address above. "
+    "Certificates are verified with the bundled CCADB root store.</p></div>"
+    "<div class='card'><h3>Navigation</h3><p>Ctrl+L address &middot; Ctrl+T new tab &middot; "
+    "Ctrl+W close tab &middot; Ctrl+R reload &middot; F11 fullscreen &middot; Alt+F10 maximize</p></div>"
+    "<div class='card'><h3>Try it</h3><p><a href='https://example.com/'>https://example.com</a><br>"
+    "<a href='http://neverssl.com/'>http://neverssl.com</a></p></div>"
+    "</div></body></html>";
+
+/* ------------------------------------------------------------------ */
+/* Utility helpers                                                     */
+/* ------------------------------------------------------------------ */
+static void copy_str(char* dst, size_t cap, const char* src) {
+    if (!dst || !cap) return;
+    if (!src) { dst[0] = 0; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memmove(dst, src, n);
     dst[n] = 0;
 }
 
-static int visible_lines(void) {
-    int n = (b.surf.height - NAV_HEIGHT - FOOT_HEIGHT - 16) / LINE_HEIGHT;
-    return n > 0 ? n : 1;
+static uint64_t now_ns(void) { return pxe_get_time_ns(); }
+
+static void flash_status(const char* text) {
+    copy_str(g_status_flash, sizeof(g_status_flash), text);
+    g_status_flash_ms = 3500;
+    g_last_anim_ns = now_ns();
+    g_dirty = 1;
 }
 
-static void scroll_by(int delta) {
-    int last = (int)b.page.lines - visible_lines();
-    if (last < 0) last = 0;
-    b.scroll += delta;
-    if (b.scroll < 0) b.scroll = 0;
-    if (b.scroll > last) b.scroll = last;
-    b.dirty = 1;
+static void path_join(char* out, size_t cap, const char* dir, const char* name) {
+    snprintf(out, cap, "%s\\%s", dir, name);
 }
 
-static void layout(void) {
-    int columns = (b.surf.width - 2 * PAGE_INSET - 10) / 8;
-    web_layout(b.body, b.length, b.html, (unsigned)(columns > 4 ? columns : 4), &b.page);
-    scroll_by(0);
+static void init_paths(void) {
+    if (bsys_browser_dir(g_browser_dir, sizeof(g_browser_dir)) != 0)
+        bsys_system_path(g_browser_dir, sizeof(g_browser_dir), "system\\browser");
+    bsys_mkdir(g_browser_dir);
+    bsys_system_path(g_downloads_dir, sizeof(g_downloads_dir), "Downloads");
+    bsys_mkdir(g_downloads_dir);
+    char dir2[96];
+    bsys_system_path(dir2, sizeof(dir2), "system");
+    bsys_mkdir(dir2);
 }
 
-static void set_page(const char* body, size_t length, int html, const char* status) {
-    b.body = body;
-    b.length = length;
-    b.html = html;
-    b.scroll = 0;
-    snprintf(b.status, sizeof(b.status), "%s", status);
-    layout();
-}
-
-static void message(const char* text) { set_page(text, strlen(text), 0, text); }
-
-static void cancel(void) {
-    if (b.handle > 0) pxe_net_close(b.handle);
-    b.handle = 0;
-    b.phase = 0;
-}
-
-static void failure(int rc) {
-    char diagnostic[96];
-    snprintf(diagnostic, sizeof(diagnostic), "[BROWSE] Network request failed: %d (%u bytes)",
-             rc, (unsigned)b.received);
-    pxe_debug_log(diagnostic);
-    cancel();
-    switch (rc) {
-        case -11: message("Network is busy. Try again after DHCP or the current request finishes."); break;
-        case -28: message("Response exceeds the 64 KiB preview limit."); break;
-        case -110: message("The network request timed out."); break;
-        default: message("Network request failed. Check the address and IPCONFIG."); break;
+static void save_entries(const char* filename, const link_entry_t* list, int count) {
+    char path[220];
+    path_join(path, sizeof(path), g_browser_dir, filename);
+    size_t cap = 65536;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return;
+    size_t len = 0;
+    for (int i = 0; i < count; ++i) {
+        int n = snprintf(buf + len, cap - len, "%s\t%s\n", list[i].url, list[i].title);
+        if (n <= 0 || (size_t)n >= cap - len) break;
+        len += (size_t)n;
     }
+    (void)bsys_write_file(path, buf, len);
+    free(buf);
 }
 
-static void open_connection(uint32_t ip) {
-    char request[PXE_NET_REQUEST_MAX];
-    char authority[264];
-    if (b.url.port == 80) snprintf(authority, sizeof(authority), "%s", b.url.host);
-    else snprintf(authority, sizeof(authority), "%s:%u", b.url.host, (unsigned)b.url.port);
-    int n = snprintf(request, sizeof(request),
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: NekoBrowse/0.1\r\n"
-        "Accept: text/html, text/plain\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        b.url.target, authority);
-    if (n <= 0 || (size_t)n >= sizeof(request)) { message("The URL is too long."); return; }
-    b.received = 0;
-    b.handle = pxe_net_exchange_begin(ip, b.url.port, request, (size_t)n);
-    if (b.handle < 0) { failure(b.handle); return; }
-    b.phase = 2;
-    message("Loading HTTP page...");
-}
-
-static void load(const char* address) {
-    cancel();
-    b.log_render = 0;
-    copy_address(b.active, address);
-    copy_address(b.address, address);
-    b.cursor = (int)strlen(b.address);
-    b.focus = b.select_all = 0;
-    if (!b.active[0]) {
-        set_page(home, sizeof(home) - 1, 1, "Ready | Static HTTP preview");
-        return;
-    }
-    int rc = web_url_parse(b.active, &b.url);
-    if (rc == WEB_UNSUPPORTED) { message("Only plain HTTP is supported. HTTPS is unavailable."); return; }
-    if (rc != WEB_OK) { message("Invalid HTTP address."); return; }
-    if (b.url.ip) { open_connection(b.url.ip); return; }
-    b.handle = pxe_net_resolve_begin(b.url.host);
-    if (b.handle < 0) { failure(b.handle); return; }
-    b.phase = 1;
-    message("Resolving host...");
-}
-
-static void visit(const char* address) {
-    if (strcmp(address, b.history[b.hist_pos])) {
-        if (b.hist_pos == HISTORY - 1) {
-            memmove(b.history, b.history + 1, (HISTORY - 1) * sizeof(b.history[0]));
-            --b.hist_pos;
+static void load_entries(const char* filename, link_entry_t* list, int max, int* count) {
+    char path[220];
+    path_join(path, sizeof(path), g_browser_dir, filename);
+    void* raw = NULL;
+    size_t len = 0;
+    *count = 0;
+    if (bsys_read_file(path, &raw, &len, 131072) != 0) return;
+    char* p = (char*)raw;
+    char* end = p + len;
+    while (p < end && *count < max) {
+        char* nl = p;
+        while (nl < end && *nl != '\n' && *nl != '\r') ++nl;
+        char* next = nl;
+        while (next < end && (*next == '\n' || *next == '\r')) ++next;
+        char* tab = p;
+        while (tab < nl && *tab != '\t') ++tab;
+        if (tab < nl && tab > p) {
+            size_t ul = (size_t)(tab - p);
+            if (ul >= sizeof(list[0].url)) ul = sizeof(list[0].url) - 1;
+            memcpy(list[*count].url, p, ul);
+            list[*count].url[ul] = 0;
+            size_t tl = (size_t)(nl - tab - 1);
+            if (tl >= sizeof(list[0].title)) tl = sizeof(list[0].title) - 1;
+            memcpy(list[*count].title, tab + 1, tl);
+            list[*count].title[tl] = 0;
+            (*count)++;
         }
-        copy_address(b.history[++b.hist_pos], address);
-        b.hist_count = b.hist_pos + 1;
+        p = next;
     }
-    b.redirects = 0;
-    load(b.history[b.hist_pos]);
+    free(raw);
 }
 
-static void go_history(int delta) {
-    int pos = b.hist_pos + delta;
-    if (pos < 0 || pos >= b.hist_count) return;
-    b.hist_pos = pos;
-    b.redirects = 0;
-    load(b.history[pos]);
+static void bookmarks_load(void) {
+    load_entries("bookmarks.ini", g_bookmarks, MAX_BOOKMARKS, &g_bookmark_count);
+}
+static void bookmarks_save(void) {
+    save_entries("bookmarks.ini", g_bookmarks, g_bookmark_count);
 }
 
-static void network_tick(void) {
-    uint32_t result;
-    int rc = pxe_net_poll(b.handle, &result);
-    if (rc < 0) { failure(rc); return; }
-    if (b.phase == 1) {
-        if (rc == 1) { cancel(); open_connection(result); }
-        return;
-    }
-    if (result > sizeof(b.wire)) { failure(-28); return; }
-    if (!rc && result == b.received) return;
-    for (; b.received < result;) {
-        int n = pxe_net_read(b.handle, b.received, b.wire + b.received, result - b.received);
-        if (n <= 0) { failure(n); return; }
-        b.received += (size_t)n;
-    }
-    web_response_t response;
-    rc = web_http_parse(b.wire, b.received, rc == 1, &response);
-    if (rc == WEB_INCOMPLETE) return;
-    cancel();
-    if (rc == WEB_REDIRECT) {
-        char dest[WEB_URL_CAP];
-        if (++b.redirects > 5) message("Too many HTTP redirects.");
-        else if (web_follow(&b.url, response.location, dest) != WEB_OK) message("Redirect requires HTTPS or an unsupported URL.");
-        else load(dest);
-    } else if (rc == WEB_UNSUPPORTED) {
-        message("Only uncompressed HTML and plain text can be displayed.");
-    } else if (rc != WEB_OK) {
-        pxe_debug_log("[BROWSE] Invalid or incomplete HTTP response");
-        message("The server returned an invalid or incomplete HTTP response.");
+static void history_append(const char* url, const char* title) {
+    if (!url || !url[0]) return;
+    link_entry_t hist[MAX_HISTORY];
+    int count = 0;
+    load_entries("history.ini", hist, MAX_HISTORY, &count);
+    if (count > 0 && strcmp(hist[count - 1].url, url) == 0) {
+        copy_str(hist[count - 1].title, sizeof(hist[0].title), title);
     } else {
-        char status[80];
-        snprintf(status, sizeof(status), "HTTP %d | %u bytes | Not secure", response.status, (unsigned)response.length);
-        set_page(response.body, response.length, response.html, status);
-        b.log_render = response.status == 200 && response.html && b.page.run_count != 0;
-    }
-}
-
-static void button(int x, int w, const char* label, int enabled, int filled) {
-    pxe_fill_rect(&b.surf, x, 13, w, 27, filled ? ACCENT : WHITE);
-    if (!filled) pxe_draw_rect(&b.surf, x, 13, w, 27, BORDER);
-    pxe_draw_text(&b.surf, x + (w - pxe_text_width(label)) / 2, 19, label, filled ? WHITE : enabled ? INK : MUTED);
-}
-
-static int addr_start(void) {
-    int width = b.surf.width - 257;
-    int n = width > 16 ? width / 8 : 1;
-    int length = (int)strlen(b.address);
-    int cursor = b.focus ? b.cursor : length;
-    return cursor >= n ? cursor - n + 1 : 0;
-}
-
-static void draw(void) {
-    const pxe_win_surface_t* s = &b.surf;
-    if (!s->pixels) return;
-    int right = s->width;
-    pxe_fill_rect(s, 0, 0, right, s->height, WHITE);
-    pxe_fill_rect(s, 0, 0, right, NAV_HEIGHT, BACKDROP);
-    pxe_draw_hline(s, 0, NAV_HEIGHT - 1, right, BORDER);
-    button(10, 31, "<", b.hist_pos > 0, 0);
-    button(46, 31, ">", b.hist_pos + 1 < b.hist_count, 0);
-    button(82, 62, b.handle ? "Stop" : "Reload", 1, 0);
-    button(149, 47, "Home", 1, 0);
-    pxe_fill_rect(s, 204, 11, right - 260, 30, WHITE);
-    pxe_draw_rect(s, 204, 11, right - 260, 30, b.focus ? ACCENT : BORDER);
-    button(right - 49, 39, "Go", 1, 1);
-    int start = addr_start();
-    char label[WEB_URL_CAP];
-    utf8_clip_by_pixels(b.address[0] ? b.address + start : "Enter an HTTP address", right - 280, 0, label, sizeof(label));
-    if (b.focus && b.select_all && b.address[0]) pxe_fill_rect(s, 212, 17, pxe_text_width(label), 18, BACKDROP);
-    pxe_draw_text(s, 212, 18, label, b.address[0] ? INK : MUTED);
-    if (b.focus && !b.select_all && b.cursor >= start)
-        pxe_draw_vline(s, 212 + (b.cursor - start) * 8, 17, 18, ACCENT);
-
-    char run_text[WEB_URL_CAP * 2];
-    for (unsigned i = 0; i < b.page.run_count; ++i) {
-        const web_run_t* run = &b.page.runs[i];
-        int row = (int)run->line - b.scroll;
-        if (row < 0) continue;
-        if (row >= visible_lines()) break;
-        if (run->length >= sizeof(run_text)) continue;
-        memcpy(run_text, b.page.text + run->offset, run->length);
-        run_text[run->length] = 0;
-        int x = PAGE_INSET + run->column * 8;
-        int y = NAV_HEIGHT + 10 + row * LINE_HEIGHT;
-        uint32_t color = run->link ? ACCENT : run->style & WEB_STYLE_MONO ? MUTED : INK;
-        if (run->style & WEB_STYLE_HEADING) {
-            pxe_fill_rect(s, x - 11, y + 2, 3, 12, ACCENT);
-            pxe_draw_text(s, x + 1, y, run_text, color);
+        if (count >= MAX_HISTORY) {
+            memmove(&hist[0], &hist[1], (size_t)(MAX_HISTORY - 1) * sizeof(hist[0]));
+            count = MAX_HISTORY - 1;
         }
-        pxe_draw_text(s, x, y, run_text, color);
-        if (run->link) pxe_draw_hline(s, x, y + 16, pxe_text_width(run_text), ACCENT);
+        copy_str(hist[count].url, sizeof(hist[0].url), url);
+        copy_str(hist[count].title, sizeof(hist[0].title), title);
+        count++;
     }
-    int footer = s->height - FOOT_HEIGHT;
-    if ((int)b.page.lines > visible_lines()) {
-        int track = footer - NAV_HEIGHT - 8;
-        int thumb = track * visible_lines() / (int)b.page.lines;
-        if (thumb < 8) thumb = 8;
-        if (track > thumb) {
-            int y = NAV_HEIGHT + 4 + (track - thumb) * b.scroll / ((int)b.page.lines - visible_lines());
-            pxe_fill_rect(s, right - 8, y, 4, thumb, BORDER);
+    save_entries("history.ini", hist, count);
+}
+
+static void bookmark_toggle_current(void) {
+    tab_t* tab = &g_tabs[g_active];
+    if (!tab->active_url[0]) return;
+    for (int i = 0; i < g_bookmark_count; ++i) {
+        if (strcmp(g_bookmarks[i].url, tab->active_url) == 0) {
+            memmove(&g_bookmarks[i], &g_bookmarks[i + 1],
+                    (size_t)(g_bookmark_count - i - 1) * sizeof(g_bookmarks[0]));
+            g_bookmark_count--;
+            bookmarks_save();
+            flash_status(tab->title[0] ? "Bookmark removed" : "Bookmark removed");
+            return;
         }
     }
-    pxe_fill_rect(s, 0, footer, right, FOOT_HEIGHT, BACKDROP);
-    pxe_draw_hline(s, 0, footer, right, BORDER);
-    utf8_clip_by_pixels(b.page.clipped ? "Preview truncated | Document layout limit reached" : b.status,
-                       right - 28, 0, label, sizeof(label));
-    pxe_draw_text(s, 12, footer + 4, label, MUTED);
-    if (pxe_win_present(b.wid) >= 0 && b.log_render) {
-        pxe_debug_log("[BROWSE] HTTP HTML rendered");
-        b.log_render = 0;
+    if (g_bookmark_count >= MAX_BOOKMARKS) {
+        memmove(&g_bookmarks[0], &g_bookmarks[1],
+                (size_t)(MAX_BOOKMARKS - 1) * sizeof(g_bookmarks[0]));
+        g_bookmark_count = MAX_BOOKMARKS - 1;
     }
-    b.dirty = 0;
+    copy_str(g_bookmarks[g_bookmark_count].url, sizeof(g_bookmarks[0].url), tab->active_url);
+    copy_str(g_bookmarks[g_bookmark_count].title, sizeof(g_bookmarks[0].title),
+             tab->title[0] ? tab->title : tab->active_url);
+    g_bookmark_count++;
+    bookmarks_save();
+    flash_status("Bookmarked");
 }
 
-static void click_page(int x, int y) {
-    if (!b.body || (b.active[0] && web_url_parse(b.active, &b.url) != WEB_OK)) return;
-    int row = (y - NAV_HEIGHT - 10) / LINE_HEIGHT;
-    if (y < NAV_HEIGHT + 10 || row >= visible_lines()) return;
-    for (unsigned i = 0; i < b.page.run_count; ++i) {
-        const web_run_t* run = &b.page.runs[i];
-        if (run->line != row + b.scroll || !run->link) continue;
-        int left = PAGE_INSET + run->column * 8;
-        if (x < left || run->length >= WEB_URL_CAP * 2) continue;
-        char label[WEB_URL_CAP * 2];
-        memcpy(label, b.page.text + run->offset, run->length);
-        label[run->length] = 0;
-        if (x >= left + pxe_text_width(label)) continue;
-        char dest[WEB_URL_CAP];
-        const char* ref = b.page.links[run->link - 1];
-        if (!b.active[0] ? (web_url_parse(ref, &b.url) == WEB_OK ? (copy_address(dest, ref), 1) : 0)
-                          : web_follow(&b.url, ref, dest) == WEB_OK) visit(dest);
-        else { snprintf(b.status, sizeof(b.status), "This link needs HTTPS or an unsupported URL."); b.dirty = 1; }
+static int is_bookmarked(const char* url) {
+    if (!url) return 0;
+    for (int i = 0; i < g_bookmark_count; ++i)
+        if (strcmp(g_bookmarks[i].url, url) == 0) return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Loading pages                                                       */
+/* ------------------------------------------------------------------ */
+static void* fetch_thread_main(void* arg) {
+    fetch_task_t* t = (fetch_task_t*)arg;
+    uint8_t* body = NULL;
+    size_t len = 0;
+    int rc = bnet_fetch(t->url, &t->req, &body, &len);
+    t->body = body;
+    t->body_len = len;
+    t->rc = rc;
+    __atomic_store_n(&t->state, rc == BNET_OK ? 1 : 2, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void tab_free_doc(tab_t* tab) {
+    if (tab->doc) {
+        bengine_free(tab->doc);
+        tab->doc = NULL;
+    }
+}
+
+static void tab_doc_changed(tab_t* tab) {
+    if (!tab->doc) return;
+    int vw = g_surf.width > 0 ? g_surf.width : 800;
+    int vh = g_surf.height - TOP_H - STATUS_H;
+    if (vh < 40) vh = 40;
+    bengine_layout(tab->doc, vw, vh);
+    const char* t = bengine_title(tab->doc);
+    if (t && t[0]) copy_str(tab->title, sizeof(tab->title), t);
+    g_dirty = 1;
+}
+
+static int fetch_page_sync(const char* url, uint8_t** body, size_t* len,
+                           char* content_type, size_t ct_cap) {
+    bnet_request_t req;
+    bnet_request_init(&req);
+    req.timeout_ms = 7000;
+    req.follow_redirects = 1;
+    int rc = bnet_fetch(url, &req, body, len);
+    if (content_type && ct_cap) copy_str(content_type, ct_cap, req.content_type);
+    return rc;
+}
+
+static void browser_show_message(tab_t* tab, const char* title, const char* message) {
+    char html[2048];
+    snprintf(html, sizeof(html),
+             "<!doctype html><html><head><title>%s</title><style>"
+             "body{margin:0;padding:36px;background:#f4f6fb;color:#1b2436;font-family:sans-serif}"
+             "h1{font-size:24px;color:#b91c1c;margin:0 0 12px 0}p{font-size:14px;line-height:1.6}"
+             "</style></head><body><h1>%s</h1><p>%s</p></body></html>",
+             title ? title : "Neko Browse", title ? title : "Neko Browse",
+             message ? message : "");
+    tab_free_doc(tab);
+    tab->doc = bengine_parse(html, strlen(html), tab->active_url[0] ? tab->active_url : "about:blank");
+    tab->scroll_y = 0;
+    if (tab->doc) {
+        copy_str(tab->title, sizeof(tab->title), title ? title : "Neko Browse");
+        tab_doc_changed(tab);
+    }
+}
+
+static void browser_download_bytes(const char* url, const uint8_t* data, size_t len) {
+    if (g_download_count >= MAX_DOWNLOADS) {
+        flash_status("Download list is full");
         return;
     }
+    download_item_t* d = &g_downloads[g_download_count];
+    memset(d, 0, sizeof(*d));
+    copy_str(d->url, sizeof(d->url), url);
+    const char* base = strrchr(url, '/');
+    base = base ? base + 1 : url;
+    char safe[100];
+    int n = 0;
+    for (const char* p = base; *p && n < 90; ++p) {
+        char c = *p;
+        if (c == '?' || c == '#') break;
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '"' ||
+            c == '<' || c == '>' || c == '|') c = '_';
+        safe[n++] = c;
+    }
+    if (n == 0) { safe[0] = 'd'; safe[1] = 'o'; safe[2] = 'w'; safe[3] = 'n';
+                  safe[4] = 'l'; safe[5] = 'o'; safe[6] = 'a'; safe[7] = 'd';
+                  safe[8] = '.'; safe[9] = 'b'; safe[10] = 'i'; safe[11] = 'n'; n = 12; }
+    safe[n] = 0;
+    if (!strchr(safe, '.')) {
+        if (n < 88) { safe[n++] = '.'; safe[n++] = 'b'; safe[n++] = 'i'; safe[n++] = 'n'; safe[n] = 0; }
+    }
+    copy_str(d->name, sizeof(d->name), safe);
+    char path[260];
+    path_join(path, sizeof(path), g_downloads_dir, safe);
+    if (bsys_write_file(path, data, len) != 0) {
+        flash_status("Download failed: disk write error");
+        return;
+    }
+    copy_str(d->path, sizeof(d->path), path);
+    d->state = BNET_DL_DONE;
+    d->received = len;
+    d->total = (int64_t)len;
+    g_download_count++;
+    char msg[200];
+    snprintf(msg, sizeof(msg), "Downloaded %u bytes to %s", (unsigned)len, path);
+    flash_status(msg);
 }
 
-static void insert(char c) {
-    if ((unsigned char)c <= 32 || (unsigned char)c >= 127) return;
-    if (b.select_all) { b.address[0] = 0; b.cursor = b.select_all = 0; }
-    size_t len = strlen(b.address);
-    if (len + 1 >= sizeof(b.address)) return;
-    memmove(b.address + b.cursor + 1, b.address + b.cursor, len + 1 - (size_t)b.cursor);
-    b.address[b.cursor++] = c;
+static void browser_parse_document(tab_t* tab, const uint8_t* body, size_t len,
+                                   const char* url, const char* content_type) {
+    tab_free_doc(tab);
+    copy_str(tab->active_url, sizeof(tab->active_url), url);
+    copy_str(tab->url, sizeof(tab->url), url);
+    tab->scroll_y = 0;
+    tab->doc = bengine_parse((const char*)body, len, url);
+    if (!tab->doc) {
+        browser_show_message(tab, "Out of memory", "The page could not be parsed.");
+        return;
+    }
+    /* Stylesheets (synchronous, bounded). */
+    b_url_t css[BENGINE_MAX_STYLESHEETS];
+    int ncss = bengine_collect_stylesheets(tab->doc, css, 12);
+    for (int i = 0; i < ncss; ++i) {
+        uint8_t* cb = NULL; size_t clen = 0; char ctype[64] = "";
+        if (fetch_page_sync(css[i].url, &cb, &clen, ctype, sizeof(ctype)) == BNET_OK && cb) {
+            /* bengine_add_stylesheet expects NUL terminated text */
+            char* text = (char*)malloc(clen + 1);
+            if (text) {
+                memcpy(text, cb, clen);
+                text[clen] = 0;
+                bengine_add_stylesheet(tab->doc, text, css[i].url);
+                free(text);
+            }
+            bnet_free(cb);
+        }
+    }
+    /* Images (synchronous, bounded). */
+    b_url_t imgs[BENGINE_MAX_IMAGES];
+    int nimg = bengine_collect_images(tab->doc, imgs, 24);
+    for (int i = 0; i < nimg; ++i) {
+        if (strncmp(imgs[i].url, "data:", 5) == 0) {
+            (void)bengine_set_image(tab->doc, imgs[i].url, NULL, 0);
+            continue;
+        }
+        uint8_t* ib = NULL; size_t ilen = 0; char itype[64] = "";
+        if (fetch_page_sync(imgs[i].url, &ib, &ilen, itype, sizeof(itype)) == BNET_OK && ib) {
+            (void)bengine_set_image(tab->doc, imgs[i].url, ib, ilen);
+            bnet_free(ib);
+        }
+    }
+    const char* title = bengine_title(tab->doc);
+    if (title && title[0]) copy_str(tab->title, sizeof(tab->title), title);
+    (void)content_type;
+    tab_doc_changed(tab);
 }
 
-static void key(int key, unsigned mods) {
-    if (mods & PXE_MOD_CTRL) {
-        if (key == 'l' || key == 'L') { b.focus = b.select_all = 1; b.dirty = 1; return; }
-        if (key == 'r' || key == 'R') { b.redirects = 0; load(b.active); return; }
-        if (b.focus && (key == 'a' || key == 'A')) b.select_all = 1;
-        if (b.focus && (key == 'v' || key == 'V')) {
-            char clip[WEB_URL_CAP] = {0};
-            int n = pxe_clipboard_get(clip, sizeof(clip));
-            for (int i = 0; i < n && i < WEB_URL_CAP && clip[i]; ++i) insert(clip[i]);
+static void tab_fetch_done(tab_t* tab) {
+    fetch_task_t* t = tab->task;
+    if (!t) return;
+    int state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    if (state == 0) return;
+    tab->task = NULL;
+    if (t->tid) (void)pxe_thread_join(t->tid, NULL);
+    tab->loading = 0;
+    if (t->rc != BNET_OK) {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "%s (%s)",
+                 t->req.error[0] ? t->req.error : bnet_strerror(t->rc),
+                 t->url);
+        if (g_tab_count > 0) {
+            browser_show_message(tab, t->rc == BNET_ERR_CERT ?
+                                 "Certificate verification failed" : "Page failed to load", msg);
         }
-        b.dirty = 1;
-        return;
-    }
-    if (key == PXE_KEY_ESC && !b.focus && !b.handle &&
-        pxe_win_get_state(b.wid) == PXE_WIN_STATE_FULLSCREEN) {
-        if (pxe_win_set_state(b.wid, PXE_WIN_STATE_NORMAL) == 0) {
-            if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
-            b.dirty = 1;
+        snprintf(tab->status, sizeof(tab->status), "Error: %s", t->req.error[0] ? t->req.error : bnet_strerror(t->rc));
+        g_dirty = 1;
+    } else {
+        int status = t->req.status;
+        char status_line[160];
+        snprintf(status_line, sizeof(status_line), "HTTP %d %s%s | %u bytes",
+                 status, t->req.final_url[0] ? t->req.final_url : t->url,
+                 t->req.reused_connection ? " (keep-alive)" : "",
+                 (unsigned)t->body_len);
+        copy_str(tab->status, sizeof(tab->status), status_line);
+        const char* ct = t->req.content_type;
+        int is_html = 0;
+        if (!ct[0]) is_html = 1;
+        else if (strstr(ct, "text/html") || strstr(ct, "application/xhtml")) is_html = 1;
+        else if (strstr(ct, "text/plain")) is_html = 1;
+        if (is_html && t->body) {
+            copy_str(tab->active_url, sizeof(tab->active_url), t->req.final_url);
+            copy_str(tab->url, sizeof(tab->url), t->req.final_url);
+            browser_parse_document(tab, t->body, t->body_len, t->req.final_url, ct);
+            if (status == 200 && t->body_len > 0 && !tab->rendered_log) {
+                pxe_debug_log("[BROWSE] HTTP HTML rendered");
+                tab->rendered_log = 1;
+            }
+            history_append(t->req.final_url, tab->title);
+        } else if (t->body) {
+            /* Non-renderable content: save into Downloads. */
+            browser_download_bytes(t->req.final_url, t->body, t->body_len);
+            char msg[200];
+            snprintf(msg, sizeof(msg), "Downloaded content to %s", g_downloads_dir);
+            browser_show_message(tab, "Download", msg);
         }
-        return;
     }
-    if (key == PXE_KEY_F11) {
-        int cur = pxe_win_get_state(b.wid);
-        int target = cur == PXE_WIN_STATE_FULLSCREEN
-                         ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
-        if (pxe_win_set_state(b.wid, target) == 0) {
-            if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
-            b.dirty = 1;
-        }
-        return;
-    }
-    if (key == PXE_KEY_ESC && b.handle) { cancel(); message("Stopped."); return; }
-    if (key == PXE_KEY_F5) { b.redirects = 0; load(b.active); return; }
-    if (!b.focus) {
-        if (key == PXE_KEY_DOWN) scroll_by(1);
-        else if (key == PXE_KEY_UP) scroll_by(-1);
-        else if (key == PXE_KEY_PGDN) scroll_by(visible_lines());
-        else if (key == PXE_KEY_PGUP) scroll_by(-visible_lines());
-        else if (key == PXE_KEY_HOME) scroll_by(-b.scroll);
-        else if (key == PXE_KEY_END) scroll_by((int)b.page.lines);
-        return;
-    }
-    int len = (int)strlen(b.address);
-    if (key == PXE_KEY_ENTER) visit(b.address);
-    else if (key == PXE_KEY_ESC) { copy_address(b.address, b.active); b.cursor = (int)strlen(b.address); b.focus = b.select_all = 0; }
-    else if (key == PXE_KEY_BACKSPACE || key == PXE_KEY_DELETE) {
-        if (b.select_all) { b.address[0] = 0; b.cursor = b.select_all = 0; }
-        else {
-            if (key == PXE_KEY_BACKSPACE && b.cursor > 0) --b.cursor;
-            else if (key == PXE_KEY_BACKSPACE) return;
-            if (b.cursor < len) memmove(b.address + b.cursor, b.address + b.cursor + 1, (size_t)(len - b.cursor));
-        }
-    } else if (key == PXE_KEY_LEFT || key == PXE_KEY_RIGHT || key == PXE_KEY_HOME || key == PXE_KEY_END) {
-        if (key == PXE_KEY_HOME || (b.select_all && key == PXE_KEY_LEFT)) b.cursor = 0;
-        else if (key == PXE_KEY_END || b.select_all) b.cursor = len;
-        else if (key == PXE_KEY_LEFT && b.cursor > 0) --b.cursor;
-        else if (key == PXE_KEY_RIGHT && b.cursor < len) ++b.cursor;
-        b.select_all = 0;
-    } else if (key > 32 && key < 127) insert((char)key);
-    b.dirty = 1;
+    if (t->body) bnet_free(t->body);
+    if (t->post_body) free(t->post_body);
+    free(t);
+    g_dirty = 1;
 }
 
-static void event(const pxe_event_t* ev) {
-    if (ev->type == PXE_EV_CLOSE) b.closed = 1;
-    else if (ev->type == PXE_EV_REDRAW) b.dirty = 1;
-    else if (ev->type == PXE_EV_ACTIVATE && ev->text[0]) visit(ev->text);
-    else if (ev->type == PXE_EV_RESIZE) { if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout(); }
-    else if (ev->type == PXE_EV_STATE_CHANGE) {
-        if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
-        b.dirty = 1;
+static void tab_load_ex(tab_t* tab, const char* address, int method,
+                        const void* post_body, size_t post_len,
+                        const char* content_type, int record_history) {
+    if (tab->task) return;
+    char url[BNET_MAX_URL];
+    copy_str(url, sizeof(url), address);
+    if (!url[0]) {
+        browser_parse_document(tab, (const uint8_t*)home_html, strlen(home_html),
+                               "neko://home", "text/html; charset=utf-8");
+        copy_str(tab->active_url, sizeof(tab->active_url), "");
+        copy_str(tab->url, sizeof(tab->url), "");
+        return;
     }
-    else if (ev->type == PXE_EV_MOUSE_WHEEL) scroll_by(ev->arg0 > 0 ? -3 : 3);
-    else if (ev->type == PXE_EV_KEY_DOWN) key(ev->key, ev->modifiers);
-    else if (ev->type == PXE_EV_MOUSE_DOWN && (ev->buttons & PXE_BTN_LEFT)) {
-        int x = ev->x, y = ev->y;
-        if (y >= 10 && y < 42) {
-            if (x >= 10 && x < 41) go_history(-1);
-            else if (x >= 46 && x < 77) go_history(1);
-            else if (x >= 82 && x < 144) {
-                if (b.handle) { cancel(); message("Stopped."); }
-                else { b.redirects = 0; load(b.active); }
-            } else if (x >= 149 && x < 196) visit("");
-            else if (x >= 204 && x < b.surf.width - 56) {
-                b.cursor = addr_start() + (x <= 212 ? 0 : (x - 212) / 8);
-                int len = (int)strlen(b.address);
-                if (b.cursor > len) b.cursor = len;
-                b.focus = 1; b.select_all = 0; b.dirty = 1;
-            } else if (x >= b.surf.width - 49) visit(b.address);
-        } else if (y >= NAV_HEIGHT && y < b.surf.height - FOOT_HEIGHT) {
-            b.focus = b.select_all = 0;
-            click_page(x, y);
-            b.dirty = 1;
+    if (!strstr(url, "://")) {
+        char tmp[BNET_MAX_URL];
+        snprintf(tmp, sizeof(tmp), "http://%s", url);
+        copy_str(url, sizeof(url), tmp);
+    }
+    bnet_url_t parsed;
+    if (bnet_url_parse(url, &parsed) != BNET_OK) {
+        browser_show_message(tab, "Invalid address", "Enter an http:// or https:// URL.");
+        return;
+    }
+    fetch_task_t* t = (fetch_task_t*)calloc(1, sizeof(*t));
+    if (!t) { browser_show_message(tab, "Out of memory", "Cannot start a network request."); return; }
+    copy_str(t->url, sizeof(t->url), url);
+    bnet_request_init(&t->req);
+    t->req.method = method;
+    t->req.timeout_ms = BNET_DEFAULT_TIMEOUT_MS;
+    t->req.follow_redirects = 1;
+    t->req.cancel_user = t;
+    t->req.is_canceled = fetch_is_canceled;
+    if (method == BNET_METHOD_POST && post_body && post_len) {
+        t->post_body = (uint8_t*)malloc(post_len);
+        if (!t->post_body) { free(t); browser_show_message(tab, "Out of memory", "Cannot start a POST request."); return; }
+        memcpy(t->post_body, post_body, post_len);
+        t->req.body = t->post_body;
+        t->req.body_len = post_len;
+        t->req.post_content_type = content_type && content_type[0] ? content_type : "application/x-www-form-urlencoded";
+    }
+    tab->task = t;
+    tab->loading = 1;
+    tab->rendered_log = 0;
+    copy_str(tab->url, sizeof(tab->url), url);
+    if (record_history) {
+        /* Reserve history at load completion (redirects resolve final URL). */
+    }
+    copy_str(tab->status, sizeof(tab->status), "Loading...");
+    if (pxe_thread_create_ex(&t->tid, fetch_thread_main, t, 256 * 1024, NULL) != 0) {
+        tab->task = NULL;
+        tab->loading = 0;
+        free(t);
+        browser_show_message(tab, "Thread error", "Unable to start network worker.");
+        return;
+    }
+    g_dirty = 1;
+}
+
+static void tab_load(tab_t* tab, const char* address) {
+    if (!address) address = "";
+    if (strcmp(address, tab->active_url) != 0 && tab->hist_pos + 1 < MAX_HISTORY &&
+        address[0]) {
+        /* push new entry after current position */
+        int next = tab->hist_pos + 1;
+        if (tab->hist_count > next) tab->hist_count = next;
+        copy_str(tab->hist_url[tab->hist_count], sizeof(tab->hist_url[0]), address);
+        copy_str(tab->hist_title[tab->hist_count], sizeof(tab->hist_title[0]), address);
+        tab->hist_count++;
+        tab->hist_pos = tab->hist_count - 1;
+    }
+    tab_load_ex(tab, address, BNET_METHOD_GET, NULL, 0, NULL, 0);
+}
+
+static void tab_go_history(tab_t* tab, int delta) {
+    if (tab->task) return;
+    int pos = tab->hist_pos + delta;
+    if (pos < 0 || pos >= tab->hist_count) return;
+    tab->hist_pos = pos;
+    tab_load_ex(tab, tab->hist_url[pos], BNET_METHOD_GET, NULL, 0, NULL, 0);
+}
+
+static void tab_submit_form(tab_t* tab, bnode_t* form, bnode_t* submitter) {
+    if (!tab->doc || tab->task) return;
+    bengine_submit_t sub;
+    if (bengine_form_submit(tab->doc, form, submitter, &sub) != 0) return;
+    if (strcmp(sub.method, "POST") == 0) {
+        tab_load_ex(tab, sub.url, BNET_METHOD_POST, sub.data, sub.data_len,
+                    sub.content_type, 0);
+    } else {
+        tab_load(tab, sub.url);
+    }
+    bengine_submit_free(&sub);
+}
+
+static void tab_create(const char* address) {
+    if (g_tab_count >= MAX_TABS) { flash_status("Tab limit reached"); return; }
+    int i = g_tab_count++;
+    memset(&g_tabs[i], 0, sizeof(g_tabs[i]));
+    g_active = i;
+    g_dirty = 1;
+    if (address && address[0]) tab_load(&g_tabs[i], address);
+    else {
+        copy_str(g_tabs[i].hist_url[0], sizeof(g_tabs[i].hist_url[0]), "");
+        g_tabs[i].hist_count = 1;
+        g_tabs[i].hist_pos = 0;
+        tab_load_ex(&g_tabs[i], "", BNET_METHOD_GET, NULL, 0, NULL, 0);
+    }
+}
+
+static void tab_close(int idx) {
+    if (idx < 0 || idx >= g_tab_count) return;
+    if (g_tabs[idx].task) { flash_status("Wait for the page to finish loading"); return; }
+    tab_free_doc(&g_tabs[idx]);
+    if (idx < g_tab_count - 1)
+        memmove(&g_tabs[idx], &g_tabs[idx + 1], (size_t)(g_tab_count - idx - 1) * sizeof(tab_t));
+    g_tab_count--;
+    if (g_tab_count <= 0) { g_running = 0; return; }
+    if (g_active >= g_tab_count) g_active = g_tab_count - 1;
+    if (g_active > idx) g_active--;
+    g_dirty = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
+static void draw_button(int x, int y, int w, int h, const char* label, int active) {
+    pxe_fill_rect(&g_surf, x, y, w, h, active ? COL_ACCENT : COL_WHITE);
+    pxe_draw_rect(&g_surf, x, y, w, h, COL_BORDER);
+    int tw = pxe_text_width(label);
+    pxe_draw_text(&g_surf, x + (w - tw) / 2, y + (h - 14) / 2, label, active ? COL_WHITE : COL_INK);
+}
+
+static void draw_tabs(void) {
+    pxe_fill_rect(&g_surf, 0, 0, g_surf.width, TABS_H, COL_TAB);
+    int x = 0;
+    int tw = 150;
+    for (int i = 0; i < g_tab_count; ++i) {
+        tab_t* tab = &g_tabs[i];
+        int active = (i == g_active);
+        pxe_fill_rect(&g_surf, x, 0, tw, TABS_H, active ? COL_TAB_ACTIVE : COL_TAB);
+        pxe_draw_rect(&g_surf, x, 0, tw, TABS_H, COL_BORDER);
+        char label[120];
+        const char* name = tab->loading ? "Loading..." :
+                           (tab->title[0] ? tab->title : (tab->url[0] ? tab->url : "New Tab"));
+        /* simple clipping by chars */
+        int maxchars = (tw - 28) / 8;
+        int n = (int)strlen(name);
+        if (n > maxchars) n = maxchars;
+        memcpy(label, name, (size_t)n);
+        label[n] = 0;
+        pxe_draw_text(&g_surf, x + 6, 4, label, active ? COL_INK : COL_MUTED);
+        pxe_draw_text(&g_surf, x + tw - 16, 4, "x", COL_MUTED);
+        x += tw;
+    }
+    if (g_tab_count < MAX_TABS) {
+        pxe_fill_rect(&g_surf, x, 0, 28, TABS_H, COL_TAB);
+        pxe_draw_text(&g_surf, x + 8, 4, "+", COL_INK);
+    }
+}
+
+static int nav_button_x(int index) {
+    static const int widths[4] = {30, 30, 46, 46};
+    int x = 4;
+    for (int i = 0; i < index; ++i) x += widths[i] + 3;
+    return x;
+}
+
+static int nav_button_w(int index) {
+    static const int widths[4] = {30, 30, 46, 46};
+    return widths[index];
+}
+
+static int addr_box_x(void) { return nav_button_x(4); }
+static int addr_box_w(void) { return g_surf.width - addr_box_x() - 3 * 36 - 10; }
+static int right_btn_x(int index) { return g_surf.width - (3 - index) * 36 - 6; }
+
+static void draw_nav(void) {
+    pxe_fill_rect(&g_surf, 0, TABS_H, g_surf.width, NAV_H, COL_TOOL);
+    pxe_draw_hline(&g_surf, 0, TABS_H + NAV_H - 1, g_surf.width, COL_BORDER);
+    tab_t* tab = &g_tabs[g_active];
+    const char* labels[4] = {"<", ">", "Reload", "Home"};
+    for (int i = 0; i < 4; ++i) {
+        int enabled = 1;
+        if (i == 0) enabled = tab->hist_pos > 0;
+        if (i == 1) enabled = tab->hist_pos + 1 < tab->hist_count;
+        int x = nav_button_x(i), w = nav_button_w(i);
+        pxe_fill_rect(&g_surf, x, TABS_H + 3, w, NAV_H - 7, COL_WHITE);
+        pxe_draw_rect(&g_surf, x, TABS_H + 3, w, NAV_H - 7, COL_BORDER);
+        int tw = pxe_text_width(labels[i]);
+        pxe_draw_text(&g_surf, x + (w - tw) / 2, TABS_H + 9, labels[i], enabled ? COL_INK : COL_MUTED);
+    }
+    int ax = addr_box_x(), aw = addr_box_w();
+    if (aw < 80) aw = 80;
+    pxe_fill_rect(&g_surf, ax, TABS_H + 3, aw, NAV_H - 7, COL_WHITE);
+    pxe_draw_rect(&g_surf, ax, TABS_H + 3, aw, NAV_H - 7, g_addr_focus ? COL_ACCENT : COL_BORDER);
+    char text[BNET_MAX_URL + 2];
+    const char* src = g_addr_focus ? g_addr_edit : (tab->url[0] ? tab->url : "");
+    if (!src[0]) src = "Enter an http:// or https:// address";
+    int maxchars = (aw - 14) / 8;
+    if (maxchars < 4) maxchars = 4;
+    int n = (int)strlen(src);
+    int start = 0;
+    if (n > maxchars) { start = g_addr_focus ? g_addr_cursor - maxchars + 2 : n - maxchars; if (start < 0) start = 0; }
+    int copy = n - start;
+    if (copy > maxchars) copy = maxchars;
+    memcpy(text, src + start, (size_t)copy);
+    text[copy] = 0;
+    pxe_draw_text(&g_surf, ax + 6, TABS_H + 9, text, (g_addr_focus || tab->url[0]) ? COL_INK : COL_MUTED);
+    if (g_addr_focus) {
+        int cx = ax + 6 + (g_addr_cursor - start) * 8;
+        if (cx < ax + 4) cx = ax + 4;
+        if (cx > ax + aw - 6) cx = ax + aw - 6;
+        pxe_draw_vline(&g_surf, cx, TABS_H + 7, NAV_H - 15, COL_ACCENT);
+    }
+    const char* rlabels[3] = {"*", "B", "D"};
+    (void)rlabels;
+    draw_button(right_btn_x(0), TABS_H + 4, 30, NAV_H - 9,
+                is_bookmarked(tab->active_url) ? "*" : "+", is_bookmarked(tab->active_url));
+    draw_button(right_btn_x(1), TABS_H + 4, 30, NAV_H - 9, "BM", g_bookmarks_open);
+    draw_button(right_btn_x(2), TABS_H + 4, 30, NAV_H - 9, "DL", g_downloads_open);
+}
+
+static void draw_status(void) {
+    int y = g_surf.height - STATUS_H;
+    pxe_fill_rect(&g_surf, 0, y, g_surf.width, STATUS_H, COL_TOOL);
+    pxe_draw_hline(&g_surf, 0, y, g_surf.width, COL_BORDER);
+    tab_t* tab = &g_tabs[g_active];
+    char line[220];
+    if (g_status_flash_ms > 0 && g_status_flash[0]) copy_str(line, sizeof(line), g_status_flash);
+    else if (tab->find_open) {
+        snprintf(line, sizeof(line), "Find: %s%s  (%s)",
+                 tab->find_text, tab->find_len ? "" : "(type text)",
+                 tab->find_result ? "found" : "not found");
+    } else if (g_hover_url[0]) {
+        snprintf(line, sizeof(line), "%s", g_hover_url);
+    } else if (tab->loading) {
+        snprintf(line, sizeof(line), "%s%s", tab->status, g_pc_spin ? " ." : " ..");
+    } else if (tab->status[0]) {
+        snprintf(line, sizeof(line), "%s", tab->status);
+    } else {
+        line[0] = 0;
+    }
+    if ((int)strlen(line) * 8 > g_surf.width - 16) {
+        line[(g_surf.width - 16) / 8] = 0;
+    }
+    pxe_draw_text(&g_surf, 6, y + 3, line, COL_MUTED);
+}
+
+static void draw_bookmarks_menu(void) {
+    if (!g_bookmarks_open) return;
+    int rows = g_bookmark_count > 12 ? 12 : g_bookmark_count;
+    int mw = 340;
+    if (mw > g_surf.width - 8) mw = g_surf.width - 8;
+    int mh = (rows + 1) * 18 + 6;
+    int mx = g_surf.width - mw - 6;
+    int my = TOP_H + 2;
+    pxe_fill_rect(&g_surf, mx, my, mw, mh, COL_WHITE);
+    pxe_draw_rect(&g_surf, mx, my, mw, mh, COL_INK);
+    pxe_draw_text(&g_surf, mx + 6, my + 4, "Bookmarks", COL_INK);
+    if (!g_bookmark_count) pxe_draw_text(&g_surf, mx + 12, my + 24, "(empty - press Ctrl+D to add)", COL_MUTED);
+    for (int i = 0; i < rows; ++i) {
+        char line[60];
+        const char* t = g_bookmarks[i].title[0] ? g_bookmarks[i].title : g_bookmarks[i].url;
+        int n = (int)strlen(t);
+        int maxc = (mw - 16) / 8;
+        if (n > maxc) n = maxc;
+        memcpy(line, t, (size_t)n); line[n] = 0;
+        pxe_draw_text(&g_surf, mx + 8, my + 24 + i * 18, line, COL_ACCENT);
+    }
+}
+
+static void draw_downloads_menu(void) {
+    if (!g_downloads_open) return;
+    int rows = g_download_count > 10 ? 10 : g_download_count;
+    int mw = 360;
+    if (mw > g_surf.width - 8) mw = g_surf.width - 8;
+    int mh = (rows + 1) * 18 + 8;
+    int mx = g_surf.width - mw - 6;
+    int my = TOP_H + 2;
+    pxe_fill_rect(&g_surf, mx, my, mw, mh, COL_WHITE);
+    pxe_draw_rect(&g_surf, mx, my, mw, mh, COL_INK);
+    pxe_draw_text(&g_surf, mx + 6, my + 4, "Downloads", COL_INK);
+    if (!g_download_count) pxe_draw_text(&g_surf, mx + 12, my + 24, "(no downloads)", COL_MUTED);
+    for (int i = rows - 1; i >= 0; --i) {
+        download_item_t* d = &g_downloads[i];
+        char line[80];
+        int pct = 0;
+        if (d->total > 0) pct = (int)((d->received * 100) / (uint64_t)d->total);
+        snprintf(line, sizeof(line), "%s  %s%s", d->name,
+                 d->state == BNET_DL_DONE ? "done" : d->state == BNET_DL_FAILED ? "failed" :
+                 d->state == BNET_DL_CANCELED ? "canceled" : "downloading",
+                 d->total > 0 ? "" : "");
+        if ((int)strlen(line) > (mw - 16) / 8) line[(mw - 16) / 8] = 0;
+        pxe_draw_text(&g_surf, mx + 8, my + 24 + (rows - 1 - i) * 18, line,
+                      d->state == BNET_DL_DONE ? COL_OK : COL_INK);
+        (void)pct;
+    }
+}
+
+static void draw_bookmarks_menu_for_hit(int* mx, int* my, int* rows) {
+    *rows = g_bookmark_count > 12 ? 12 : g_bookmark_count;
+    int mw = 340;
+    if (mw > g_surf.width - 8) mw = g_surf.width - 8;
+    *mx = g_surf.width - mw - 6;
+    *my = TOP_H + 2;
+}
+
+static void render(void) {
+    if (!g_surf.pixels) return;
+    pxe_fill_rect(&g_surf, 0, 0, g_surf.width, g_surf.height, COL_BG);
+    int page_h = g_surf.height - TOP_H - STATUS_H;
+    if (page_h < 1) page_h = 1;
+    tab_t* tab = &g_tabs[g_active];
+    if (tab->doc) {
+        uint32_t* pixels = (uint32_t*)g_surf.pixels + (size_t)TOP_H * (size_t)g_surf.stride;
+        bengine_render(tab->doc, pixels, g_surf.stride, g_surf.width, page_h, tab->scroll_y);
+    } else {
+        pxe_fill_rect(&g_surf, 0, TOP_H, g_surf.width, page_h, COL_WHITE);
+        pxe_draw_text(&g_surf, 24, TOP_H + 24, tab->loading ? "Loading page..." : "No page loaded", COL_MUTED);
+    }
+    draw_tabs();
+    draw_nav();
+    draw_status();
+    draw_bookmarks_menu();
+    draw_downloads_menu();
+    (void)pxe_win_swap_buffer(g_wid, &g_surf);
+    (void)pxe_win_present(g_wid);
+    g_dirty = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Input handling                                                      */
+/* ------------------------------------------------------------------ */
+static void addr_begin_edit(void) {
+    tab_t* tab = &g_tabs[g_active];
+    copy_str(g_addr_edit, sizeof(g_addr_edit), tab->url);
+    g_addr_len = (int)strlen(g_addr_edit);
+    g_addr_cursor = g_addr_len;
+    g_addr_focus = 1;
+    (void)pxe_ime_set_cursor_pos(0, 0);
+    g_dirty = 1;
+}
+
+static void addr_append(const char* text) {
+    if (!text) return;
+    size_t n = strlen(text);
+    size_t total = (size_t)g_addr_cursor + n;
+    if (total >= sizeof(g_addr_edit)) return;
+    memmove(g_addr_edit + g_addr_cursor + n, g_addr_edit + g_addr_cursor,
+            (size_t)g_addr_len - (size_t)g_addr_cursor + 1);
+    memcpy(g_addr_edit + g_addr_cursor, text, n);
+    g_addr_cursor += (int)n;
+    g_addr_len += (int)n;
+    g_dirty = 1;
+}
+
+static void addr_backspace(void) {
+    if (g_addr_cursor <= 0) return;
+    int remove = 1;
+    while (remove < g_addr_cursor &&
+           ((unsigned char)g_addr_edit[g_addr_cursor - remove] & 0xC0) == 0x80) remove++;
+    memmove(g_addr_edit + g_addr_cursor - remove, g_addr_edit + g_addr_cursor,
+            (size_t)(g_addr_len - g_addr_cursor + 1));
+    g_addr_cursor -= remove;
+    g_addr_len -= remove;
+    g_dirty = 1;
+}
+
+static void addr_commit(void) {
+    g_addr_focus = 0;
+    char url[BNET_MAX_URL];
+    copy_str(url, sizeof(url), g_addr_edit);
+    g_addr_edit[0] = 0; g_addr_len = 0; g_addr_cursor = 0;
+    if (url[0]) tab_load(&g_tabs[g_active], url);
+    else g_dirty = 1;
+}
+
+static void page_scroll_by(tab_t* tab, int delta) {
+    if (!tab->doc) return;
+    int content_h = bengine_content_height(tab->doc);
+    int view_h = g_surf.height - TOP_H - STATUS_H;
+    int max_scroll = content_h - view_h;
+    if (max_scroll < 0) max_scroll = 0;
+    tab->scroll_y += delta;
+    if (tab->scroll_y < 0) tab->scroll_y = 0;
+    if (tab->scroll_y > max_scroll) tab->scroll_y = max_scroll;
+    g_dirty = 1;
+}
+
+static void page_find_eval(tab_t* tab) {
+    if (!tab->doc || !tab->find_text[0]) { tab->find_result = 0; return; }
+    char* text = bengine_get_text_content(bengine_document_node(tab->doc));
+    tab->find_result = 0;
+    if (text) {
+        if (strstr(text, tab->find_text)) tab->find_result = 1;
+        bengine_free_string(text);
+    }
+    g_dirty = 1;
+}
+
+static void page_mouse_down(tab_t* tab, int x, int y) {
+    if (!tab->doc || y < TOP_H || y >= g_surf.height - STATUS_H) return;
+    bhit_result_t hit;
+    memset(&hit, 0, sizeof(hit));
+    int flags = bengine_mouse_down(tab->doc, x, y - TOP_H, tab->scroll_y, &hit);
+    if (flags & BENGINE_MOUSE_SUBMIT) {
+        bnode_t* submitter = hit.submitter ? hit.submitter : bengine_pending_submitter(tab->doc);
+        tab_submit_form(tab, hit.form, submitter);
+        return;
+    }
+    if (hit.link && hit.href[0]) {
+        char resolved[BNET_MAX_URL];
+        if (bnet_resolve_url(tab->active_url, hit.href, resolved, sizeof(resolved)) == BNET_OK)
+            tab_load(tab, resolved);
+        else
+            tab_load(tab, hit.href);
+        return;
+    }
+    if (flags & BENGINE_MOUSE_CHANGED) tab_doc_changed(tab);
+    g_dirty = 1;
+}
+
+static void page_key(tab_t* tab, const pxe_event_t* ev) {
+    if (!tab->doc) return;
+    int key = ev->key;
+    if (key == PXE_KEY_F5) { tab->rendered_log = 0; if (tab->active_url[0]) tab_load(tab, tab->active_url); return; }
+    if (key == PXE_KEY_ESC) {
+        if (tab->find_open) { tab->find_open = 0; g_dirty = 1; return; }
+    }
+    int mapped = -1;
+    const char* utf8 = NULL;
+    char one[2] = {0, 0};
+    if (key == PXE_KEY_ENTER) mapped = BENGINE_KEY_ENTER;
+    else if (key == PXE_KEY_TAB) mapped = BENGINE_KEY_TAB;
+    else if (key == PXE_KEY_ESC) mapped = BENGINE_KEY_ESC;
+    else if (key == PXE_KEY_BACKSPACE) mapped = BENGINE_KEY_BACKSPACE;
+    else if (key == PXE_KEY_DELETE) mapped = BENGINE_KEY_DELETE;
+    else if (key == PXE_KEY_LEFT) mapped = BENGINE_KEY_LEFT;
+    else if (key == PXE_KEY_RIGHT) mapped = BENGINE_KEY_RIGHT;
+    else if (key == PXE_KEY_UP) mapped = BENGINE_KEY_UP;
+    else if (key == PXE_KEY_DOWN) mapped = BENGINE_KEY_DOWN;
+    else if (key == PXE_KEY_HOME) mapped = BENGINE_KEY_HOME;
+    else if (key == PXE_KEY_END) mapped = BENGINE_KEY_END;
+    else if (key == PXE_KEY_UTF8) { mapped = BENGINE_KEY_CHAR; utf8 = ev->text; }
+    else if (key == ' ') { mapped = BENGINE_KEY_SPACE; }
+    else if (key > 32 && key < 127) { one[0] = (char)key; mapped = BENGINE_KEY_CHAR; utf8 = one; }
+    if (tab->find_open) {
+        if (key == PXE_KEY_BACKSPACE) {
+            if (tab->find_len > 0) tab->find_text[--tab->find_len] = 0;
+            page_find_eval(tab);
+        } else if (key == PXE_KEY_ENTER) page_find_eval(tab);
+        else if (key == PXE_KEY_ESC) { tab->find_open = 0; g_dirty = 1; }
+        else if (key == PXE_KEY_UTF8 && ev->text[0]) {
+            size_t n = strlen(ev->text);
+            if (tab->find_len + (int)n < (int)sizeof(tab->find_text) - 1) {
+                memcpy(tab->find_text + tab->find_len, ev->text, n);
+                tab->find_len += (int)n;
+                tab->find_text[tab->find_len] = 0;
+            }
+        } else if (key > 32 && key < 127) {
+            if (tab->find_len < (int)sizeof(tab->find_text) - 1) {
+                tab->find_text[tab->find_len++] = (char)key;
+                tab->find_text[tab->find_len] = 0;
+            }
+        }
+        return;
+    }
+    if (mapped >= 0) {
+        int res = bengine_key_input(tab->doc, mapped, utf8 ? utf8 : ev->text,
+                                    (ev->modifiers & PXE_MOD_CTRL) != 0,
+                                    (ev->modifiers & PXE_MOD_SHIFT) != 0);
+        if (res & BENGINE_INPUT_SUBMIT) {
+            bnode_t* focused = bengine_focused_node(tab->doc);
+            bnode_t* form = focused ? bengine_owner_form(focused) : NULL;
+            bnode_t* submitter = bengine_pending_submitter(tab->doc);
+            if (!submitter && form) submitter = bengine_default_submitter(tab->doc, form);
+            tab_submit_form(tab, form, submitter);
+            return;
+        }
+        if (res & BENGINE_INPUT_CHANGED) tab_doc_changed(tab);
+        else if (res & BENGINE_INPUT_HANDLED) g_dirty = 1;
+        if (!(res & (BENGINE_INPUT_HANDLED | BENGINE_INPUT_CHANGED)) && !bengine_focused_node(tab->doc)) {
+            if (key == PXE_KEY_DOWN) page_scroll_by(tab, 60);
+            else if (key == PXE_KEY_UP) page_scroll_by(tab, -60);
+            else if (key == PXE_KEY_PGDN) page_scroll_by(tab, (g_surf.height - TOP_H - STATUS_H) - 40);
+            else if (key == PXE_KEY_PGUP) page_scroll_by(tab, -((g_surf.height - TOP_H - STATUS_H) - 40));
+            else if (key == PXE_KEY_HOME) page_scroll_by(tab, -tab->scroll_y);
+            else if (key == PXE_KEY_END) page_scroll_by(tab, 1000000);
+        }
+    }
+    if (key == PXE_KEY_PGUP) page_scroll_by(tab, -((g_surf.height - TOP_H - STATUS_H) - 40));
+    else if (key == PXE_KEY_PGDN) page_scroll_by(tab, (g_surf.height - TOP_H - STATUS_H) - 40);
+}
+
+static void open_downloads_panel(void) {
+    g_downloads_open = !g_downloads_open;
+    g_bookmarks_open = 0;
+    g_dirty = 1;
+}
+
+static void handle_event(const pxe_event_t* ev) {
+    tab_t* tab = &g_tabs[g_active];
+    switch (ev->type) {
+        case PXE_EV_CLOSE:
+            g_running = 0;
+            break;
+        case PXE_EV_RESIZE:
+            if (pxe_win_get_surface(g_wid, &g_surf) == 0 && tab->doc) tab_doc_changed(tab);
+            g_dirty = 1;
+            break;
+        case PXE_EV_STATE_CHANGE:
+            if (pxe_win_get_surface(g_wid, &g_surf) == 0 && tab->doc) tab_doc_changed(tab);
+            g_dirty = 1;
+            break;
+        case PXE_EV_REDRAW:
+            g_dirty = 1;
+            break;
+        case PXE_EV_ACTIVATE:
+            if (ev->text[0]) tab_load(tab, ev->text);
+            break;
+        case PXE_EV_MOUSE_WHEEL: {
+            int delta = ev->arg0 > 0 ? -72 : 72;
+            if (ev->modifiers & PXE_MOD_SHIFT) delta = -delta;
+            page_scroll_by(tab, delta);
+            break;
+        }
+        case PXE_EV_MOUSE_MOVE:
+            if (!tab->doc || ev->y < TOP_H || ev->y >= g_surf.height - STATUS_H) {
+                if (g_hover_url[0]) { g_hover_url[0] = 0; g_dirty = 1; }
+                break;
+            }
+            {
+                bhit_result_t hit;
+                memset(&hit, 0, sizeof(hit));
+                if (bengine_hit_test(tab->doc, ev->x, ev->y - TOP_H, tab->scroll_y, &hit) &&
+                    hit.link && hit.href[0]) {
+                    if (strcmp(g_hover_url, hit.href) != 0) {
+                        copy_str(g_hover_url, sizeof(g_hover_url), hit.href);
+                        g_dirty = 1;
+                    }
+                } else if (g_hover_url[0]) {
+                    g_hover_url[0] = 0;
+                    g_dirty = 1;
+                }
+            }
+            break;
+        case PXE_EV_MOUSE_DOWN: {
+            int x = ev->x, y = ev->y;
+            if (g_addr_focus) {
+                g_addr_focus = 0;
+                g_dirty = 1;
+            }
+            if (g_bookmarks_open) {
+                int mx, my, rows;
+                draw_bookmarks_menu_for_hit(&mx, &my, &rows);
+                if (y >= my + 20 && y < my + 24 + rows * 18 && x >= mx) {
+                    int idx = (y - (my + 24)) / 18;
+                    if (idx >= 0 && idx < rows) {
+                        char url[BNET_MAX_URL];
+                        copy_str(url, sizeof(url), g_bookmarks[idx].url);
+                        g_bookmarks_open = 0;
+                        tab_load(tab, url);
+                    }
+                } else {
+                    g_bookmarks_open = 0;
+                }
+                g_dirty = 1;
+                break;
+            }
+            if (g_downloads_open) {
+                g_downloads_open = 0;
+                g_dirty = 1;
+                break;
+            }
+            if (y < TABS_H) {
+                int sw = 150;
+                int idx = x / sw;
+                if (idx >= 0 && idx < g_tab_count) {
+                    if (x >= idx * sw + sw - 20) { tab_close(idx); break; }
+                    g_active = idx;
+                    g_addr_focus = 0;
+                    g_dirty = 1;
+                } else if (g_tab_count < MAX_TABS && x >= g_tab_count * sw && x < g_tab_count * sw + 28) {
+                    tab_create("");
+                }
+                break;
+            }
+            if (y < TOP_H) {
+                int by = y - TABS_H;
+                if (by >= 3 && by < NAV_H - 4) {
+                    for (int i = 0; i < 4; ++i) {
+                        int bx = nav_button_x(i), bw = nav_button_w(i);
+                        if (x >= bx && x < bx + bw) {
+                            if (i == 0) tab_go_history(tab, -1);
+                            else if (i == 1) tab_go_history(tab, 1);
+                            else if (i == 2) { if (tab->active_url[0]) tab_load(tab, tab->active_url); else if (tab->url[0]) tab_load(tab, tab->url); }
+                            else tab_create("");
+                            return;
+                        }
+                    }
+                    if (x >= addr_box_x() && x < addr_box_x() + addr_box_w()) {
+                        addr_begin_edit();
+                        return;
+                    }
+                    for (int i = 0; i < 3; ++i) {
+                        int bx = right_btn_x(i);
+                        if (x >= bx && x < bx + 30) {
+                            if (i == 0) bookmark_toggle_current();
+                            else if (i == 1) { g_bookmarks_open = !g_bookmarks_open; g_downloads_open = 0; g_dirty = 1; }
+                            else open_downloads_panel();
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+            if (y >= g_surf.height - STATUS_H) break;
+            page_mouse_down(tab, x, y);
+            break;
+        }
+        case PXE_EV_KEY_DOWN:
+            if (g_addr_focus) {
+                int key = ev->key;
+                if (key == PXE_KEY_ENTER) addr_commit();
+                else if (key == PXE_KEY_ESC) { g_addr_focus = 0; g_dirty = 1; }
+                else if (key == PXE_KEY_BACKSPACE) addr_backspace();
+                else if (key == PXE_KEY_LEFT) { if (g_addr_cursor > 0) g_addr_cursor--; g_dirty = 1; }
+                else if (key == PXE_KEY_RIGHT) { if (g_addr_cursor < g_addr_len) g_addr_cursor++; g_dirty = 1; }
+                else if (key == PXE_KEY_HOME) { g_addr_cursor = 0; g_dirty = 1; }
+                else if (key == PXE_KEY_END) { g_addr_cursor = g_addr_len; g_dirty = 1; }
+                else if (key == PXE_KEY_DELETE) {
+                    if (g_addr_cursor < g_addr_len) {
+                        memmove(g_addr_edit + g_addr_cursor, g_addr_edit + g_addr_cursor + 1,
+                                (size_t)(g_addr_len - g_addr_cursor));
+                        g_addr_len--; g_dirty = 1;
+                    }
+                } else if (key == PXE_KEY_UTF8 && ev->text[0]) addr_append(ev->text);
+                else if (key >= 32 && key < 127) { char c[2] = {(char)key, 0}; addr_append(c); }
+                break;
+            }
+            if (ev->modifiers & PXE_MOD_CTRL) {
+                int key = ev->key;
+                if (key == 'l' || key == 'L') { addr_begin_edit(); }
+                else if (key == 'r' || key == 'R') { if (tab->active_url[0]) tab_load(tab, tab->active_url); }
+                else if (key == 't' || key == 'T') tab_create("");
+                else if (key == 'w' || key == 'W') tab_close(g_active);
+                else if (key == 'd' || key == 'D') bookmark_toggle_current();
+                else if (key == 'f' || key == 'F') {
+                    tab->find_open = 1;
+                    tab->find_text[0] = 0;
+                    tab->find_len = 0;
+                    tab->find_result = 0;
+                    g_dirty = 1;
+                } else if (key == 'j' || key == 'J') open_downloads_panel();
+                else if (key == 'c' || key == 'C') {
+                    /* copy selected text is not tracked; copy page text fallback */
+                    if (tab->doc) {
+                        char* text = bengine_get_text_content(bengine_document_node(tab->doc));
+                        if (text) {
+                            pxe_clipboard_set(text);
+                            bengine_free_string(text);
+                            flash_status("Copied page text");
+                        }
+                    }
+                } else if (key == 'v' || key == 'V') {
+                    char clip[512] = {0};
+                    if (pxe_clipboard_get(clip, sizeof(clip)) > 0) {
+                        /* paste into focused input */
+                        if (tab->doc) {
+                            int res = bengine_key_input(tab->doc, BENGINE_KEY_CHAR, clip,
+                                                        (ev->modifiers & PXE_MOD_CTRL) != 0,
+                                                        (ev->modifiers & PXE_MOD_SHIFT) != 0);
+                            if (res & BENGINE_INPUT_CHANGED) tab_doc_changed(tab);
+                        }
+                    }
+                } else if (key == PXE_KEY_TAB) {
+                    int next = (g_active + 1) % g_tab_count;
+                    if (ev->modifiers & PXE_MOD_SHIFT) next = (g_active + g_tab_count - 1) % g_tab_count;
+                    g_active = next;
+                    g_dirty = 1;
+                }
+                break;
+            }
+            if (ev->key == PXE_KEY_TAB && ev->modifiers & PXE_MOD_ALT) {
+                break;
+            }
+            if (ev->key == PXE_KEY_F11) {
+                int cur = pxe_win_get_state(g_wid);
+                int target = cur == PXE_WIN_STATE_FULLSCREEN ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
+                if (pxe_win_set_state(g_wid, target) == 0) {
+                    pxe_win_get_surface(g_wid, &g_surf);
+                    if (tab->doc) tab_doc_changed(tab);
+                }
+                break;
+            }
+            page_key(tab, ev);
+            break;
+        default:
+            break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+static void downloads_tick(void) {
+    for (int i = 0; i < g_download_count; ++i) {
+        download_item_t* d = &g_downloads[i];
+        if (!d->job) continue;
+        uint64_t rec = 0; int64_t total = -1;
+        int st = bnet_download_state(d->job, &rec, &total);
+        d->received = rec; d->total = total; d->state = st;
+        if (st != BNET_DL_RUNNING) {
+            char final_url[BNET_MAX_URL]; int status = 0; char error[160] = "";
+            (void)bnet_download_result(d->job, final_url, sizeof(final_url), &status, error, sizeof(error));
+            if (st == BNET_DL_DONE) flash_status("Download complete");
+            else flash_status(error[0] ? error : "Download failed");
+            bnet_download_free(d->job);
+            d->job = NULL;
+            g_dirty = 1;
         }
     }
 }
 
 int main(int argc, char** argv) {
-    pxe_win_desc_t desc = { .x = -1, .y = -1, .w = 680, .h = 430, .min_w = 460, .min_h = 220,
-        .format = PXE_CANVAS_RGB32,
-        .flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN, .title = "Neko Browse" };
-    b.wid = pxe_win_create(&desc, &b.surf);
-    if (b.wid < 0) return 1;
-    b.hist_count = 1;
-    visit(argc > 1 ? argv[1] : "");
-    while (!b.closed) {
+    void* font = (void*)(uintptr_t)0x00006F0000000000ULL;
+    (void)bengine_set_cjk_font(font);
+    init_paths();
+    bookmarks_load();
+    for (int i = 0; i < MAX_DOWNLOADS; ++i) memset(&g_downloads[i], 0, sizeof(g_downloads[i]));
+    memset(g_tabs, 0, sizeof(g_tabs));
+    g_tab_count = 1;
+    g_active = 0;
+    g_tabs[0].hist_count = 1;
+    g_tabs[0].hist_pos = 0;
+
+    pxe_win_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.x = -1; desc.y = -1;
+    desc.w = 980; desc.h = 660;
+    desc.min_w = 560; desc.min_h = 320;
+    desc.format = PXE_CANVAS_RGB32;
+    desc.flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN | PXE_WIN_CENTERED;
+    strncpy(desc.title, "Neko Browse", sizeof(desc.title) - 1);
+    g_wid = pxe_win_create(&desc, &g_surf);
+    if (g_wid < 0) return 1;
+
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        g_tabs[0].hist_count = 0;
+        g_tabs[0].hist_pos = -1;
+        tab_load(&g_tabs[0], argv[1]);
+    } else {
+        tab_load_ex(&g_tabs[0], "", BNET_METHOD_GET, NULL, 0, NULL, 0);
+    }
+
+    while (g_running) {
         pxe_event_t ev;
         int rc;
-        while ((rc = pxe_win_poll_event(b.wid, &ev)) > 0 && !b.closed) event(&ev);
-        if (b.closed || rc < 0) break;
-        if (b.handle) network_tick();
-        if (b.dirty) draw();
-        if (b.handle) pxe_sleep_ms(10);
-        else if (pxe_win_wait_event(b.wid, &ev) > 0) event(&ev);
-        else break;
+        while ((rc = pxe_win_poll_event(g_wid, &ev)) > 0 && g_running) handle_event(&ev);
+        if (g_running && rc < 0) break;
+        if (!g_running) break;
+
+        for (int i = 0; i < g_tab_count; ++i) {
+            if (g_tabs[i].task) tab_fetch_done(&g_tabs[i]);
+        }
+        downloads_tick();
+        if (g_status_flash_ms > 0) {
+            uint64_t now = now_ns();
+            if (g_last_anim_ns == 0) g_last_anim_ns = now;
+            uint64_t elapsed_ms = (now - g_last_anim_ns) / 1000000ULL;
+            if (elapsed_ms >= 100) {
+                g_last_anim_ns = now;
+                g_status_flash_ms -= (int)elapsed_ms;
+                if (g_status_flash_ms <= 0) { g_status_flash_ms = 0; g_status_flash[0] = 0; }
+                tab_t* tab = &g_tabs[g_active];
+                if (tab->loading) { g_pc_spin ^= 1; g_dirty = 1; }
+                if (g_status_flash_ms > 0 && g_dirty) g_dirty = 1;
+            }
+        }
+        if (g_dirty) render();
+        int busy = 0;
+        for (int i = 0; i < g_tab_count; ++i) if (g_tabs[i].task) busy = 1;
+        for (int i = 0; i < g_download_count; ++i) if (g_downloads[i].job) busy = 1;
+        if (busy || g_status_flash_ms > 0) {
+            pxe_sleep_ms(5);
+        } else {
+            if (pxe_win_wait_event(g_wid, &ev) > 0) handle_event(&ev);
+            else break;
+        }
     }
-    cancel();
-    pxe_win_destroy(b.wid);
+
+    for (int i = 0; i < g_tab_count; ++i) {
+        if (g_tabs[i].task) {
+            g_tabs[i].task->cancel = 1;
+            (void)pxe_thread_join(g_tabs[i].task->tid, NULL);
+            if (g_tabs[i].task->body) bnet_free(g_tabs[i].task->body);
+            if (g_tabs[i].task->post_body) free(g_tabs[i].task->post_body);
+            free(g_tabs[i].task);
+        }
+        tab_free_doc(&g_tabs[i]);
+    }
+    for (int i = 0; i < g_download_count; ++i) {
+        if (g_downloads[i].job) bnet_download_free(g_downloads[i].job);
+    }
+    bnet_cookies_save();
+    pxe_win_destroy(g_wid);
     return 0;
 }

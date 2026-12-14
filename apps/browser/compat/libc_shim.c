@@ -9,6 +9,7 @@
  */
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #include <pxe/mem.h>
+#include <pxe/fs.h>
 #include <pxe/str.h>
 #include <pxe/sys.h>
 #include <pxe/thread.h>
@@ -654,7 +656,6 @@ double strtod(const char* nptr, char** endptr) {
     int neg = 0;
     if (*p == '-') { neg = 1; p++; }
     else if (*p == '+') { p++; }
-    const char* start = p;
     double value = 0.0;
     int digits = 0;
     while (isdigit((unsigned char)*p)) {

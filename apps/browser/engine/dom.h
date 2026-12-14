@@ -15,7 +15,7 @@
 #define BDOM_MAX_DEPTH 96
 
 struct bstyle;
-struct bdoc;
+struct bengine_doc;
 
 typedef enum {
     BNODE_DOCUMENT = 0,
@@ -41,10 +41,10 @@ typedef struct bnode {
     struct bstyle* style;       /* computed style (owned by style engine) */
     void* form;                 /* bform_state_t* for form controls */
     int box_index;              /* layout box index or -1 after layout */
-    struct bdoc* doc;
+    struct bengine_doc* doc;
 } bnode_t;
 
-typedef struct bdoc {
+typedef struct bengine_doc {
     bnode_t* root;              /* document node (BNODE_DOCUMENT) */
     bnode_t* html;
     bnode_t* head;

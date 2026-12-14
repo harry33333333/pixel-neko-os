@@ -116,7 +116,10 @@ C_SRCS   = kernel/core/main.c \
             net/net_worker.c \
             net/net_config.c \
             net/net_legacy.c \
-            net/wifi/wifi.c \
+            net/wifi/ieee80211_core.c \
+            net/wifi/mlme.c \
+            net/wifi/rsn.c \
+            drivers/net/wifi/rtl8187l.c \
            drivers/storage/isadma.c \
            drivers/storage/storage.c \
            fs/part.c \

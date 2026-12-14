@@ -10,6 +10,22 @@
 #include "port.h"
 #include "log.h"
 #include "string.h"
+#include "dma.h"
+#include "spinlock.h"
+
+/* Dynamic USB driver registry. */
+#define USB_MAX_DRIVERS 16
+static usb_driver_t* g_usb_drivers[USB_MAX_DRIVERS];
+static int g_usb_driver_count = 0;
+
+/* Async URB engine. */
+#define USB_URB_FLAG_CANCELLED 0x1u
+static spinlock_t g_urb_lock = SPINLOCK_INIT;
+static usb_urb_t* g_urb_pending_head = NULL;
+static usb_urb_t* g_urb_pending_tail = NULL;
+static usb_urb_t* g_urb_active_head = NULL;
+static volatile int g_urb_busy = 0;
+static uint32_t g_urb_next_id = 1;
 
 static usb_hci_t* g_hcis[USB_MAX_HCIS];
 static uint32_t g_hci_count = 0;
@@ -138,6 +154,298 @@ uint32_t usb_get_controller_kinds(void) {
     return g_controller_kinds;
 }
 
+/* ------------------------------------------------------------------ */
+/* Dynamic driver registry                                            */
+/* ------------------------------------------------------------------ */
+int usb_register_driver(usb_driver_t* driver) {
+    if (!driver || !driver->name || !driver->id_table) return -1;
+    for (int i = 0; i < g_usb_driver_count; i++) {
+        if (g_usb_drivers[i] == driver) return 0;
+    }
+    if (g_usb_driver_count >= USB_MAX_DRIVERS) return -1;
+    driver->next = NULL;
+    g_usb_drivers[g_usb_driver_count++] = driver;
+    log_printf("[USB ] Registered driver %s\n", driver->name);
+    return 0;
+}
+
+void usb_unregister_driver(usb_driver_t* driver) {
+    for (int i = 0; i < g_usb_driver_count; i++) {
+        if (g_usb_drivers[i] != driver) continue;
+        for (int j = i; j < g_usb_driver_count - 1; j++) {
+            g_usb_drivers[j] = g_usb_drivers[j + 1];
+        }
+        g_usb_driver_count--;
+        g_usb_drivers[g_usb_driver_count] = NULL;
+        return;
+    }
+}
+
+static int usb_id_matches(const usb_device_t* dev, const usb_id_t* id) {
+    if (!dev || !id || id->match_flags == 0) return 0;
+    if ((id->match_flags & USB_ID_MATCH_VENDOR) && dev->vendor != id->vendor)
+        return 0;
+    if ((id->match_flags & USB_ID_MATCH_PRODUCT) && dev->product != id->product)
+        return 0;
+    if (id->match_flags & USB_ID_MATCH_DEVICE_CLASS) {
+        if (id->device_class != 0xff && dev->class_code != id->device_class)
+            return 0;
+        if (id->device_subclass != 0xff && dev->subclass != id->device_subclass)
+            return 0;
+        if (id->device_protocol != 0xff && dev->protocol != id->device_protocol)
+            return 0;
+    }
+    if (id->match_flags & USB_ID_MATCH_INTERFACE_CLASS) {
+        if (id->interface_class != 0xff && dev->class_code != id->interface_class)
+            return 0;
+        if (id->interface_subclass != 0xff &&
+            dev->interface_subclass != id->interface_subclass) return 0;
+        if (id->interface_protocol != 0xff &&
+            dev->interface_protocol != id->interface_protocol) return 0;
+    }
+    return 1;
+}
+
+usb_driver_t* usb_match_driver(usb_device_t* dev) {
+    if (!dev) return NULL;
+    for (int i = 0; i < g_usb_driver_count; i++) {
+        usb_driver_t* driver = g_usb_drivers[i];
+        if (!driver || !driver->id_table) continue;
+        for (int j = 0; j < 64; j++) {
+            const usb_id_t* id = &driver->id_table[j];
+            if (id->match_flags == 0) break;
+            if (usb_id_matches(dev, id)) return driver;
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Async URB engine                                                   */
+/* ------------------------------------------------------------------ */
+int usb_urb_init(usb_urb_t* urb, usb_device_t* dev, usb_endpoint_t* endpoint,
+                 int direction, size_t length,
+                 usb_urb_complete_t complete, void* context) {
+    if (!urb || !dev || !endpoint || length == 0) return -1;
+    memset(urb, 0, sizeof(*urb));
+    dma_buffer_t dma;
+    memset(&dma, 0, sizeof(dma));
+    if (dma_alloc(length, DMA_BIT_MASK(32), PAGE_SIZE, &dma) != 0) return -1;
+    urb->dev = dev;
+    urb->endpoint = endpoint;
+    urb->direction = (uint8_t)(direction == USB_DIR_IN ? USB_DIR_IN : USB_DIR_OUT);
+    urb->type = USB_URB_TYPE_BULK;
+    urb->state = USB_URB_STATE_FREE;
+    urb->buffer = (uint8_t*)dma.virt_addr;
+    urb->dma_virt = (void*)dma.virt_addr;
+    urb->dma_phys = (uint64_t)dma.phys_addr;
+    urb->dma_size = length;
+    urb->length = length;
+    urb->complete = complete;
+    urb->context = context;
+    urb->id = g_urb_next_id++;
+    return 0;
+}
+
+void usb_urb_destroy(usb_urb_t* urb) {
+    if (!urb) return;
+    if (urb->buffer) {
+        usb_cancel_urb(urb);
+        dma_buffer_t dma;
+        memset(&dma, 0, sizeof(dma));
+        dma.virt_addr = (virt_addr_t)(uintptr_t)urb->buffer;
+        dma.phys_addr = (phys_addr_t)urb->dma_phys;
+        dma.dma_addr = (dma_addr_t)urb->dma_phys;
+        dma.size = urb->dma_size ? urb->dma_size : urb->length;
+        dma_free(&dma);
+    }
+    memset(urb, 0, sizeof(*urb));
+}
+
+static void urb_remove_locked(usb_urb_t** head, usb_urb_t* urb) {
+    usb_urb_t** pp = head;
+    while (*pp) {
+        if (*pp == urb) {
+            *pp = urb->next;
+            if (head == &g_urb_pending_head && g_urb_pending_tail == urb) {
+                g_urb_pending_tail = NULL;
+                if (*head) {
+                    usb_urb_t* t = *head;
+                    while (t->next) t = t->next;
+                    g_urb_pending_tail = t;
+                }
+            }
+            urb->next = NULL;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+int usb_submit_urb(usb_urb_t* urb) {
+    if (!urb || !urb->dev || !urb->endpoint || !urb->buffer || !urb->length)
+        return -1;
+    uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+    if (urb->state != USB_URB_STATE_FREE) {
+        spin_unlock_irqrestore(&g_urb_lock, flags);
+        return -1;
+    }
+    urb->state = USB_URB_STATE_QUEUED;
+    urb->status = 0;
+    urb->actual_length = 0;
+    urb->flags = 0;
+    urb->next = NULL;
+    if (g_urb_pending_tail) g_urb_pending_tail->next = urb;
+    else g_urb_pending_head = urb;
+    g_urb_pending_tail = urb;
+    spin_unlock_irqrestore(&g_urb_lock, flags);
+    return 0;
+}
+
+int usb_cancel_urb(usb_urb_t* urb) {
+    if (!urb) return -1;
+    usb_hci_t* hci = NULL;
+    int was_active = 0;
+    uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+    if (urb->state == USB_URB_STATE_QUEUED) {
+        urb_remove_locked(&g_urb_pending_head, urb);
+        urb->state = USB_URB_STATE_FREE;
+        urb->flags |= USB_URB_FLAG_CANCELLED;
+        spin_unlock_irqrestore(&g_urb_lock, flags);
+        return 0;
+    }
+    if (urb->state == USB_URB_STATE_ACTIVE) {
+        urb_remove_locked(&g_urb_active_head, urb);
+        urb->flags |= USB_URB_FLAG_CANCELLED;
+        urb->state = USB_URB_STATE_FREE;
+        was_active = 1;
+        hci = urb->dev ? urb->dev->hci : NULL;
+    }
+    spin_unlock_irqrestore(&g_urb_lock, flags);
+    if (was_active && hci && hci->cancel_urb) {
+        (void)hci->cancel_urb(hci, urb);
+    }
+    return 0;
+}
+
+void usb_urb_cancel_device(usb_device_t* dev) {
+    if (!dev) return;
+    usb_urb_t* found[64];
+    int count = 0;
+    uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+    for (usb_urb_t* p = g_urb_pending_head; p && count < 64; p = p->next) {
+        if (p->dev == dev) found[count++] = p;
+    }
+    for (usb_urb_t* p = g_urb_active_head; p && count < 64; p = p->next) {
+        if (p->dev == dev) found[count++] = p;
+    }
+    spin_unlock_irqrestore(&g_urb_lock, flags);
+    for (int i = 0; i < count; i++) (void)usb_cancel_urb(found[i]);
+}
+
+size_t usb_urb_pending_count(void) {
+    size_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+    for (usb_urb_t* p = g_urb_pending_head; p; p = p->next) n++;
+    for (usb_urb_t* p = g_urb_active_head; p; p = p->next) n++;
+    spin_unlock_irqrestore(&g_urb_lock, flags);
+    return n;
+}
+
+static void usb_urb_submit_phase(void) {
+    for (int guard = 0; guard < 64; guard++) {
+        usb_urb_t* candidate = NULL;
+        uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+        for (usb_urb_t* p = g_urb_pending_head; p; p = p->next) {
+            int conflict = 0;
+            for (usb_urb_t* a = g_urb_active_head; a; a = a->next) {
+                if (a->dev == p->dev && a->endpoint == p->endpoint) {
+                    conflict = 1;
+                    break;
+                }
+            }
+            if (!conflict) { candidate = p; break; }
+        }
+        if (candidate) {
+            urb_remove_locked(&g_urb_pending_head, candidate);
+            candidate->state = USB_URB_STATE_ACTIVE;
+            candidate->next = g_urb_active_head;
+            g_urb_active_head = candidate;
+        }
+        spin_unlock_irqrestore(&g_urb_lock, flags);
+        if (!candidate) break;
+        usb_hci_t* hci = candidate->dev ? candidate->dev->hci : NULL;
+        int rc = -1;
+        if (hci && hci->submit_urb) rc = hci->submit_urb(hci, candidate);
+        if (rc != 0) {
+            int cancelled;
+            flags = spin_lock_irqsave(&g_urb_lock);
+            urb_remove_locked(&g_urb_active_head, candidate);
+            candidate->state = USB_URB_STATE_FREE;
+            cancelled = (candidate->flags & USB_URB_FLAG_CANCELLED) != 0;
+            candidate->status = rc < 0 ? rc : -1;
+            candidate->actual_length = 0;
+            spin_unlock_irqrestore(&g_urb_lock, flags);
+            if (!cancelled && candidate->complete) {
+                candidate->complete(candidate, candidate->status, 0);
+            }
+        }
+    }
+}
+
+static void usb_urb_poll_phase(void) {
+    usb_urb_t* snapshot[32];
+    int count = 0;
+    uint64_t flags = spin_lock_irqsave(&g_urb_lock);
+    for (usb_urb_t* p = g_urb_active_head; p && count < 32; p = p->next) {
+        snapshot[count++] = p;
+    }
+    spin_unlock_irqrestore(&g_urb_lock, flags);
+    for (int i = 0; i < count; i++) {
+        usb_urb_t* urb = snapshot[i];
+        flags = spin_lock_irqsave(&g_urb_lock);
+        int active = urb->state == USB_URB_STATE_ACTIVE;
+        spin_unlock_irqrestore(&g_urb_lock, flags);
+        if (!active) continue;
+        usb_hci_t* hci = urb->dev ? urb->dev->hci : NULL;
+        if (!hci || !hci->poll_urb) {
+            flags = spin_lock_irqsave(&g_urb_lock);
+            urb_remove_locked(&g_urb_active_head, urb);
+            urb->state = USB_URB_STATE_FREE;
+            spin_unlock_irqrestore(&g_urb_lock, flags);
+            if (urb->complete) {
+                urb->status = -1;
+                urb->actual_length = 0;
+                urb->complete(urb, -1, 0);
+            }
+            continue;
+        }
+        int rc = hci->poll_urb(hci, urb);
+        if (rc == 0) continue;
+        int cancelled;
+        flags = spin_lock_irqsave(&g_urb_lock);
+        urb_remove_locked(&g_urb_active_head, urb);
+        urb->state = USB_URB_STATE_FREE;
+        cancelled = (urb->flags & USB_URB_FLAG_CANCELLED) != 0;
+        spin_unlock_irqrestore(&g_urb_lock, flags);
+        if (rc < 0) {
+            if (urb->status == 0) urb->status = rc;
+            urb->actual_length = 0;
+        }
+        if (!cancelled && urb->complete) {
+            urb->complete(urb, urb->status, (int)urb->actual_length);
+        }
+    }
+}
+
+void usb_urb_poll(void) {
+    if (__atomic_exchange_n(&g_urb_busy, 1, __ATOMIC_ACQ_REL)) return;
+    usb_urb_submit_phase();
+    usb_urb_poll_phase();
+    usb_urb_submit_phase();
+    __atomic_store_n(&g_urb_busy, 0, __ATOMIC_RELEASE);
+}
+
 void usb_release_device(usb_device_t* dev) {
     if (!dev) return;
     uint8_t parent_address = dev->address;
@@ -156,6 +464,16 @@ void usb_release_device(usb_device_t* dev) {
             }
         } while (removed);
     }
+    /* Notify a dynamically bound driver first so it can unregister its
+     * networking interface and cancel outstanding URBs while the HCD slot
+     * and device descriptor are still valid. */
+    usb_driver_t* bound_driver = dev->driver;
+    dev->driver = NULL;
+    if (bound_driver && bound_driver->disconnect) {
+        bound_driver->disconnect(dev);
+    }
+    usb_urb_cancel_device(dev);
+    dev->driver_data = NULL;
     if (dev->hci && dev->hci->device_release) {
         dev->hci->device_release(dev->hci, dev);
     }
@@ -523,6 +841,25 @@ static int enumerate_device(usb_hci_t* hci, usb_device_t* parent_hub,
                dev->endpoint_count);
     register_usb_device_model(dev);
 
+    /* Dynamic VID/PID/class driver dispatch. */
+    usb_driver_t* matched = usb_match_driver(dev);
+    if (matched) {
+        dev->driver = matched;
+        dev->driver_data = NULL;
+        int probe_rc = matched->probe ? matched->probe(dev) : 0;
+        if (probe_rc != 0) {
+            log_printf("[USB ] driver %s probe failed for %04x:%04x (%d)\n",
+                       matched->name, dev->vendor, dev->product, probe_rc);
+            usb_driver_t* failed = dev->driver;
+            dev->driver = NULL;
+            if (failed && failed->disconnect) failed->disconnect(dev);
+            matched = NULL;
+        } else {
+            log_printf("[USB ] Bound driver %s to device %u\n", matched->name,
+                       dev->address);
+        }
+    }
+
     if (dev->class_code == USB_CLASS_HUB) {
         dev->is_hub = true;
         if (usb_hub_attach(dev) != 0) {
@@ -533,14 +870,14 @@ static int enumerate_device(usb_hci_t* hci, usb_device_t* parent_hub,
             log_printf("[USB ] HID attach failed for device %u\n", dev->address);
         }
     } else if (dev->class_code == USB_CLASS_MASS_STORAGE &&
-               dev->protocol != 0x62) {
+               dev->protocol != 0x62 && !dev->driver) {
         /* USB Attached SCSI (0x62) uses a different transport; BOT devices
          * across SCSI-transparent/vendor subclasses can still use bulk-only. */
         if (usb_storage_attach(dev) != 0) {
             log_printf("[USB ] USB Mass Storage attach failed for device %u\n",
                        dev->address);
         }
-    } else {
+    } else if (!dev->driver) {
         for (uint8_t ep = 0; ep < dev->endpoint_count; ep++) {
             if (dev->endpoints[ep].interface_class == USB_CLASS_MASS_STORAGE &&
                 dev->endpoints[ep].interface_protocol != 0x62) {
@@ -635,6 +972,11 @@ void usb_init(void) {
     memset(g_devices, 0, sizeof(g_devices));
     (void)usb_hid_selftest();
 
+    /* Register built-in dynamic drivers before any controller starts
+     * enumerating devices (xHCI/EHCI probes enumerate synchronously). */
+    extern void rtl8187l_usb_init(void);
+    rtl8187l_usb_init();
+
     if (!bus_find(BUS_TYPE_USB)) bus_register("usb", BUS_TYPE_USB);
 
     int pci_devices = pci_get_device_count();
@@ -670,6 +1012,12 @@ void usb_poll(void) {
         if (g_hcis[i] && g_hcis[i]->poll) g_hcis[i]->poll(g_hcis[i]);
     }
     usb_hub_poll();
+    /* Driver deferred-work hooks (fast, non-blocking).  Async URBs are
+     * serviced by the driver worker thread through usb_urb_poll(). */
+    for (int i = 0; i < g_usb_driver_count; i++) {
+        usb_driver_t* driver = g_usb_drivers[i];
+        if (driver && driver->poll) driver->poll();
+    }
 }
 
 void usb_poll_hid_only(void) {

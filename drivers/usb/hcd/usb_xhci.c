@@ -4,6 +4,7 @@
 #include "dma.h"
 #include "log.h"
 #include "string.h"
+#include "spinlock.h"
 
 #define XHCI_MAX_CONTROLLERS 4
 #define XHCI_MAX_SLOTS 32
@@ -144,6 +145,7 @@ typedef struct {
     bool port_reset_skipped[XHCI_MAX_PORTS];
     uint32_t control_failures_total;
     uint32_t enumeration_failures_total;
+    spinlock_t event_lock;
 } xhci_controller_t;
 
 static xhci_controller_t g_xhci[XHCI_MAX_CONTROLLERS];
@@ -210,10 +212,14 @@ static xhci_trb_t* xhci_ring_push(xhci_controller_t* c, xhci_ring_t* ring,
 }
 
 static bool xhci_event_next(xhci_controller_t* c, xhci_trb_t* event) {
+    uint64_t flags = spin_lock_irqsave(&c->event_lock);
     dma_sync_for_cpu(&c->arena);
     xhci_trb_t* trb = &c->event_ring[c->event_index];
     uint32_t control = trb->control;
-    if ((control & 1u) != c->event_cycle) return false;
+    if ((control & 1u) != c->event_cycle) {
+        spin_unlock_irqrestore(&c->event_lock, flags);
+        return false;
+    }
     __asm__ volatile("lfence" ::: "memory");
     *event = *trb;
     c->event_index++;
@@ -227,6 +233,7 @@ static bool xhci_event_next(xhci_controller_t* c, xhci_trb_t* event) {
                          (uint64_t)c->event_index * sizeof(xhci_trb_t);
     *erdp = (next_phys & ~0x7ULL) | (1u << 3);
     dma_sync_for_device(&c->arena);
+    spin_unlock_irqrestore(&c->event_lock, flags);
     return true;
 }
 
@@ -1044,6 +1051,78 @@ static int xhci_bulk(usb_hci_t* hci, usb_device_t* device,
     return actual;
 }
 
+/* ------------------------------------------------------------------ */
+/* Asynchronous bulk URB support                                      */
+/* ------------------------------------------------------------------ */
+static int xhci_submit_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    xhci_controller_t* c = hci ? (xhci_controller_t*)hci->priv : NULL;
+    if (!c || !urb || !urb->dev || !urb->endpoint || !urb->dma_phys ||
+        urb->length == 0 || urb->length > 0x40000 ||
+        xhci_port_is_fused(c, urb->dev)) {
+        return -1;
+    }
+    xhci_slot_t* slot = xhci_slot_for_device(c, urb->dev);
+    if (!slot) return -1;
+    if (urb->endpoint->number == 0) return -1;
+    uint8_t dci = (uint8_t)(urb->endpoint->number * 2 +
+                            (urb->direction == USB_DIR_IN ? 1 : 0));
+    if (dci >= 32) return -1;
+    if (xhci_configure_bulk(c, slot, urb->endpoint, dci) != 0) return -1;
+    __asm__ volatile("sfence" ::: "memory");
+    slot->ep_complete[dci] = false;
+    if (!xhci_ring_push(c, &slot->ep_rings[dci], urb->dma_phys,
+                        (uint32_t)urb->length,
+                        (XHCI_TRB_NORMAL << 10) | (1u << 16) | (1u << 5))) {
+        return -1;
+    }
+    volatile uint32_t* doorbell =
+        (volatile uint32_t*)(c->doorbell + 4u * slot->slot_id);
+    *doorbell = dci;
+    return 0;
+}
+
+static int xhci_poll_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    xhci_controller_t* c = hci ? (xhci_controller_t*)hci->priv : NULL;
+    if (!c || !urb || !urb->dev || !urb->endpoint) return -1;
+    xhci_slot_t* slot = xhci_slot_for_device(c, urb->dev);
+    if (!slot) return -1;
+    uint8_t dci = (uint8_t)(urb->endpoint->number * 2 +
+                            (urb->direction == USB_DIR_IN ? 1 : 0));
+    if (dci >= 32) return -1;
+    if (!slot->ep_configured[dci]) return -1;
+    xhci_drain_events(c);
+    if (!slot->ep_complete[dci]) return 0;
+    uint8_t code = slot->ep_code[dci];
+    uint32_t residual = slot->ep_residual[dci];
+    slot->ep_complete[dci] = false;
+    if (code == 1 || code == 13) {
+        int actual = (int)urb->length - (int)(residual & 0xFFFFFFu);
+        if (actual < 0) actual = 0;
+        if (actual > (int)urb->length) actual = (int)urb->length;
+        urb->actual_length = (size_t)actual;
+        urb->status = 0;
+        return 1;
+    }
+    log_printf("[xHCI] async bulk completion=%u slot=%u dci=%u\n",
+               code, slot->slot_id, dci);
+    xhci_reset_halted_endpoint(c, slot, dci, &slot->ep_rings[dci], code == 6);
+    urb->status = -1;
+    urb->actual_length = 0;
+    return 1;
+}
+
+static int xhci_cancel_urb(usb_hci_t* hci, usb_urb_t* urb) {
+    xhci_controller_t* c = hci ? (xhci_controller_t*)hci->priv : NULL;
+    if (!c || !urb || !urb->dev || !urb->endpoint) return -1;
+    xhci_slot_t* slot = xhci_slot_for_device(c, urb->dev);
+    if (!slot) return 0;
+    uint8_t dci = (uint8_t)(urb->endpoint->number * 2 +
+                            (urb->direction == USB_DIR_IN ? 1 : 0));
+    if (dci >= 32 || !slot->ep_configured[dci]) return 0;
+    xhci_reset_halted_endpoint(c, slot, dci, &slot->ep_rings[dci], false);
+    return 0;
+}
+
 static int xhci_clear_halt(usb_hci_t* hci, usb_device_t* device,
                            usb_endpoint_t* endpoint) {
     xhci_controller_t* c = hci ? (xhci_controller_t*)hci->priv : NULL;
@@ -1446,6 +1525,7 @@ int xhci_probe(const pci_device_t* device) {
 
     xhci_controller_t* c = &g_xhci[g_xhci_count];
     memset(c, 0, sizeof(*c));
+    spin_lock_init(&c->event_lock);
     c->pci = device;
     c->cap = usb_map_mmio(device->bar[bar].address, 0x10000);
     if (!c->cap) {
@@ -1649,6 +1729,9 @@ int xhci_probe(const pci_device_t* device) {
     c->hci.port_reset = xhci_port_reset;
     c->hci.device_release = xhci_release;
     c->hci.poll = xhci_poll;
+    c->hci.submit_urb = xhci_submit_urb;
+    c->hci.poll_urb = xhci_poll_urb;
+    c->hci.cancel_urb = xhci_cancel_urb;
     usb_register_hci(&c->hci);
     g_xhci_count++;
     xhci_poll(&c->hci);
