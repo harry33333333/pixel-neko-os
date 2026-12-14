@@ -1,0 +1,3 @@
+#ifndef _BROWSER_COMPAT_NETINET_IN_H
+#define _BROWSER_COMPAT_NETINET_IN_H
+#endif

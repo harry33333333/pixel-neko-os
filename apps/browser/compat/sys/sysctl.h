@@ -1,0 +1,3 @@
+#ifndef _BROWSER_COMPAT_SYS_SYSCTL_H
+#define _BROWSER_COMPAT_SYS_SYSCTL_H
+#endif

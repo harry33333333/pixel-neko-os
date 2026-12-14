@@ -1,0 +1,3 @@
+#ifndef _BROWSER_COMPAT_SYS_PARAM_H
+#define _BROWSER_COMPAT_SYS_PARAM_H
+#endif

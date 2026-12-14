@@ -107,7 +107,7 @@ int bengine_collect_stylesheets(bengine_doc_t* doc_, b_url_t* out, int max) {
     bdoc_t* doc = (bdoc_t*)doc_;
     if (!doc || !out || max <= 0) return 0;
     int count = 0;
-    collect_links_rec(doc->root, doc, out, max, &count);
+    collect_links_rec(doc->html, doc, out, max, &count);
     return count;
 }
 
@@ -164,7 +164,7 @@ int bengine_collect_images(bengine_doc_t* doc_, b_url_t* out, int max) {
     /* Make sure background-image URLs are resolved from the CSS. */
     bcss_compute_document(doc);
     int count = 0;
-    collect_images_rec(doc->root, doc, out, max, &count);
+    collect_images_rec(doc->html, doc, out, max, &count);
     return count;
 }
 
@@ -202,7 +202,7 @@ int bengine_collect_scripts(bengine_doc_t* doc_, b_url_t* out, int max) {
     bdoc_t* doc = (bdoc_t*)doc_;
     if (!doc || !out || max <= 0) return 0;
     int count = 0;
-    collect_scripts_rec(doc->root, doc, out, max, &count);
+    collect_scripts_rec(doc->html, doc, out, max, &count);
     return count;
 }
 

@@ -112,7 +112,7 @@ static void test_basic(void) {
     uint32_t* fb = (uint32_t*)calloc((size_t)800 * 600, sizeof(uint32_t));
     bengine_render(doc, fb, 800, 800, 600, 0);
     /* nav bar at top with #102030 */
-    CHECK(pixel(fb, 800, 5, 5) == 0x102030u);
+    CHECK(pixel(fb, 800, 20, 5) == 0x102030u);
     CHECK(pixel(fb, 800, 400, 5) == 0x102030u);
     /* fixed blue 10x10 at top-left overrides nav */
     CHECK(pixel(fb, 800, 3, 3) == 0x0000ffu);
@@ -146,7 +146,7 @@ static void test_basic(void) {
     /* fixed box stays with scroll */
     bengine_render(doc, fb, 800, 800, 600, 200);
     CHECK(pixel(fb, 800, 3, 3) == 0x0000ffu);
-    CHECK(pixel(fb, 800, 5, 5) == 0x102030u);
+    CHECK(pixel(fb, 800, 20, 5) != 0x102030u); /* nav bar scrolled away */
 
     /* hit test: scan for link, checkbox, submit button */
     bhit_result_t hit;
@@ -300,7 +300,7 @@ static void test_flex_table_bg(void) {
         ".row{display:flex;height:50px;gap:10px;background:#000000}"
         ".a{flex:1;background:#ff0000}"
         ".b{flex:2;background:#00ff00}"
-        ".col{display:flex;flex-direction:column;width:100px;background:#0000ff}"
+        ".col{display:flex;flex-direction:column;width:100px;height:100px;background:#0000ff}"
         ".col div{height:20px;background:#ffff00}"
         "table{border-collapse:collapse;margin:0}"
         "td{padding:0;height:20px}"
@@ -320,23 +320,24 @@ static void test_flex_table_bg(void) {
     bengine_render(doc, fb, 400, 400, 300, 0);
     /* row: content width 400, gap 10, free = 390, flex 1:2 -> a=130, b=260 */
     CHECK(pixel(fb, 400, 10, 10) == 0xff0000u);
-    CHECK(pixel(fb, 400, 139, 10) == 0xff0000u);
-    CHECK(pixel(fb, 400, 141, 10) == 0x00ff00u);
+    CHECK(pixel(fb, 400, 129, 10) == 0xff0000u);
+    CHECK(pixel(fb, 400, 131, 10) == 0x000000u);
+    CHECK(pixel(fb, 400, 140, 10) == 0x00ff00u);
     CHECK(pixel(fb, 400, 398, 10) == 0x00ff00u);
     CHECK(pixel(fb, 400, 399, 10) == 0x00ff00u);
-    /* column: y=50..90, width 100, blue bg, two yellow 20px items */
+    /* column: y=50..150, width 100, blue bg, two yellow 20px items, blue below */
     CHECK(pixel(fb, 400, 5, 55) == 0xffff00u);
     CHECK(pixel(fb, 400, 5, 75) == 0xffff00u);
-    CHECK(pixel(fb, 400, 5, 95) == 0x0000ffu); /* below two 20px items within 100px? col has no height -> auto: 40px; y=90.. is next table */
-    /* table at y=90: cell heights 20; columns 100 each */
-    int ytab = 90;
+    CHECK(pixel(fb, 400, 5, 130) == 0x0000ffu);
+    /* table at y=150: cell heights 20; columns 100 each */
+    int ytab = 150;
     CHECK(pixel(fb, 400, 50, ytab + 5) == 0xff00ffu);
     CHECK(pixel(fb, 400, 150, ytab + 5) == 0x00ffffu);
     CHECK(pixel(fb, 400, 50, ytab + 25) == 0xff00ffu);
-    /* centered flex row: y=130..160, width 100 centered at x=150..250 with color #222222 */
-    CHECK(pixel(fb, 400, 10, 140) == 0x111111u);
-    CHECK(pixel(fb, 400, 200, 140) == 0x222222u);
-    CHECK(pixel(fb, 400, 300, 140) == 0x111111u);
+    /* centered flex row: y=190..220, width 100 centered at x=150..250 with color #222222 */
+    CHECK(pixel(fb, 400, 10, 200) == 0x111111u);
+    CHECK(pixel(fb, 400, 200, 200) == 0x222222u);
+    CHECK(pixel(fb, 400, 300, 200) == 0x111111u);
     free(fb);
     bengine_free(doc);
 }

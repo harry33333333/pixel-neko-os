@@ -313,7 +313,7 @@ static void radio_uncheck_others(bdoc_t* doc, bnode_t* node) {
         if (n->type == BNODE_ELEMENT && n != node && bform_control_type(n) == BENGINE_CTRL_RADIO) {
             const char* nn = bdom_get_attr(n, "name");
             if (nn && strcmp(nn, name) == 0 && bform_owner_form(n) == target_form) {
-                bform_state_t* st = bform_peek_state(n);
+                bform_state_t* st = bform_ensure_state(doc, n);
                 if (st) st->checked = 0;
             }
         }

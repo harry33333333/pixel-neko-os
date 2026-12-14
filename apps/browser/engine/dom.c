@@ -1336,6 +1336,7 @@ static const char* hp_start_tag(hparser_t* ps, const char* tag, const char* p) {
         hp_auto_close(ps, tag);
         parent = hp_current(ps);
         bdom_append_child(parent, el);
+        ps->p = p; /* raw content starts after the start tag */
         /* For title/textarea RCDATA decode entities; xmp/iframe/noembed raw. */
         hp_raw_content(ps, el, tag, rcdata);
         return ps->p;

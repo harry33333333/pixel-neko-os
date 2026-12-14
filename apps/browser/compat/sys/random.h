@@ -1,0 +1,3 @@
+#ifndef _BROWSER_COMPAT_SYS_RANDOM_H
+#define _BROWSER_COMPAT_SYS_RANDOM_H
+#endif

@@ -111,7 +111,7 @@ static unsigned char* img_data_uri(const char* url, size_t* out_len) {
     if (!comma) return NULL;
     int is_b64 = 0;
     for (const char* p = url + 5; p < comma; ++p) {
-        if (p + 7 <= comma && (p[0] == 'b' || p[0] == 'B') &&
+        if (p + 6 <= comma && (p[0] == 'b' || p[0] == 'B') &&
             (p[1] == 'a' || p[1] == 'A') && (p[2] == 's' || p[2] == 'S') &&
             (p[3] == 'e' || p[3] == 'E') && (p[4] == '6') && (p[5] == '4')) {
             is_b64 = 1;
