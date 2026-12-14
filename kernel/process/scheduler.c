@@ -643,7 +643,6 @@ static void scheduler_compositor_frame(void) {
     scheduler_poll_desktop_input(false);
     ui_desktop_poll_maintenance();
     scheduler_poll_desktop_input(false);
-    net_poll();
     if (g_net_smoke_requested) {
         net_info_t info;
         net_get_info(&info);

@@ -6,7 +6,7 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 360
+PIXEL_NEKO_BUILD_NUMBER ?= 400
 PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
@@ -59,6 +59,7 @@ C_SRCS   = kernel/core/main.c \
            kernel/core/utf8.c \
            kernel/core/panic.c \
            kernel/core/spinlock.c \
+           kernel/core/random.c \
            arch/x86_64/cpu.c \
            arch/x86_64/gdt.c \
            arch/x86_64/idt.c \
@@ -84,6 +85,7 @@ C_SRCS   = kernel/core/main.c \
            kernel/ui_timer.c \
            kernel/ui_settings.c \
            kernel/ui_power.c \
+           kernel/firmware.c \
            kernel/desktop.c \
            drivers/bus/device.c \
            drivers/bus/pci.c \
@@ -104,12 +106,17 @@ C_SRCS   = kernel/core/main.c \
            drivers/storage/ata.c \
            drivers/net/e1000.c \
            drivers/net/rtl8139.c \
-           net/net_core.c \
-           net/ipv4.c \
-           net/udp.c \
-           net/dhcp.c \
-           net/dns.c \
-           net/tcp.c \
+            net/net_core.c \
+            net/ipv4.c \
+            net/udp.c \
+            net/dhcp.c \
+            net/dns.c \
+            net/tcp.c \
+            net/socket.c \
+            net/net_worker.c \
+            net/net_config.c \
+            net/net_legacy.c \
+            net/wifi/wifi.c \
            drivers/storage/isadma.c \
            drivers/storage/storage.c \
            fs/part.c \

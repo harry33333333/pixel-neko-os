@@ -318,6 +318,24 @@ static void key(int key, unsigned mods) {
         b.dirty = 1;
         return;
     }
+    if (key == PXE_KEY_ESC && !b.focus && !b.handle &&
+        pxe_win_get_state(b.wid) == PXE_WIN_STATE_FULLSCREEN) {
+        if (pxe_win_set_state(b.wid, PXE_WIN_STATE_NORMAL) == 0) {
+            if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
+            b.dirty = 1;
+        }
+        return;
+    }
+    if (key == PXE_KEY_F11) {
+        int cur = pxe_win_get_state(b.wid);
+        int target = cur == PXE_WIN_STATE_FULLSCREEN
+                         ? PXE_WIN_STATE_NORMAL : PXE_WIN_STATE_FULLSCREEN;
+        if (pxe_win_set_state(b.wid, target) == 0) {
+            if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
+            b.dirty = 1;
+        }
+        return;
+    }
     if (key == PXE_KEY_ESC && b.handle) { cancel(); message("Stopped."); return; }
     if (key == PXE_KEY_F5) { b.redirects = 0; load(b.active); return; }
     if (!b.focus) {
@@ -354,6 +372,10 @@ static void event(const pxe_event_t* ev) {
     else if (ev->type == PXE_EV_REDRAW) b.dirty = 1;
     else if (ev->type == PXE_EV_ACTIVATE && ev->text[0]) visit(ev->text);
     else if (ev->type == PXE_EV_RESIZE) { if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout(); }
+    else if (ev->type == PXE_EV_STATE_CHANGE) {
+        if (pxe_win_get_surface(b.wid, &b.surf) == 0) layout();
+        b.dirty = 1;
+    }
     else if (ev->type == PXE_EV_MOUSE_WHEEL) scroll_by(ev->arg0 > 0 ? -3 : 3);
     else if (ev->type == PXE_EV_KEY_DOWN) key(ev->key, ev->modifiers);
     else if (ev->type == PXE_EV_MOUSE_DOWN && (ev->buttons & PXE_BTN_LEFT)) {
@@ -381,7 +403,8 @@ static void event(const pxe_event_t* ev) {
 
 int main(int argc, char** argv) {
     pxe_win_desc_t desc = { .x = -1, .y = -1, .w = 680, .h = 430, .min_w = 460, .min_h = 220,
-        .format = PXE_CANVAS_RGB32, .flags = PXE_WIN_RESIZABLE, .title = "Neko Browse" };
+        .format = PXE_CANVAS_RGB32,
+        .flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN, .title = "Neko Browse" };
     b.wid = pxe_win_create(&desc, &b.surf);
     if (b.wid < 0) return 1;
     b.hist_count = 1;

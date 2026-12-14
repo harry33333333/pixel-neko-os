@@ -191,6 +191,11 @@ void pxe_debug_log(const char* msg) {
     (void)_pxe_syscall3(NEKO_SYSCALL_WRITE, 1, (long)msg, (long)strlen(msg));
 }
 
+int pxe_getrandom(void* buf, size_t len) {
+    if (!buf && len) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_GETRANDOM, (long)buf, (long)len, 0);
+}
+
 int pxe_get_rtc_time(pxe_rtc_time_t* out) {
     return (int)_pxe_syscall1(NEKO_SYSCALL_GET_RTC, (long)out);
 }
@@ -519,6 +524,87 @@ int pxe_win_present(int win_id) {
 
 int pxe_win_present_rect(int win_id, int x, int y, int w, int h) {
     return (int)_pxe_syscall5(NEKO_SYSCALL_WIN_PRESENT, (long)win_id, (long)x, (long)y, (long)w, (long)h);
+}
+
+int pxe_win_set_state(int win_id, int state) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_WIN_SET_STATE, (long)win_id, (long)state);
+}
+
+int pxe_win_get_state(int win_id) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_WIN_SET_STATE, (long)win_id, (long)PXE_WIN_STATE_QUERY);
+}
+
+/* =========================================================================
+ * Phase 2: full-duplex socket and network control API
+ * ========================================================================= */
+int pxe_sock_open(int type) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_OPEN, NEKO_AF_INET, (long)type, 0);
+}
+
+int pxe_sock_connect(int fd, uint32_t ip, uint16_t port) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_CONNECT, (long)fd, (long)ip, (long)port);
+}
+
+int pxe_sock_connect_host(int fd, const char* host, uint16_t port) {
+    if (!host || !host[0]) return -NEKO_EINVAL;
+    uint32_t ip = 0;
+    unsigned octet = 0, seen = 0, parts = 0;
+    int is_ip = 1;
+    for (const char* p = host; *p; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            octet = octet * 10 + (unsigned)(*p - '0');
+            if (octet > 255) { is_ip = 0; break; }
+            seen = 1;
+        } else if (*p == '.') {
+            if (!seen) { is_ip = 0; break; }
+            ip = (ip << 8) | octet;
+            octet = 0; seen = 0; parts++;
+        } else { is_ip = 0; break; }
+    }
+    if (is_ip && seen && parts == 3) {
+        ip = (ip << 8) | octet;
+    } else {
+        int rc = pxe_net_resolve(host, &ip);
+        if (rc < 0) return rc;
+    }
+    return pxe_sock_connect(fd, ip, port);
+}
+
+int pxe_sock_send(int fd, const void* data, size_t len) {
+    if (!data && len) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_SEND, (long)fd, (long)data, (long)len);
+}
+
+int pxe_sock_recv(int fd, void* data, size_t len) {
+    if (!data && len) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_RECV, (long)fd, (long)data, (long)len);
+}
+
+int pxe_sock_shutdown(int fd, int how) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_SOCK_SHUTDOWN, (long)fd, (long)how);
+}
+
+int pxe_sock_close(int fd) {
+    return (int)_pxe_syscall1(NEKO_SYSCALL_SOCK_CLOSE, (long)fd);
+}
+
+int pxe_sock_poll(int fd, int events, int timeout_ms) {
+    pxe_pollfd_t pfd = { .fd = fd, .events = (int16_t)events, .revents = 0 };
+    int rc = (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_POLL, (long)&pfd, 1, (long)timeout_ms);
+    if (rc <= 0) return rc;
+    return (int)pfd.revents;
+}
+
+void pxe_net_ctrl_init(pxe_net_ctrl_t* req, uint32_t cmd) {
+    if (!req) return;
+    memset(req, 0, sizeof(*req));
+    req->cmd = cmd;
+}
+
+int pxe_net_ctrl(pxe_net_ctrl_t* req) {
+    if (!req) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_NET_CTRL, (long)req->cmd, (long)req,
+                              (long)sizeof(*req));
 }
 
 int pxe_win_poll_event(int win_id, pxe_event_t* out_ev) {

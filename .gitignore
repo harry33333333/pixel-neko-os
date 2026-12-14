@@ -15,3 +15,13 @@ boot/limine/limine
 !boot/limine/*.EFI
 !boot/limine/*.c
 !boot/limine/*.exe
+
+/build/
+/sdk/lib/
+/sdk/crt/*.o
+boot/limine/limine.exe
+__pycache__/
+apps/browser/engine/*.o
+apps/browser/net/*.o
+apps/browser/compat/*.o
+*.pyc

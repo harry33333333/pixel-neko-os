@@ -1,1356 +1,708 @@
-#include <pxe/abi.h>
-#include <pxe/sys.h>
-#include <pxe/gui.h>
-#include <pxe/gfx.h>
-#include <pxe/audio.h>
-#include <pxe/str.h>
+#include "cpanel_internal.h"
 
-static const int k_bpps[4] = { 32, 24, 16, 8 };
-static const char* k_bpp_names[4] = {
-    "32-bit (TrueCol)", "24-bit (TrueCol)", "16-bit (HighCol)", "8-bit  (256 Col)"
-};
-
-static const char* k_pat_names[6] = {
-    "0: Stipple 50%", "1: Diagonal", "2: Micro Dots",
-    "3: Brick Tile", "4: Slate Gray", "5: Solid Gray"
-};
-
-#define CPANEL_DROPDOWN_VIS 8
-#define CPANEL_MAX_RES      64
-#define CPANEL_MAX_HZ       16
-
-typedef struct {
-    pxe_basic_sysinfo_t info;
-    pxe_display_caps_t  caps;
-
-    /* Unique resolutions grouped from bound caps.modes[] */
-    uint16_t res_w[CPANEL_MAX_RES];
-    uint16_t res_h[CPANEL_MAX_RES];
-    uint8_t  res_pref[CPANEL_MAX_RES];
-    int      res_count;
-
-    /* Legal refresh rates bound to currently selected resolution */
-    uint16_t hz_vals[CPANEL_MAX_HZ];
-    uint8_t  hz_bpp_masks[CPANEL_MAX_HZ];
-    int      hz_count;
-
-    int sel_res;
-    int sel_bpp;
-    int sel_hz;
-    int res_scroll;
-    int pattern;
-    int mouse_speed; /* 1..5 */
-    int volume;      /* 0..100 */
-    int res_open;
-    int bpp_open;
-    int hz_open;
-    int drag_mouse;
-    int drag_vol;
-    int drag_res_sb;
-    int res_sb_drag_y;
-    int res_sb_drag_off;
-
-    int      revert_sec;
-    uint64_t revert_start_ns;
-    int prev_w;
-    int prev_h;
-    int prev_bpp;
-    int prev_hz;
-    int pending_reboot;
-    int pending_w;
-    int pending_h;
-    int pending_bpp;
-    int pending_hz;
-    int restart_confirm;
-
-    int wp_modal;
-    char wp_path[128];
-    int wp_len;
-    char notice[80];
-    int zh;
-} cpanel_t;
-
-#define CP_TR(cp, zh_s, en_s) ((cp)->zh ? (zh_s) : (en_s))
-
-static const char* k_pat_names_zh[6] = {
-    "0: 50% 网点", "1: 斜纹纹理", "2: 微点阵",
-    "3: 砖格纹理", "4: 石板灰", "5: 纯灰背景"
-};
-static const char* k_bpp_names_zh[4] = {
-    "32位 (真彩色)", "24位 (真彩色)", "16位 (增强色)", "8位 (256色)"
-};
-
-static uint8_t bpp_idx_to_mask(int b_idx) {
-    if (b_idx == 0) return PXE_DISP_BPP_32;
-    if (b_idx == 1) return PXE_DISP_BPP_24;
-    if (b_idx == 2) return PXE_DISP_BPP_16;
-    if (b_idx == 3) return PXE_DISP_BPP_8;
-    return 0u;
+/* ================================================================== */
+/* Shared line edit helper                                            */
+/* ================================================================== */
+void cpanel_edit_init(cpanel_edit_t* e, const char* text, int cap) {
+    memset(e, 0, sizeof(*e));
+    if (cap > CPANEL_EDIT_MAX - 1) cap = CPANEL_EDIT_MAX - 1;
+    if (cap < 1) cap = 1;
+    e->cap = cap;
+    if (text) {
+        int n = (int)strlen(text);
+        if (n > cap) n = cap;
+        memcpy(e->text, text, (size_t)n);
+        e->text[n] = '\0';
+        e->len = n;
+    }
+    e->cursor = e->len;
 }
 
-static void rebuild_hz_list(cpanel_t* cp, int prefer_hz) {
-    cp->hz_count = 0;
-    if (cp->sel_res < 0 || cp->sel_res >= cp->res_count) {
-        cp->sel_hz = 0;
-        return;
-    }
-    uint16_t tw = cp->res_w[cp->sel_res];
-    uint16_t th = cp->res_h[cp->sel_res];
-    for (int i = 0; i < cp->caps.mode_count && cp->hz_count < CPANEL_MAX_HZ; i++) {
-        if (cp->caps.modes[i].width != tw || cp->caps.modes[i].height != th) continue;
-        uint16_t hz = cp->caps.modes[i].refresh_hz ? cp->caps.modes[i].refresh_hz : 60U;
-        int dup = -1;
-        for (int j = 0; j < cp->hz_count; j++) {
-            if (cp->hz_vals[j] == hz) {
-                dup = j;
-                break;
-            }
-        }
-        if (dup >= 0) {
-            cp->hz_bpp_masks[dup] |= cp->caps.modes[i].bpp_mask;
-        } else {
-            cp->hz_vals[cp->hz_count] = hz;
-            cp->hz_bpp_masks[cp->hz_count] = cp->caps.modes[i].bpp_mask;
-            cp->hz_count++;
-        }
-    }
-    if (cp->hz_count == 0) {
-        cp->hz_vals[0] = 60U;
-        cp->hz_bpp_masks[0] = PXE_DISP_BPP_16 | PXE_DISP_BPP_32;
-        cp->hz_count = 1;
-    }
-    /* Sort ascending by Hz */
-    for (int i = 0; i < cp->hz_count; i++) {
-        for (int j = i + 1; j < cp->hz_count; j++) {
-            if (cp->hz_vals[j] < cp->hz_vals[i]) {
-                uint16_t thz = cp->hz_vals[i];
-                uint8_t tm = cp->hz_bpp_masks[i];
-                cp->hz_vals[i] = cp->hz_vals[j];
-                cp->hz_bpp_masks[i] = cp->hz_bpp_masks[j];
-                cp->hz_vals[j] = thz;
-                cp->hz_bpp_masks[j] = tm;
-            }
-        }
-    }
-    int found = -1;
-    for (int i = 0; i < cp->hz_count; i++) {
-        if ((int)cp->hz_vals[i] == prefer_hz) {
-            found = i;
-            break;
-        }
-    }
-    cp->sel_hz = (found >= 0) ? found : 0;
+void cpanel_edit_set(cpanel_edit_t* e, const char* text) {
+    if (!e) return;
+    int cap = e->cap;
+    int focused = e->focused;
+    if (cap < 1) cap = CPANEL_EDIT_MAX - 1;
+    if (cap > CPANEL_EDIT_MAX - 1) cap = CPANEL_EDIT_MAX - 1;
+    int n = text ? (int)strlen(text) : 0;
+    if (n > cap) n = cap;
+    if (n > 0 && text) memcpy(e->text, text, (size_t)n);
+    e->text[n] = '\0';
+    e->len = n;
+    e->cursor = n;
+    e->cap = cap;
+    e->focused = focused;
 }
 
-static uint8_t current_sel_bpp_mask(const cpanel_t* cp) {
-    if (!cp || cp->sel_hz < 0 || cp->sel_hz >= cp->hz_count) return 0u;
-    return cp->hz_bpp_masks[cp->sel_hz];
+void cpanel_edit_clear(cpanel_edit_t* e) {
+    if (!e) return;
+    e->text[0] = '\0';
+    e->len = 0;
+    e->cursor = 0;
 }
 
-static int mode_supported(const cpanel_t* cp, int r_idx, int b_idx) {
-    if (!cp || r_idx < 0 || r_idx >= cp->res_count || b_idx < 0 || b_idx > 3) {
-        return 0;
-    }
-    uint8_t bit = bpp_idx_to_mask(b_idx);
-    if (r_idx == cp->sel_res && cp->sel_hz >= 0 && cp->sel_hz < cp->hz_count) {
-        return (cp->hz_bpp_masks[cp->sel_hz] & bit) ? 1 : 0;
-    }
-    uint16_t tw = cp->res_w[r_idx];
-    uint16_t th = cp->res_h[r_idx];
-    for (int i = 0; i < cp->caps.mode_count; i++) {
-        if (cp->caps.modes[i].width == tw && cp->caps.modes[i].height == th &&
-            (cp->caps.modes[i].bpp_mask & bit)) {
-            return 1;
-        }
-    }
-    return 0;
+static int edit_insert(cpanel_edit_t* e, const char* data, int n) {
+    if (!e || !data || n <= 0) return 0;
+    if (e->len + n > e->cap) return 0;
+    int cur = e->cursor;
+    if (cur < 0) cur = 0;
+    if (cur > e->len) cur = e->len;
+    memmove(e->text + cur + n, e->text + cur, (size_t)(e->len - cur + 1));
+    memcpy(e->text + cur, data, (size_t)n);
+    e->len += n;
+    e->cursor = cur + n;
+    return 1;
 }
 
-static void format_vram_str(uint64_t bytes, char* out, size_t cap) {
-    uint64_t kb = bytes / 1024ULL;
-    if (kb >= 1024ULL) {
-        snprintf(out, cap, "%u.%uMB",
-                 (unsigned)(kb / 1024ULL),
-                 (unsigned)(((kb % 1024ULL) * 10ULL) / 1024ULL));
-    } else {
-        snprintf(out, cap, "%uKB", (unsigned)kb);
-    }
-}
-
-static int cpanel_vol_from_x(int mx) {
-    int off = mx - 128;
-    if (off < 0) off = 0;
-    if (off > 96) off = 96;
-    return (off * 100 + 48) / 96;
-}
-
-static int sync_volume_from_sysinfo(cpanel_t* cp) {
-    pxe_audio_status_t st;
-    int vol = cp->volume;
-    if (pxe_audio_get_status(&st) == 0) {
-        vol = st.muted ? 0 : (int)st.volume;
-    } else {
-        pxe_basic_sysinfo_t info;
-        if (pxe_sys_get_basic_info(&info) == 0) {
-            vol = (int)info.volume;
-        }
-    }
-    if (vol < 0) vol = 0;
-    if (vol > 100) vol = 100;
-    if (vol != cp->volume) {
-        cp->volume = vol;
-        cp->info.volume = (uint8_t)vol;
+int cpanel_edit_key(cpanel_edit_t* e, const pxe_event_t* ev) {
+    if (!e || !ev || ev->type != PXE_EV_KEY_DOWN) return 0;
+    int key = ev->key;
+    if (key == PXE_KEY_BACKSPACE) {
+        if (e->cursor <= 0) return 0;
+        int d = utf8_prev_char_bytes(e->text, e->cursor);
+        if (d <= 0) d = 1;
+        memmove(e->text + e->cursor - d, e->text + e->cursor,
+                (size_t)(e->len - e->cursor + 1));
+        e->cursor -= d;
+        e->len -= d;
         return 1;
     }
+    if (key == PXE_KEY_DELETE) {
+        if (e->cursor >= e->len) return 0;
+        int d = utf8_next_char_bytes(e->text, e->cursor, e->len);
+        if (d <= 0) d = 1;
+        memmove(e->text + e->cursor, e->text + e->cursor + d,
+                (size_t)(e->len - e->cursor - d + 1));
+        e->len -= d;
+        return 1;
+    }
+    if (key == PXE_KEY_LEFT) {
+        if (e->cursor <= 0) return 0;
+        int d = utf8_prev_char_bytes(e->text, e->cursor);
+        if (d <= 0) d = 1;
+        e->cursor -= d;
+        return 1;
+    }
+    if (key == PXE_KEY_RIGHT) {
+        if (e->cursor >= e->len) return 0;
+        int d = utf8_next_char_bytes(e->text, e->cursor, e->len);
+        if (d <= 0) d = 1;
+        e->cursor += d;
+        return 1;
+    }
+    if (key == PXE_KEY_HOME) {
+        if (e->cursor == 0) return 0;
+        e->cursor = 0;
+        return 1;
+    }
+    if (key == PXE_KEY_END) {
+        if (e->cursor == e->len) return 0;
+        e->cursor = e->len;
+        return 1;
+    }
+    if (key == PXE_KEY_UTF8) {
+        if (!ev->text[0]) return 0;
+        int tl = 0;
+        while (tl < 255 && ev->text[tl]) tl++;
+        return edit_insert(e, ev->text, tl);
+    }
+    if (key >= 32 && key <= 126) {
+        char ch = (char)key;
+        return edit_insert(e, &ch, 1);
+    }
     return 0;
 }
 
-static void cpanel_apply_volume(cpanel_t* cp, int vol) {
-    if (vol < 0) vol = 0;
-    if (vol > 100) vol = 100;
-    pxe_audio_set_volume(vol);
-    pxe_audio_status_t st;
-    if (pxe_audio_get_status(&st) == 0) {
-        cp->volume = st.muted ? 0 : (int)st.volume;
-    } else {
-        cp->volume = vol;
-    }
-    if (cp->volume < 0) cp->volume = 0;
-    if (cp->volume > 100) cp->volume = 100;
-    cp->info.volume = (uint8_t)cp->volume;
-}
-
-static void clamp_res_scroll(cpanel_t* cp) {
-    int max_scroll = cp->res_count - CPANEL_DROPDOWN_VIS;
-    if (max_scroll < 0) max_scroll = 0;
-    if (cp->res_scroll > max_scroll) cp->res_scroll = max_scroll;
-    if (cp->res_scroll < 0) cp->res_scroll = 0;
-}
-
-static void sync_from_sysinfo(cpanel_t* cp) {
-    pxe_sys_get_basic_info(&cp->info);
-    cp->zh = (cp->info.ui_lang != PXE_LANG_EN);
-    if (pxe_display_get_caps(&cp->caps) != 0 || cp->caps.mode_count <= 0) {
-        memset(&cp->caps, 0, sizeof(cp->caps));
-        cp->caps.struct_size = sizeof(cp->caps);
-        cp->caps.current_w = cp->info.screen_w > 0 ? cp->info.screen_w : 640;
-        cp->caps.current_h = cp->info.screen_h > 0 ? cp->info.screen_h : 480;
-        cp->caps.current_bpp = (cp->info.screen_bpp == 8 || cp->info.screen_bpp == 16)
-                               ? cp->info.screen_bpp : 16;
-        cp->caps.current_refresh_hz = 60;
-        cp->caps.min_w = 640;
-        cp->caps.min_h = 480;
-        cp->caps.max_w = 1024;
-        cp->caps.max_h = 768;
-        cp->caps.bpp_mask = PXE_DISP_BPP_8 | PXE_DISP_BPP_16;
-        cp->caps.vram_bytes = cp->info.vram_bytes;
-        cp->caps.modes[0].width = 640;  cp->caps.modes[0].height = 480;
-        cp->caps.modes[0].bpp_mask = PXE_DISP_BPP_8 | PXE_DISP_BPP_16;
-        cp->caps.modes[0].refresh_hz = 60;
-        cp->caps.modes[1].width = 800;  cp->caps.modes[1].height = 600;
-        cp->caps.modes[1].bpp_mask = PXE_DISP_BPP_8 | PXE_DISP_BPP_16;
-        cp->caps.modes[1].refresh_hz = 60;
-        cp->caps.modes[2].width = 1024; cp->caps.modes[2].height = 768;
-        cp->caps.modes[2].bpp_mask = PXE_DISP_BPP_8 | PXE_DISP_BPP_16;
-        cp->caps.modes[2].refresh_hz = 60;
-        cp->caps.mode_count = 3;
-    }
-    if (cp->caps.current_refresh_hz <= 0) {
-        cp->caps.current_refresh_hz = 60;
-    }
-
-    /* Group unique resolutions from bound caps.modes[] */
-    cp->res_count = 0;
-    for (int i = 0; i < cp->caps.mode_count && cp->res_count < CPANEL_MAX_RES; i++) {
-        uint16_t mw = cp->caps.modes[i].width;
-        uint16_t mh = cp->caps.modes[i].height;
-        int dup = -1;
-        for (int j = 0; j < cp->res_count; j++) {
-            if (cp->res_w[j] == mw && cp->res_h[j] == mh) {
-                dup = j;
-                break;
-            }
+/* ================================================================== */
+/* Shared string / formatting helpers                                 */
+/* ================================================================== */
+void cpanel_strlcpy(char* dst, size_t dst_cap, const char* src, size_t src_cap) {
+    if (!dst || dst_cap == 0) return;
+    size_t n = 0;
+    if (src) {
+        while (n + 1 < dst_cap && n < src_cap && src[n]) {
+            dst[n] = src[n];
+            n++;
         }
-        if (dup >= 0) {
-            cp->res_pref[dup] |= cp->caps.modes[i].preferred;
+    }
+    dst[n] = '\0';
+}
+
+int cpanel_parse_ipv4(const char* s, uint32_t* out) {
+    if (!s || !out) return -1;
+    uint32_t ip = 0;
+    int part = 0;
+    int digits = 0;
+    int parts = 0;
+    for (;;) {
+        char ch = *s++;
+        if (ch >= '0' && ch <= '9') {
+            part = part * 10 + (ch - '0');
+            if (part > 255) return -1;
+            digits = 1;
+        } else if (ch == '.' || ch == '\0') {
+            if (!digits || parts >= 4) return -1;
+            ip = (ip << 8) | (uint32_t)part;
+            parts++;
+            part = 0;
+            digits = 0;
+            if (ch == '\0') break;
         } else {
-            cp->res_w[cp->res_count] = mw;
-            cp->res_h[cp->res_count] = mh;
-            cp->res_pref[cp->res_count] = cp->caps.modes[i].preferred;
-            cp->res_count++;
+            return -1;
         }
     }
+    if (parts != 4) return -1;
+    *out = ip;
+    return 0;
+}
 
-    /* Drivers may append fallback modes after the EDID list. Sort the
-     * complete groups for display without changing their mode tuples. */
-    for (int i = 1; i < cp->res_count; ++i) {
-        uint16_t w = cp->res_w[i], h = cp->res_h[i];
-        uint8_t preferred = cp->res_pref[i];
-        int j = i;
-        while (j > 0 && (cp->res_w[j - 1] > w ||
-               (cp->res_w[j - 1] == w && cp->res_h[j - 1] > h))) {
-            cp->res_w[j] = cp->res_w[j - 1];
-            cp->res_h[j] = cp->res_h[j - 1];
-            cp->res_pref[j] = cp->res_pref[j - 1];
-            --j;
+void cpanel_format_ipv4(uint32_t ip, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    snprintf(out, cap, "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFFu),
+             (unsigned)((ip >> 16) & 0xFFu),
+             (unsigned)((ip >> 8) & 0xFFu),
+             (unsigned)(ip & 0xFFu));
+}
+
+void cpanel_format_bytes(uint64_t bytes, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (bytes < 1024ULL) {
+        snprintf(out, cap, "%u B", (unsigned)bytes);
+        return;
+    }
+    static const char* k_units[4] = { "KB", "MB", "GB", "TB" };
+    uint64_t unit = 1024ULL;
+    int idx = 0;
+    while (idx < 3 && bytes >= unit * 1024ULL) {
+        unit *= 1024ULL;
+        idx++;
+    }
+    uint64_t whole = bytes / unit;
+    uint64_t frac = ((bytes % unit) * 10ULL) / unit;
+    if (whole >= 100ULL) {
+        snprintf(out, cap, "%llu %s", (unsigned long long)whole, k_units[idx]);
+    } else {
+        snprintf(out, cap, "%llu.%llu %s",
+                 (unsigned long long)whole, (unsigned long long)frac,
+                 k_units[idx]);
+    }
+}
+
+int cpanel_parse_port(const char* s, uint32_t* out) {
+    if (!s || !out || !*s) return -1;
+    uint32_t v = 0;
+    int digits = 0;
+    for (const char* p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10u + (uint32_t)(*p - '0');
+        if (v > 65535u) return -1;
+        digits++;
+        if (digits > 5) return -1;
+    }
+    if (v == 0) return -1;
+    *out = v;
+    return 0;
+}
+
+int cpanel_text_has_cjk(const char* s) {
+    if (!s) return 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if (*p >= 0x80u) return 1;
+    }
+    return 0;
+}
+
+int cpanel_text_y(int y, int h, const char* s, int small) {
+    int th = small ? (cpanel_text_has_cjk(s) ? 12 : 7) : 16;
+    return y + (h - th) / 2;
+}
+
+/* ================================================================== */
+/* Shared drawing helpers                                             */
+/* ================================================================== */
+static void tab_rects(int zh, int x[3], int w[3]) {
+    if (zh) {
+        x[0] = 8;   w[0] = 106;
+        x[1] = 120; w[1] = 106;
+        x[2] = 232; w[2] = 68;
+    } else {
+        x[0] = 8;   w[0] = 152;
+        x[1] = 166; w[1] = 146;
+        x[2] = 318; w[2] = 68;
+    }
+}
+
+void cpanel_draw_tab_bar(const pxe_win_surface_t* surf, int zh, int active_tab) {
+    pxe_fill_rect(surf, 0, 0, surf->width, CPANEL_TAB_BAR_H, PXE_COL_LIGHT_GRAY);
+    pxe_draw_hline(surf, 0, CPANEL_TAB_BAR_H - 1, surf->width, PXE_COL_DARK_GRAY);
+
+    int tx[3], tw[3];
+    tab_rects(zh, tx, tw);
+    const char* labels[3];
+    labels[0] = zh ? "显示与系统" : "Display & System";
+    labels[1] = zh ? "网络与代理" : "Network & Proxy";
+    labels[2] = "Wi-Fi";
+
+    for (int i = 0; i < CPANEL_TAB_COUNT; i++) {
+        if (i == active_tab) {
+            pxe_fill_rect(surf, tx[i], 3, tw[i], CPANEL_TAB_BAR_H - 3, PXE_COL_WHITE);
+            pxe_draw_hline(surf, tx[i], 3, tw[i], PXE_COL_BLACK);
+            pxe_draw_vline(surf, tx[i], 3, CPANEL_TAB_BAR_H - 3, PXE_COL_BLACK);
+            pxe_draw_vline(surf, tx[i] + tw[i] - 1, 3,
+                           CPANEL_TAB_BAR_H - 3, PXE_COL_BLACK);
+            pxe_draw_text(surf, tx[i] + 12, 6, labels[i], PXE_COL_DARK_BLUE);
+        } else {
+            pxe_draw_bevel_box(surf, tx[i], 5, tw[i], CPANEL_TAB_BAR_H - 6, 0,
+                               PXE_COL_LIGHT_GRAY);
+            pxe_draw_text(surf, tx[i] + 12, 7, labels[i], PXE_COL_BLACK);
         }
-        cp->res_w[j] = w;
-        cp->res_h[j] = h;
-        cp->res_pref[j] = preferred;
     }
+}
 
-    cp->mouse_speed = (int)cp->info.mouse_speed;
-    if (cp->mouse_speed < 1) cp->mouse_speed = 1;
-    if (cp->mouse_speed > 5) cp->mouse_speed = 5;
-    cp->pattern = (int)cp->info.desktop_pattern % 6;
-    if (!cp->drag_vol) {
-        cp->volume = (int)cp->info.volume;
-        if (cp->volume < 0) cp->volume = 0;
-        if (cp->volume > 100) cp->volume = 100;
-        (void)sync_volume_from_sysinfo(cp);
-    }
-
-    int found_res = -1;
-    for (int r = 0; r < cp->res_count; r++) {
-        if ((int)cp->res_w[r] == cp->info.screen_w &&
-            (int)cp->res_h[r] == cp->info.screen_h) {
-            found_res = r;
-            break;
+int cpanel_tab_hit(int x, int y, int width, int zh) {
+    (void)width;
+    if (y < 0 || y >= CPANEL_TAB_BAR_H) return -1;
+    int tx[3], tw[3];
+    tab_rects(zh, tx, tw);
+    for (int i = 0; i < CPANEL_TAB_COUNT; i++) {
+        if (pxe_point_in_rect(x, y, tx[i], 0, tw[i], CPANEL_TAB_BAR_H)) {
+            return i;
         }
     }
-    if (found_res < 0 && cp->res_count > 0) {
-        found_res = cp->res_count - 1;
-    }
-    cp->sel_res = (found_res >= 0) ? found_res : 0;
-    rebuild_hz_list(cp, cp->caps.current_refresh_hz);
+    return -1;
+}
 
-    cp->sel_bpp = 2; /* 16-bit fallback default */
-    for (int b = 0; b < 4; b++) {
-        if (cp->info.screen_bpp == k_bpps[b] && mode_supported(cp, cp->sel_res, b)) {
-            cp->sel_bpp = b;
-            break;
-        }
+void cpanel_draw_toggle(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                        const char* label, int active) {
+    if (w < 4 || h < 4) return;
+    if (active) {
+        pxe_draw_bevel_box(surf, x, y, w, h, 0, PXE_COL_BLUE);
+        int tw = pxe_text_width_small(label);
+        pxe_draw_text_small(surf, x + (w - tw) / 2, cpanel_text_y(y, h, label, 1),
+                            label, PXE_COL_WHITE);
+    } else {
+        pxe_draw_bevel_box(surf, x, y, w, h, 0, PXE_COL_LIGHT_GRAY);
+        int tw = pxe_text_width_small(label);
+        pxe_draw_text_small(surf, x + (w - tw) / 2, cpanel_text_y(y, h, label, 1),
+                            label, PXE_COL_BLACK);
     }
-    if (!mode_supported(cp, cp->sel_res, cp->sel_bpp)) {
-        for (int b = 0; b < 4; b++) {
-            if (mode_supported(cp, cp->sel_res, b)) {
-                cp->sel_bpp = b;
+}
+
+void cpanel_draw_field(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                       const cpanel_edit_t* e, int masked, int focused, int bad) {
+    pxe_draw_bevel_box(surf, x, y, w, h, 1, PXE_COL_WHITE);
+    if (focused || bad) {
+        pxe_draw_rect(surf, x + 1, y + 1, w - 2, h - 2,
+                      bad ? PXE_COL_DARK_RED : PXE_COL_DARK_BLUE);
+    }
+    if (!e) return;
+
+    char disp[CPANEL_EDIT_MAX * 2];
+    int di = 0;
+    int cursor_px = 0;
+    const char* p = e->text;
+    int off = 0;
+    while (*p) {
+        const char* prev = p;
+        uint32_t cp = utf8_decode_next(&p);
+        int adv = (int)(p - prev);
+        int w_px = 0;
+        if (masked) {
+            if (di + 1 < (int)sizeof(disp)) disp[di++] = '*';
+            w_px = 6;
+        } else {
+            if (di + adv < (int)sizeof(disp)) {
+                for (int k = 0; k < adv; k++) disp[di++] = prev[k];
+            }
+            w_px = (cp < 0x80u) ? 6 : 12;
+        }
+        if (off < e->cursor) cursor_px += w_px;
+        off += adv;
+    }
+    disp[di] = '\0';
+
+    int text_x = x + 5;
+    int text_w = w - 10;
+    if (text_w < 6) text_w = 6;
+
+    int skip_px = 0;
+    int skip_i = 0;
+    const char* q = disp;
+    while (*q && cursor_px - skip_px > text_w - 4) {
+        const char* prev = q;
+        uint32_t cp = utf8_decode_next(&q);
+        int adv = (int)(q - prev);
+        skip_px += (masked ? 6 : ((cp < 0x80u) ? 6 : 12));
+        skip_i += adv;
+    }
+
+    const char* slice = disp + skip_i;
+    int ty = cpanel_text_y(y, h, (*slice ? slice : "A"), 1);
+    cpanel_draw_text_clipped(surf, text_x, ty, text_w, slice, PXE_COL_BLACK, 1);
+    (void)q;
+
+    if (focused) {
+        int cx = text_x + (cursor_px - skip_px);
+        if (cx < text_x) cx = text_x;
+        if (cx >= text_x + text_w) cx = text_x + text_w - 1;
+        pxe_draw_vline(surf, cx, y + 4, h - 8, PXE_COL_BLACK);
+    }
+}
+
+void cpanel_draw_selector(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                          const char* text, int enabled) {
+    pxe_draw_bevel_box(surf, x, y, w, h, 1, PXE_COL_WHITE);
+    uint32_t fg = enabled ? PXE_COL_BLACK : PXE_COL_DARK_GRAY;
+    pxe_draw_text_small(surf, x + 5, cpanel_text_y(y, h, "<", 1), "<", fg);
+    pxe_draw_text_small(surf, x + w - 11, cpanel_text_y(y, h, ">", 1), ">", fg);
+    int avail = w - 32;
+    if (avail < 6) avail = 6;
+    const char* t = text ? text : "";
+    int tw = pxe_text_width_small(t);
+    int tx = x + 16;
+    if (tw < avail) tx += (avail - tw) / 2;
+    int ty = cpanel_text_y(y, h, t[0] ? t : "A", 1);
+    cpanel_draw_text_clipped(surf, tx, ty, avail, t, fg, 1);
+}
+
+int cpanel_selector_hit(int mx, int my, int x, int y, int w, int h) {
+    if (!pxe_point_in_rect(mx, my, x, y, w, h)) return -1;
+    if (mx < x + 20) return 1;
+    if (mx >= x + w - 20) return 2;
+    return 0;
+}
+
+void cpanel_draw_text_clipped(const pxe_win_surface_t* surf, int x, int y, int max_w,
+                              const char* text, uint32_t fg, int small) {
+    if (!surf || !text || !*text || max_w <= 0) return;
+    char buf[256];
+    utf8_clip_by_pixels(text, max_w, small ? 1 : 0, buf, sizeof(buf));
+    if (!buf[0]) return;
+    if (small) pxe_draw_text_small(surf, x, y, buf, fg);
+    else pxe_draw_text(surf, x, y, buf, fg);
+}
+
+int cpanel_draw_text_wrapped(const pxe_win_surface_t* surf, int x, int y, int max_w,
+                             int max_lines, const char* text, uint32_t fg) {
+    if (!surf || !text || !*text || max_w <= 0 || max_lines <= 0) return 0;
+    int line = 0;
+    const char* p = text;
+    char buf[256];
+    while (*p && line < max_lines) {
+        while (*p == '\n' || *p == ' ') p++;
+        if (!*p) break;
+        const char* line_start = p;
+        size_t oi = 0;
+        int w = 0;
+        while (*p && *p != '\n') {
+            const char* prev = p;
+            uint32_t cp = utf8_decode_next(&p);
+            int cw = (cp < 0x80u) ? 6 : 12;
+            int adv = (int)(p - prev);
+            if (w + cw > max_w && p > line_start) {
+                p = prev;
                 break;
             }
-        }
-    }
-    if (cp->sel_res >= cp->res_scroll + CPANEL_DROPDOWN_VIS) {
-        cp->res_scroll = cp->sel_res - CPANEL_DROPDOWN_VIS + 1;
-    } else if (cp->sel_res < cp->res_scroll) {
-        cp->res_scroll = cp->sel_res;
-    }
-    clamp_res_scroll(cp);
-}
-
-static void draw_combo(const pxe_win_surface_t* surf, int bx, int by, int bw, int bh,
-                       const char* text) {
-    pxe_draw_bevel_box(surf, bx, by, bw, bh, 1, PXE_COL_WHITE);
-    int abx = bx + bw - 18;
-    pxe_draw_bevel_box(surf, abx, by + 1, 17, bh - 2, 0, PXE_COL_LIGHT_GRAY);
-    pxe_draw_text_small(surf, abx + 6, by + 6, "v", PXE_COL_BLACK);
-    pxe_draw_text_small(surf, bx + 6, by + 6, text, PXE_COL_BLACK);
-}
-
-static void draw_mode_btn(const pxe_win_surface_t* surf, int bx, int by, int bw, int bh,
-                          const char* label, int active) {
-    if (active) {
-        pxe_draw_bevel_box(surf, bx, by, bw, bh, 1, PXE_COL_BLUE);
-        int tw = pxe_text_width_small(label);
-        pxe_draw_text_small(surf, bx + (bw - tw) / 2, by + 6, label, PXE_COL_WHITE);
-    } else {
-        pxe_draw_bevel_box(surf, bx, by, bw, bh, 0, PXE_COL_LIGHT_GRAY);
-        int tw = pxe_text_width_small(label);
-        pxe_draw_text_small(surf, bx + (bw - tw) / 2, by + 6, label, PXE_COL_BLACK);
-    }
-}
-
-static void render_cpanel(const pxe_win_surface_t* surf, const cpanel_t* cp) {
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
-
-    /* 1. Mouse Speed Slider (y=12) */
-    pxe_draw_text(surf, 10, 10, CP_TR(cp, "鼠标速度:", "Mouse Speed:"), PXE_COL_BLACK);
-    int mx_tx = 126, mx_ty = 15;
-    pxe_draw_bevel_box(surf, mx_tx, mx_ty, 100, 6, 1, PXE_COL_DARK_GRAY);
-    for (int i = 0; i < 5; i++) {
-        pxe_draw_vline(surf, mx_tx + i * 20 + 9, mx_ty - 2, 10, PXE_COL_BLACK);
-    }
-    int hx = mx_tx + (cp->mouse_speed - 1) * 20 + 4;
-    pxe_draw_bevel_box(surf, hx, mx_ty - 4, 11, 14, 0, PXE_COL_BLUE);
-
-    char sp_str[8];
-    snprintf(sp_str, sizeof(sp_str), "%dx", cp->mouse_speed);
-    pxe_draw_text_small(surf, 236, 14, sp_str, PXE_COL_BLACK);
-
-    /* 2. Master Volume Slider (y=36) */
-    pxe_draw_text(surf, 10, 34, CP_TR(cp, "系统音量:", "Sound Vol:"), PXE_COL_BLACK);
-    int vx_tx = 126, vx_ty = 39;
-    pxe_draw_bevel_box(surf, vx_tx, vx_ty, 100, 8, 1, PXE_COL_BLACK);
-    int fill_w = (cp->volume * 96 + 50) / 100;
-    if (fill_w > 0) pxe_fill_rect(surf, vx_tx + 2, vx_ty + 2, fill_w, 4, PXE_COL_GREEN);
-    char v_str[12];
-    snprintf(v_str, sizeof(v_str), "%d%%", cp->volume);
-    pxe_draw_text_small(surf, 236, 38, v_str, PXE_COL_BLACK);
-
-    /* 3. Resolution, Color Depth & Refresh Rate (y=60, 86, 112) */
-    pxe_draw_text(surf, 10, 60, CP_TR(cp, "屏幕分辨率:", "Resolution:"), PXE_COL_BLACK);
-    char res_lbl[32];
-    if (cp->sel_res >= 0 && cp->sel_res < cp->res_count) {
-        snprintf(res_lbl, sizeof(res_lbl), "%u x %u%s",
-                 (unsigned)cp->res_w[cp->sel_res],
-                 (unsigned)cp->res_h[cp->sel_res],
-                 cp->res_pref[cp->sel_res] ? " *" : "");
-    } else {
-        snprintf(res_lbl, sizeof(res_lbl), "%dx%d",
-                 cp->info.screen_w, cp->info.screen_h);
-    }
-    draw_combo(surf, 126, 58, 204, 20, res_lbl);
-
-    pxe_draw_text(surf, 10, 86, CP_TR(cp, "颜色深度:", "Color Depth:"), PXE_COL_BLACK);
-    draw_combo(surf, 126, 84, 204, 20,
-               cp->zh ? k_bpp_names_zh[cp->sel_bpp] : k_bpp_names[cp->sel_bpp]);
-
-    pxe_draw_text(surf, 10, 112, CP_TR(cp, "屏幕刷新率:", "Refresh Rate:"), PXE_COL_BLACK);
-    char hz_lbl[24];
-    int cur_sel_hz = (cp->sel_hz >= 0 && cp->sel_hz < cp->hz_count)
-                     ? (int)cp->hz_vals[cp->sel_hz] : 60;
-    snprintf(hz_lbl, sizeof(hz_lbl), "%d Hz", cur_sel_hz);
-    draw_combo(surf, 126, 110, 204, 20, hz_lbl);
-
-    /* 4. Desktop Pattern (y=140) */
-    pxe_draw_text(surf, 10, 140, CP_TR(cp, "桌面图案:", "Pattern:"), PXE_COL_BLACK);
-    pxe_draw_button(surf, 126, 138, 22, 20, "<", 0, 1);
-    pxe_draw_button(surf, 308, 138, 22, 20, ">", 0, 1);
-    pxe_draw_bevel_box(surf, 150, 138, 156, 20, 1, PXE_COL_WHITE);
-    pxe_draw_text_small(surf, 158, 142,
-                        cp->zh ? k_pat_names_zh[cp->pattern] : k_pat_names[cp->pattern],
-                        PXE_COL_BLACK);
-
-    /* 5. Wallpaper Mode / Clear / Browse (y=168) */
-    pxe_draw_text(surf, 10, 168, CP_TR(cp, "桌面壁纸:", "Wallpaper:"), PXE_COL_BLACK);
-    if (cp->info.wallpaper_active) {
-        int m = (int)cp->info.wallpaper_mode;
-        draw_mode_btn(surf, 96,  166, 34, 20, CP_TR(cp, "填充", "Fill"), m == 0);
-        draw_mode_btn(surf, 132, 166, 32, 20, CP_TR(cp, "适应", "Fit"),  m == 1);
-        draw_mode_btn(surf, 166, 166, 40, 20, CP_TR(cp, "拉伸", "Strt"), m == 2);
-        draw_mode_btn(surf, 208, 166, 34, 20, CP_TR(cp, "平铺", "Tile"), m == 3);
-        draw_mode_btn(surf, 244, 166, 40, 20, CP_TR(cp, "居中", "Cntr"), m == 4);
-        draw_mode_btn(surf, 286, 166, 30, 20, CP_TR(cp, "关闭", "Off"),  0);
-        draw_mode_btn(surf, 318, 166, 34, 20, CP_TR(cp, "路径", "Path"), 0);
-    } else {
-        pxe_draw_text_small(surf, 96, 170,
-                            CP_TR(cp, "无 (当前使用图案)", "None (Pattern Active)"),
-                            PXE_COL_DARK_GRAY);
-        draw_mode_btn(surf, 270, 166, 80, 20, CP_TR(cp, "选择文件..", "Set File.."), 0);
-    }
-
-    /* 6. Default appearance and top-bar clock (y=194) */
-    draw_mode_btn(surf, 96, 194, 102, 20, CP_TR(cp, "默认壁纸", "Default Wall"), 0);
-    draw_mode_btn(surf, 204, 194, 56, 20, CP_TR(cp, "日期", "Date"),
-                  cp->info.clock_show_date ? 1 : 0);
-    draw_mode_btn(surf, 264, 194, 74, 20, CP_TR(cp, "显示秒", "Seconds"),
-                  cp->info.clock_show_seconds ? 1 : 0);
-
-    /* 6b. System Language Switch (y=220) */
-    pxe_draw_text(surf, 10, 222, CP_TR(cp, "界面语言:", "Language:"), PXE_COL_BLACK);
-    draw_mode_btn(surf, 126, 220, 88, 20, "简体中文", cp->zh ? 1 : 0);
-    draw_mode_btn(surf, 222, 220, 88, 20, "English",  cp->zh ? 0 : 1);
-
-    /* 7. Driver / VRAM / Persistence info */
-    pxe_draw_hline(surf, 10, 246, surf->width - 20, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, 10, 247, surf->width - 20, PXE_COL_WHITE);
-
-    const char* drv_name = cp->caps.driver_name[0]
-        ? cp->caps.driver_name
-        : (cp->info.gfx_backend[0] ? cp->info.gfx_backend : "Framebuffer");
-    pxe_draw_text_small(surf, 10, 254, CP_TR(cp, "显示适配器:", "Display:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 254, drv_name,
-                        (cp->caps.flags & PXE_DISP_FLAG_DRIVER_ACTIVE)
-                            ? PXE_COL_DARK_GREEN : PXE_COL_DARK_BLUE);
-
-    char vram_str[16];
-    char cap_line[64];
-    format_vram_str(cp->caps.vram_bytes, vram_str, sizeof(vram_str));
-    if (cp->caps.flags & PXE_DISP_FLAG_UNLIMITED_RES) {
-        snprintf(cap_line, sizeof(cap_line),
-                 cp->zh ? "显存:%s 上限:%dx%d 当前:%dHz" : "VRAM:%s Max:%dx%d @%dHz",
-                 vram_str, cp->caps.max_w, cp->caps.max_h, cp->caps.current_refresh_hz);
-    } else if (cp->caps.flags & PXE_DISP_FLAG_DRIVER_ACTIVE) {
-        snprintf(cap_line, sizeof(cap_line),
-                 cp->zh ? "固定扫描输出: %dx%d @ %dHz" : "Fixed Scanout: %dx%d @ %dHz",
-                 cp->caps.current_w, cp->caps.current_h, cp->caps.current_refresh_hz);
-    } else {
-        snprintf(cap_line, sizeof(cap_line),
-                 cp->zh ? "固定帧缓冲: %dx%d @ %dHz" : "Fixed LFB: %dx%d @ %dHz",
-                 cp->caps.current_w, cp->caps.current_h, cp->caps.current_refresh_hz);
-    }
-    pxe_draw_text_small(surf, 10, 272, CP_TR(cp, "能力限制:", "Limits:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 272, cap_line,
-                        (cp->caps.flags & PXE_DISP_FLAG_DRIVER_ACTIVE)
-                            ? PXE_COL_BLACK : PXE_COL_BROWN);
-
-    uint8_t sel_mask = current_sel_bpp_mask(cp);
-    char bpp_line[48];
-    snprintf(bpp_line, sizeof(bpp_line), "%s%s%s%s%s",
-             (sel_mask & PXE_DISP_BPP_8)  ? "8b "  : "",
-             (sel_mask & PXE_DISP_BPP_16) ? "16b " : "",
-             (sel_mask & PXE_DISP_BPP_24) ? "24b " : "",
-             (sel_mask & PXE_DISP_BPP_32) ? "32b"  : "",
-             (sel_mask == 0) ? CP_TR(cp, "无", "None") : "");
-    pxe_draw_text_small(surf, 10, 290, CP_TR(cp, "支持色深:", "BPP Mode:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 290, bpp_line, PXE_COL_DARK_BLUE);
-
-    if (cp->notice[0]) {
-        pxe_draw_text_small(surf, 10, 312, cp->notice, PXE_COL_DARK_GREEN);
-    } else if (!cp->info.settings_writable) {
-        pxe_draw_text_small(surf, 10, 312,
-                            CP_TR(cp, "实时模式: 设置仅在本次会话生效",
-                                      "Live Mode: settings apply for this session"),
-                            PXE_COL_BROWN);
-    } else {
-        pxe_draw_text_small(surf, 10, 312,
-                            CP_TR(cp, "设置变更将持久保存至 SYSTEM.PSE",
-                                      "Changes persist to SYSTEM.PSE"),
-                            PXE_COL_DARK_GRAY);
-    }
-
-    /* 8. Bottom Actions (y=338) */
-    if (cp->revert_sec > 0) {
-        char rbuf[32];
-        snprintf(rbuf, sizeof(rbuf),
-                 CP_TR(cp, "%2d 秒后还原...", "Revert in %2ds..."), cp->revert_sec);
-        pxe_draw_text(surf, 12, 342, rbuf, PXE_COL_DARK_RED);
-        pxe_draw_button(surf, 188, 338, 156, 24, CP_TR(cp, "保留更改", "Keep (OK)"), 0, 1);
-    } else {
-        pxe_draw_button(surf, 10,  338, 108, 24, CP_TR(cp, "应用模式", "Apply Mode"), 0, 1);
-        pxe_draw_button(surf, 126, 338, 108, 24, CP_TR(cp, "保存 (.pse)", "Save (.pse)"), 0, 1);
-        pxe_draw_button(surf, 242, 338, 108, 24, CP_TR(cp, "确定", "OK"), 0, 1);
-    }
-
-    /* 9. Open Dropdowns on top */
-    if (cp->res_open) {
-        int vis = (cp->res_count <= CPANEL_DROPDOWN_VIS)
-                  ? cp->res_count : CPANEL_DROPDOWN_VIS;
-        if (vis < 1) vis = 1;
-        int has_sb = (cp->res_count > CPANEL_DROPDOWN_VIS);
-        int dx = 126, dy = 78, dw = 204, dh = vis * 18 + 2;
-        int list_w = has_sb ? (dw - 18) : (dw - 2);
-        pxe_fill_rect(surf, dx, dy, dw, dh, PXE_COL_WHITE);
-        pxe_draw_rect(surf, dx, dy, dw, dh, PXE_COL_BLACK);
-        for (int row = 0; row < vis; row++) {
-            int idx = cp->res_scroll + row;
-            if (idx >= cp->res_count) break;
-            int iy = dy + 1 + row * 18;
-            if (idx == cp->sel_res) {
-                pxe_fill_rect(surf, dx + 1, iy, list_w, 18, PXE_COL_BLUE);
+            if (oi + (size_t)adv + 1 >= sizeof(buf)) {
+                p = prev;
+                break;
             }
-            char item_lbl[32];
-            snprintf(item_lbl, sizeof(item_lbl), "%u x %u%s",
-                     (unsigned)cp->res_w[idx],
-                     (unsigned)cp->res_h[idx],
-                     cp->res_pref[idx] ? " *" : "");
-            uint32_t fg = (idx == cp->sel_res) ? PXE_COL_WHITE : PXE_COL_BLACK;
-            pxe_draw_text_small(surf, dx + 6, iy + 5, item_lbl, fg);
+            for (int k = 0; k < adv; k++) buf[oi++] = prev[k];
+            w += cw;
         }
-        if (has_sb) {
-            pxe_draw_scrollbar(surf, dx + dw - 17, dy + 1, 16, dh - 2,
-                               cp->res_scroll, vis, cp->res_count);
-        }
-    } else if (cp->bpp_open) {
-        int dx = 126, dy = 104, dw = 204, dh = 4 * 18 + 2;
-        pxe_fill_rect(surf, dx, dy, dw, dh, PXE_COL_WHITE);
-        pxe_draw_rect(surf, dx, dy, dw, dh, PXE_COL_BLACK);
-        for (int i = 0; i < 4; i++) {
-            int iy = dy + 1 + i * 18;
-            int sup = mode_supported(cp, cp->sel_res, i);
-            if (i == cp->sel_bpp && sup) {
-                pxe_fill_rect(surf, dx + 1, iy, dw - 2, 18, PXE_COL_BLUE);
-            }
-            char ubuf[40];
-            const char* lbl = cp->zh ? k_bpp_names_zh[i] : k_bpp_names[i];
-            if (!sup) {
-                snprintf(ubuf, sizeof(ubuf),
-                         cp->zh ? "%d位 (不支持)" : "%d-bit (Unsupported)", k_bpps[i]);
-                lbl = ubuf;
-            }
-            uint32_t fg = !sup ? PXE_COL_DARK_GRAY :
-                          (i == cp->sel_bpp ? PXE_COL_WHITE : PXE_COL_BLACK);
-            pxe_draw_text_small(surf, dx + 6, iy + 4, lbl, fg);
-        }
-    } else if (cp->hz_open) {
-        int vis = (cp->hz_count > 0) ? cp->hz_count : 1;
-        if (vis > 8) vis = 8;
-        int dx = 126, dy = 130, dw = 204, dh = vis * 18 + 2;
-        pxe_fill_rect(surf, dx, dy, dw, dh, PXE_COL_WHITE);
-        pxe_draw_rect(surf, dx, dy, dw, dh, PXE_COL_BLACK);
-        for (int i = 0; i < vis && i < cp->hz_count; i++) {
-            int iy = dy + 1 + i * 18;
-            if (i == cp->sel_hz) {
-                pxe_fill_rect(surf, dx + 1, iy, dw - 2, 18, PXE_COL_BLUE);
-            }
-            char item_lbl[32];
-            snprintf(item_lbl, sizeof(item_lbl), "%u Hz", (unsigned)cp->hz_vals[i]);
-            uint32_t fg = (i == cp->sel_hz) ? PXE_COL_WHITE : PXE_COL_BLACK;
-            pxe_draw_text_small(surf, dx + 6, iy + 4, item_lbl, fg);
-        }
+        buf[oi] = '\0';
+        if (buf[0]) pxe_draw_text_small(surf, x, y + line * 13, buf, fg);
+        line++;
+        if (*p == '\n') p++;
+        if (p == line_start) break;
     }
-
-    /* 10. Wallpaper File Path Prompt Modal */
-    if (cp->wp_modal) {
-        int dw = 280, dh = 96;
-        int dx = (surf->width - dw) / 2;
-        int dy = (surf->height - dh) / 2;
-        pxe_draw_bevel_box(surf, dx, dy, dw, dh, 0, PXE_COL_LIGHT_GRAY);
-        pxe_fill_rect(surf, dx + 2, dy + 2, dw - 4, 18, PXE_COL_DARK_BLUE);
-        pxe_draw_text(surf, dx + 8, dy + 3, CP_TR(cp, "设置壁纸", "Set Wallpaper"), PXE_COL_WHITE);
-        pxe_draw_text_small(surf, dx + 10, dy + 25, "BMP / PNG / JPG:", PXE_COL_BLACK);
-        pxe_draw_bevel_box(surf, dx + 10, dy + 38, dw - 20, 20, 1, PXE_COL_WHITE);
-        const char* vis = cp->wp_path;
-        while (*vis && pxe_text_width_small(vis) > dw - 30) {
-            (void)utf8_decode_next(&vis);
-        }
-        pxe_draw_text_small(surf, dx + 14, dy + 42, vis, PXE_COL_BLACK);
-        pxe_draw_vline(surf, dx + 14 + pxe_text_width_small(vis), dy + 42, 12, PXE_COL_BLACK);
-        pxe_draw_button(surf, dx + 54, dy + 66, 72, 22, CP_TR(cp, "应用", "Apply"), 0, 1);
-        pxe_draw_button(surf, dx + 154, dy + 66, 72, 22, CP_TR(cp, "取消", "Cancel"), 0, 1);
-    }
-
-    if (cp->restart_confirm) {
-        int dw = 300, dh = 104;
-        int dx = (surf->width - dw) / 2;
-        int dy = (surf->height - dh) / 2;
-        pxe_draw_bevel_box(surf, dx, dy, dw, dh, 0, PXE_COL_LIGHT_GRAY);
-        pxe_fill_rect(surf, dx + 2, dy + 2, dw - 4, 18, PXE_COL_DARK_BLUE);
-        pxe_draw_text(surf, dx + 8, dy + 3, CP_TR(cp, "需要重启", "Restart Required"), PXE_COL_WHITE);
-        pxe_draw_text_small(surf, dx + 12, dy + 26,
-                            CP_TR(cp, "所选显示模式需要重启生效。",
-                                      "The selected display mode needs a restart."),
-                            PXE_COL_BLACK);
-        char mode_line[48];
-        snprintf(mode_line, sizeof(mode_line),
-                 cp->zh ? "%d x %d, %d位色深" : "%d x %d, %d-bit",
-                 cp->pending_w, cp->pending_h, cp->pending_bpp);
-        pxe_draw_text_small(surf, dx + 12, dy + 42, mode_line, PXE_COL_DARK_BLUE);
-        pxe_draw_text_small(surf, dx + 12, dy + 56,
-                            CP_TR(cp, "立即重启？取消将保持当前模式。",
-                                      "Restart now? Cancel keeps the current mode."),
-                            PXE_COL_DARK_GRAY);
-        pxe_draw_button(surf, dx + 50, dy + 76, 86, 22, CP_TR(cp, "立即重启", "Restart"), 0, 1);
-        pxe_draw_button(surf, dx + 164, dy + 76, 86, 22, CP_TR(cp, "取消", "Cancel"), 0, 1);
-    }
+    return line;
 }
 
-static void start_apply_mode(cpanel_t* cp) {
-    if (cp->sel_res < 0 || cp->sel_res >= cp->res_count) {
-        pxe_beep();
-        snprintf(cp->notice, sizeof(cp->notice), "No valid resolution selected.");
-        return;
+/* ================================================================== */
+/* Coordinator                                                        */
+/* ================================================================== */
+typedef struct {
+    int win_id;
+    pxe_win_surface_t surf;
+    int zh;
+    int active_tab;
+    int running;
+
+    uint8_t* fb;
+    size_t fb_cap;
+    pxe_win_surface_t fbs;
+
+    cpanel_general_t gen;
+    cpanel_net_t net;
+    cpanel_wifi_t wifi;
+} cpanel_app_t;
+
+static void clamp_range(int* v, int lo, int hi) {
+    if (hi < lo) hi = lo;
+    if (*v < lo) *v = lo;
+    if (*v > hi) *v = hi;
+}
+
+static void app_update_metrics(cpanel_app_t* app) {
+    int body_h = app->surf.height - CPANEL_TAB_BAR_H;
+    if (body_h < 0) body_h = 0;
+
+    app->gen.view_h = body_h;
+    app->gen.content_h = body_h > CPANEL_GENERAL_MIN_H ? body_h : CPANEL_GENERAL_MIN_H;
+    clamp_range(&app->gen.scroll_y, 0, app->gen.content_h - body_h);
+
+    app->net.view_h = body_h;
+    app->net.content_h = body_h > CPANEL_NET_MIN_H ? body_h : CPANEL_NET_MIN_H;
+    clamp_range(&app->net.scroll_y, 0, app->net.content_h - body_h);
+
+    app->wifi.view_h = body_h;
+    app->wifi.content_h = body_h > CPANEL_WIFI_MIN_H ? body_h : CPANEL_WIFI_MIN_H;
+    clamp_range(&app->wifi.scroll_y, 0, app->wifi.content_h - body_h);
+}
+
+static int app_ensure_fb(cpanel_app_t* app, int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    size_t need = (size_t)w * (size_t)h;
+    if (need > app->fb_cap) {
+        uint8_t* nb = (uint8_t*)realloc(app->fb, need);
+        if (!nb) return 0;
+        app->fb = nb;
+        app->fb_cap = need;
     }
-    int tw = (int)cp->res_w[cp->sel_res];
-    int th = (int)cp->res_h[cp->sel_res];
-    int tb = k_bpps[cp->sel_bpp];
-    int thz = (cp->sel_hz >= 0 && cp->sel_hz < cp->hz_count)
-              ? (int)cp->hz_vals[cp->sel_hz] : 60;
-    if (!mode_supported(cp, cp->sel_res, cp->sel_bpp)) {
-        pxe_beep();
-        snprintf(cp->notice, sizeof(cp->notice), "Unsupported mode / VRAM limit.");
-        return;
+    app->fbs.pixels = app->fb;
+    app->fbs.width = w;
+    app->fbs.height = h;
+    app->fbs.stride = w;
+    app->fbs.pitch = w;
+    app->fbs.format = PXE_CANVAS_PAL8;
+    return 1;
+}
+
+static void app_sync_zh(cpanel_app_t* app) {
+    if (app->gen.zh != app->zh) {
+        app->zh = app->gen.zh;
+        pxe_win_set_title(app->win_id, app->zh ? "控制面板" : "Control Panel");
     }
-    if (tw == cp->info.screen_w && th == cp->info.screen_h &&
-        tb == cp->info.screen_bpp && thz == cp->caps.current_refresh_hz) {
-        snprintf(cp->notice, sizeof(cp->notice), "Already using this display mode.");
-        return;
-    }
-    cp->prev_w = cp->info.screen_w;
-    cp->prev_h = cp->info.screen_h;
-    cp->prev_bpp = cp->info.screen_bpp;
-    cp->prev_hz = cp->caps.current_refresh_hz > 0 ? cp->caps.current_refresh_hz : 60;
-    cp->pending_reboot = 0;
-    int mode_result = pxe_display_apply_mode_ex(tw, th, tb, thz);
-    if (mode_result == 0) {
-        cp->revert_sec = 15;
-        cp->revert_start_ns = pxe_get_time_ns();
-        sync_from_sysinfo(cp);
-        snprintf(cp->notice, sizeof(cp->notice),
-                 CP_TR(cp, "请点击“保留更改”确认显示模式。", "Click Keep (OK) to confirm mode."));
-    } else if (mode_result > 0) {
-        cp->pending_reboot = 1;
-        cp->pending_w = tw;
-        cp->pending_h = th;
-        cp->pending_bpp = tb;
-        cp->pending_hz = thz;
-        cp->revert_sec = 15;
-        cp->revert_start_ns = pxe_get_time_ns();
-        snprintf(cp->notice, sizeof(cp->notice),
-                 CP_TR(cp, "需要重启生效，请点击“保留更改”。",
-                           "Restart required. Click Keep to confirm."));
+    app->net.zh = app->zh;
+    app->wifi.zh = app->zh;
+}
+
+static void app_render(cpanel_app_t* app) {
+    int w = app->surf.width;
+    int h = app->surf.height;
+    if (w <= 0 || h <= 0) return;
+    int body_y = CPANEL_TAB_BAR_H;
+    int body_h = h - body_y;
+    if (body_h < 0) body_h = 0;
+
+    app_update_metrics(app);
+
+    int content_h;
+    int scroll;
+    if (app->active_tab == CPANEL_TAB_NET) {
+        content_h = app->net.content_h;
+        scroll = app->net.scroll_y;
+    } else if (app->active_tab == CPANEL_TAB_WIFI) {
+        content_h = app->wifi.content_h;
+        scroll = app->wifi.scroll_y;
     } else {
-        pxe_beep();
-        snprintf(cp->notice, sizeof(cp->notice),
-                 CP_TR(cp, "显示模式切换被拒绝。", "Display mode switch rejected."));
+        content_h = app->gen.content_h;
+        scroll = app->gen.scroll_y;
     }
+    if (!app_ensure_fb(app, w, content_h)) return;
+
+    pxe_fill_rect(&app->fbs, 0, 0, w, content_h, PXE_COL_LIGHT_GRAY);
+
+    if (app->active_tab == CPANEL_TAB_GENERAL) {
+        int ox = (w - CPANEL_GENERAL_PANEL_W) / 2;
+        if (ox < 0) ox = 0;
+        pxe_win_surface_t panel = app->fbs;
+        panel.pixels = (uint8_t*)app->fbs.pixels + ox;
+        panel.width = CPANEL_GENERAL_PANEL_W;
+        cpanel_general_render(&app->gen, &panel);
+    } else if (app->active_tab == CPANEL_TAB_NET) {
+        cpanel_net_render(&app->net, &app->fbs);
+    } else {
+        cpanel_wifi_render(&app->wifi, &app->fbs);
+    }
+
+    /* Blit the visible body slice from the off-screen canvas. */
+    for (int row = 0; row < body_h; row++) {
+        int sy = row + scroll;
+        if (sy < 0 || sy >= content_h) break;
+        uint8_t* dst = (uint8_t*)app->surf.pixels +
+                       (size_t)(body_y + row) * (size_t)app->surf.pitch;
+        uint8_t* src = (uint8_t*)app->fbs.pixels +
+                       (size_t)sy * (size_t)app->fbs.pitch;
+        memcpy(dst, src, (size_t)w);
+    }
+
+    cpanel_draw_tab_bar(&app->surf, app->zh, app->active_tab);
+
+    if (app->active_tab == CPANEL_TAB_WIFI && app->wifi.modal) {
+        cpanel_wifi_render_modal(&app->wifi, &app->surf);
+    }
+
+    pxe_win_present(app->win_id);
 }
 
-static void discard_display_change(cpanel_t* cp) {
-    if (!cp) return;
-    cp->restart_confirm = 0;
-    cp->pending_reboot = 0;
-    cp->revert_sec = 0;
-    if (cp->prev_w >= 640 && cp->prev_h >= 480) {
-        (void)pxe_display_apply_mode_ex(cp->prev_w, cp->prev_h, cp->prev_bpp,
-                                        cp->prev_hz > 0 ? cp->prev_hz : 60);
+static void app_select_tab(cpanel_app_t* app, int tab) {
+    if (tab < 0 || tab >= CPANEL_TAB_COUNT) return;
+    if (app->active_tab == tab) return;
+    app->active_tab = tab;
+    if (tab == CPANEL_TAB_NET) {
+        cpanel_net_on_show(&app->net);
+    } else if (tab == CPANEL_TAB_WIFI) {
+        cpanel_wifi_on_show(&app->wifi);
     }
-    sync_from_sysinfo(cp);
-}
-
-static void confirm_restart_mode(cpanel_t* cp) {
-    if (!cp || !cp->pending_reboot) return;
-    int width = cp->pending_w;
-    int height = cp->pending_h;
-    int bpp = cp->pending_bpp;
-    int hz = cp->pending_hz > 0 ? cp->pending_hz : 60;
-    cp->restart_confirm = 0;
-    if (pxe_display_set_mode_ex(width, height, bpp, hz) != 0 ||
-        pxe_system_reboot() != 0) {
-        pxe_beep();
-        discard_display_change(cp);
-        snprintf(cp->notice, sizeof(cp->notice),
-                 "Restart failed; current display mode was restored.");
-    }
+    app_update_metrics(app);
 }
 
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 
+    static cpanel_app_t app;
+    memset(&app, 0, sizeof(app));
+    app.active_tab = CPANEL_TAB_GENERAL;
+    if (argc > 1 && argv[1]) {
+        if (strcasecmp(argv[1], "net") == 0) {
+            app.active_tab = CPANEL_TAB_NET;
+        } else if (strcasecmp(argv[1], "wifi") == 0) {
+            app.active_tab = CPANEL_TAB_WIFI;
+        }
+    }
+
+    cpanel_general_init(&app.gen);
+    app.zh = app.gen.zh;
+    app.net.zh = app.zh;
+    app.wifi.zh = app.zh;
+
+    cpanel_net_init(&app.net, app.zh);
+    cpanel_wifi_init(&app.wifi, app.zh);
+
     pxe_win_desc_t desc;
     memset(&desc, 0, sizeof(desc));
-    desc.x = 120;
-    desc.y = 48;
-    desc.w = 360;
-    desc.h = 382;
-    desc.min_w = 360;
-    desc.min_h = 382;
+    desc.x = -1;
+    desc.y = -1;
+    desc.w = 480;
+    desc.h = 420;
+    desc.min_w = 420;
+    desc.min_h = 320;
     desc.format = PXE_CANVAS_PAL8;
-    desc.flags = PXE_WIN_DEFAULT;
-    strcpy(desc.title, pxe_is_zh() ? "控制面板" : "Control Panel");
+    desc.flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN | PXE_WIN_CENTERED;
+    strcpy(desc.title, app.zh ? "控制面板" : "Control Panel");
 
-    pxe_win_surface_t surf;
-    int win_id = pxe_win_create(&desc, &surf);
-    if (win_id < 0) return 1;
+    app.win_id = pxe_win_create(&desc, &app.surf);
+    if (app.win_id < 0) return 1;
+    pxe_win_set_title(app.win_id, app.zh ? "控制面板" : "Control Panel");
 
-    cpanel_t cp;
-    memset(&cp, 0, sizeof(cp));
-    sync_from_sysinfo(&cp);
-    pxe_win_set_title(win_id, cp.zh ? "控制面板" : "Control Panel");
-    snprintf(cp.wp_path, sizeof(cp.wp_path), "%c:\\WALLPAPER.BMP",
-             cp.info.system_drive ? cp.info.system_drive : 'C');
-    cp.wp_len = (int)strlen(cp.wp_path);
+    app_update_metrics(&app);
+    app_render(&app);
+    app.running = 1;
 
-    int dirty = 1;
-    int running = 1;
-
-    while (running) {
+    while (app.running) {
         pxe_event_t ev;
         int rc;
-        while ((rc = pxe_win_poll_event(win_id, &ev)) > 0) {
+        int dirty = 0;
+
+        while ((rc = pxe_win_poll_event(app.win_id, &ev)) > 0) {
             if (ev.type == PXE_EV_CLOSE) {
-                if (cp.revert_sec > 0 || cp.pending_reboot ||
-                    cp.restart_confirm) {
-                    discard_display_change(&cp);
+                if (app.gen.revert_sec > 0 || app.gen.pending_reboot ||
+                    app.gen.restart_confirm) {
+                    cpanel_general_discard(&app.gen);
                 }
-                running = 0;
+                app.running = 0;
                 break;
             } else if (ev.type == PXE_EV_REDRAW || ev.type == PXE_EV_ACTIVATE) {
-                int old_zh = cp.zh;
-                int old_w = cp.info.screen_w;
-                int old_h = cp.info.screen_h;
-                int old_bpp = cp.info.screen_bpp;
-                int old_hz = cp.caps.current_refresh_hz;
-                int old_sel_res = cp.sel_res;
-                int old_sel_bpp = cp.sel_bpp;
-                int old_sel_hz_val = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                     ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                int old_scroll = cp.res_scroll;
-                sync_from_sysinfo(&cp);
-                if (cp.zh != old_zh) {
-                    pxe_win_set_title(win_id, cp.zh ? "控制面板" : "Control Panel");
+                if (ev.type == PXE_EV_REDRAW) {
+                    cpanel_general_redraw(&app.gen);
                 }
-                if (cp.info.screen_w == old_w &&
-                    cp.info.screen_h == old_h &&
-                    cp.info.screen_bpp == old_bpp &&
-                    cp.caps.current_refresh_hz == old_hz &&
-                    old_sel_res >= 0 && old_sel_res < cp.res_count) {
-                    cp.sel_res = old_sel_res;
-                    rebuild_hz_list(&cp, old_sel_hz_val);
-                    if (mode_supported(&cp, cp.sel_res, old_sel_bpp)) {
-                        cp.sel_bpp = old_sel_bpp;
+                app_sync_zh(&app);
+                if (ev.type == PXE_EV_ACTIVATE) {
+                    int old_tab = app.active_tab;
+                    if (ev.text[0]) {
+                        if (strcasecmp(ev.text, "net") == 0) {
+                            app_select_tab(&app, CPANEL_TAB_NET);
+                        } else if (strcasecmp(ev.text, "wifi") == 0) {
+                            app_select_tab(&app, CPANEL_TAB_WIFI);
+                        } else if (strcasecmp(ev.text, "general") == 0 ||
+                                   strcasecmp(ev.text, "display") == 0) {
+                            app_select_tab(&app, CPANEL_TAB_GENERAL);
+                        }
                     }
-                    cp.res_scroll = old_scroll;
-                    clamp_res_scroll(&cp);
+                    if (app.active_tab == old_tab) {
+                        if (app.active_tab == CPANEL_TAB_NET) {
+                            cpanel_net_on_show(&app.net);
+                        } else if (app.active_tab == CPANEL_TAB_WIFI) {
+                            cpanel_wifi_on_show(&app.wifi);
+                        }
+                    }
                 }
                 dirty = 1;
-            } else if (ev.type == PXE_EV_MOUSE_MOVE && (ev.buttons & PXE_BTN_LEFT)) {
-                if (cp.drag_mouse) {
-                    int val = ((ev.x - 126) / 20) + 1;
-                    if (val < 1) val = 1;
-                    if (val > 5) val = 5;
-                    if (val != cp.mouse_speed) {
-                        cp.mouse_speed = val;
-                        pxe_mouse_set_speed(val);
-                        dirty = 1;
-                    }
-                } else if (cp.drag_vol) {
-                    int vol = cpanel_vol_from_x(ev.x);
-                    if (vol != cp.volume) {
-                        cpanel_apply_volume(&cp, vol);
-                        dirty = 1;
-                    }
-                } else if (cp.drag_res_sb && cp.res_open && cp.res_count > CPANEL_DROPDOWN_VIS) {
-                    int vis = CPANEL_DROPDOWN_VIS;
-                    int dh = vis * 18 + 2;
-                    int track_h = (dh - 2) - 28;
-                    int thumb_h = (track_h * vis) / cp.res_count;
-                    if (thumb_h < 12) thumb_h = 12;
-                    if (thumb_h > track_h) thumb_h = track_h;
-                    int avail = track_h - thumb_h;
-                    int max_sc = cp.res_count - vis;
-                    if (avail > 0 && max_sc > 0) {
-                        int dy_drag = ev.y - cp.res_sb_drag_y;
-                        int half = (dy_drag >= 0) ? (avail / 2) : -(avail / 2);
-                        int next_off = cp.res_sb_drag_off + (dy_drag * max_sc + half) / avail;
-                        if (next_off < 0) next_off = 0;
-                        if (next_off > max_sc) next_off = max_sc;
-                        if (next_off != cp.res_scroll) {
-                            cp.res_scroll = next_off;
-                            dirty = 1;
-                        }
-                    }
+            } else if (ev.type == PXE_EV_RESIZE || ev.type == PXE_EV_STATE_CHANGE) {
+                if (pxe_win_get_surface(app.win_id, &app.surf) == 0) {
+                    app_update_metrics(&app);
+                    dirty = 1;
                 }
-            } else if (ev.type == PXE_EV_MOUSE_UP) {
-                if (cp.drag_mouse) {
-                    cp.drag_mouse = 0;
-                    pxe_settings_save();
-                }
-                if (cp.drag_vol) {
-                    cp.drag_vol = 0;
-                    pxe_settings_save();
-                }
-                cp.drag_res_sb = 0;
-            } else if (ev.type == PXE_EV_KEY_DOWN && cp.restart_confirm) {
-                if (ev.key == PXE_KEY_ENTER) {
-                    confirm_restart_mode(&cp);
-                } else if (ev.key == PXE_KEY_ESC) {
-                    discard_display_change(&cp);
-                    snprintf(cp.notice, sizeof(cp.notice),
-                             "Restart cancelled; display mode unchanged.");
-                }
+            } else if (ev.type == PXE_EV_MOUSE_DOWN &&
+                       (ev.buttons & PXE_BTN_LEFT) &&
+                       ev.y < CPANEL_TAB_BAR_H) {
+                int t = cpanel_tab_hit(ev.x, ev.y, app.surf.width, app.zh);
+                if (t >= 0) app_select_tab(&app, t);
                 dirty = 1;
-            } else if (ev.type == PXE_EV_KEY_DOWN && cp.wp_modal) {
-                if (ev.key == PXE_KEY_ESC) {
-                    cp.wp_modal = 0;
-                    dirty = 1;
-                } else if (ev.key == PXE_KEY_ENTER) {
-                    cp.wp_modal = 0;
-                    int mode = cp.info.wallpaper_active ? (int)cp.info.wallpaper_mode : 0;
-                    if (pxe_desktop_set_wallpaper(cp.wp_path, mode) == 0) {
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper applied.");
-                    } else {
-                        pxe_beep();
-                        snprintf(cp.notice, sizeof(cp.notice), "Failed to load wallpaper.");
-                    }
-                    dirty = 1;
-                } else if (ev.key == PXE_KEY_BACKSPACE) {
-                    if (cp.wp_len > 0) {
-                        int d = utf8_prev_char_bytes(cp.wp_path, cp.wp_len);
-                        cp.wp_len -= d;
-                        cp.wp_path[cp.wp_len] = '\0';
-                        dirty = 1;
-                    }
-                } else if (ev.key == PXE_KEY_UTF8 && ev.text[0]) {
-                    int tl = (int)strlen(ev.text);
-                    if (cp.wp_len + tl < 120) {
-                        memcpy(cp.wp_path + cp.wp_len, ev.text, (size_t)tl);
-                        cp.wp_len += tl;
-                        cp.wp_path[cp.wp_len] = '\0';
-                        dirty = 1;
-                    }
-                } else if (ev.key >= 32 && ev.key <= 126 && cp.wp_len < 120) {
-                    cp.wp_path[cp.wp_len++] = (char)ev.key;
-                    cp.wp_path[cp.wp_len] = '\0';
+            } else if (app.active_tab == CPANEL_TAB_GENERAL) {
+                pxe_event_t lev = ev;
+                int ox = (app.surf.width - CPANEL_GENERAL_PANEL_W) / 2;
+                if (ox < 0) ox = 0;
+                lev.x = ev.x - ox;
+                lev.y = ev.y - CPANEL_TAB_BAR_H + app.gen.scroll_y;
+                pxe_win_surface_t ps;
+                memset(&ps, 0, sizeof(ps));
+                ps.width = CPANEL_GENERAL_PANEL_W;
+                ps.height = app.gen.content_h;
+                ps.format = PXE_CANVAS_PAL8;
+                if (cpanel_general_event(&app.gen, &lev, &ps, app.win_id)) {
                     dirty = 1;
                 }
-            } else if (ev.type == PXE_EV_KEY_DOWN && cp.res_open) {
-                if (ev.key == PXE_KEY_ESC || ev.key == PXE_KEY_ENTER) {
-                    cp.res_open = 0;
-                    cp.drag_res_sb = 0;
-                    dirty = 1;
-                } else if (ev.key == PXE_KEY_UP && cp.sel_res > 0) {
-                    int prev_hz_val = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                      ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                    cp.sel_res--;
-                    if (cp.sel_res < cp.res_scroll) cp.res_scroll = cp.sel_res;
-                    rebuild_hz_list(&cp, prev_hz_val);
-                    if (!mode_supported(&cp, cp.sel_res, cp.sel_bpp)) {
-                        for (int b = 0; b < 4; b++) {
-                            if (mode_supported(&cp, cp.sel_res, b)) {
-                                cp.sel_bpp = b;
-                                break;
-                            }
-                        }
-                    }
-                    dirty = 1;
-                } else if (ev.key == PXE_KEY_DOWN && cp.sel_res + 1 < cp.res_count) {
-                    int prev_hz_val = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                      ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                    cp.sel_res++;
-                    if (cp.sel_res >= cp.res_scroll + CPANEL_DROPDOWN_VIS) {
-                        cp.res_scroll = cp.sel_res - CPANEL_DROPDOWN_VIS + 1;
-                    }
-                    rebuild_hz_list(&cp, prev_hz_val);
-                    if (!mode_supported(&cp, cp.sel_res, cp.sel_bpp)) {
-                        for (int b = 0; b < 4; b++) {
-                            if (mode_supported(&cp, cp.sel_res, b)) {
-                                cp.sel_bpp = b;
-                                break;
-                            }
-                        }
-                    }
+                if (app.gen.want_close) {
+                    app.gen.want_close = 0;
+                    app.running = 0;
+                    break;
+                }
+                app_sync_zh(&app);
+            } else if (app.active_tab == CPANEL_TAB_NET) {
+                if (cpanel_net_event(&app.net, &ev, app.surf.width,
+                                     app.net.content_h)) {
                     dirty = 1;
                 }
-            } else if (ev.type == PXE_EV_MOUSE_WHEEL && ev.arg0 != 0) {
-                if (cp.res_open && cp.res_count > 0) {
-                    cp.res_scroll -= ev.arg0;
-                    int max_scroll = cp.res_count - CPANEL_DROPDOWN_VIS;
-                    if (max_scroll < 0) max_scroll = 0;
-                    if (cp.res_scroll < 0) cp.res_scroll = 0;
-                    if (cp.res_scroll > max_scroll) cp.res_scroll = max_scroll;
+            } else if (app.active_tab == CPANEL_TAB_WIFI) {
+                if (cpanel_wifi_event(&app.wifi, &ev, app.surf.width,
+                                      app.surf.height, app.wifi.content_h)) {
                     dirty = 1;
-                } else if (pxe_point_in_rect(ev.x, ev.y, 124, 33, 104, 20)) {
-                    int step = (ev.arg0 > 0) ? 5 : -5;
-                    cpanel_apply_volume(&cp, cp.volume + step);
-                    pxe_settings_save();
-                    dirty = 1;
-                } else if (pxe_point_in_rect(ev.x, ev.y, 126, 58, 204, 20) &&
-                           cp.res_count > 0) {
-                    int prev_hz_val = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                      ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                    cp.sel_res -= ev.arg0;
-                    if (cp.sel_res < 0) cp.sel_res = 0;
-                    if (cp.sel_res >= cp.res_count) cp.sel_res = cp.res_count - 1;
-                    rebuild_hz_list(&cp, prev_hz_val);
-                    dirty = 1;
-                } else if (pxe_point_in_rect(ev.x, ev.y, 126, 110, 204, 20) &&
-                           cp.hz_count > 0) {
-                    cp.sel_hz -= ev.arg0;
-                    if (cp.sel_hz < 0) cp.sel_hz = 0;
-                    if (cp.sel_hz >= cp.hz_count) cp.sel_hz = cp.hz_count - 1;
-                    dirty = 1;
-                }
-            } else if (ev.type == PXE_EV_MOUSE_DOWN && (ev.buttons & PXE_BTN_LEFT)) {
-                int mx = ev.x, my = ev.y;
-
-                if (cp.restart_confirm) {
-                    int dw = 300, dh = 104;
-                    int dx = (surf.width - dw) / 2;
-                    int dy = (surf.height - dh) / 2;
-                    if (pxe_point_in_rect(mx, my, dx + 50, dy + 76, 86, 22)) {
-                        confirm_restart_mode(&cp);
-                    } else if (pxe_point_in_rect(mx, my,
-                                                 dx + 164, dy + 76, 86, 22)) {
-                        discard_display_change(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice),
-                                 "Restart cancelled; display mode unchanged.");
-                    }
-                    dirty = 1;
-                    continue;
-                }
-
-                if (cp.wp_modal) {
-                    int dw = 280, dh = 96;
-                    int dx = (surf.width - dw) / 2;
-                    int dy = (surf.height - dh) / 2;
-                    if (pxe_point_in_rect(mx, my, dx + 54, dy + 66, 72, 22)) {
-                        cp.wp_modal = 0;
-                        int mode = cp.info.wallpaper_active ? (int)cp.info.wallpaper_mode : 0;
-                        if (pxe_desktop_set_wallpaper(cp.wp_path, mode) == 0) {
-                            pxe_settings_save();
-                            sync_from_sysinfo(&cp);
-                            snprintf(cp.notice, sizeof(cp.notice), "Wallpaper applied.");
-                        } else {
-                            pxe_beep();
-                            snprintf(cp.notice, sizeof(cp.notice), "Failed to load wallpaper.");
-                        }
-                    } else if (pxe_point_in_rect(mx, my, dx + 154, dy + 66, 72, 22)) {
-                        cp.wp_modal = 0;
-                    }
-                    dirty = 1;
-                    continue;
-                }
-
-                if (cp.res_open) {
-                    int vis = (cp.res_count <= CPANEL_DROPDOWN_VIS)
-                              ? cp.res_count : CPANEL_DROPDOWN_VIS;
-                    if (vis < 1) vis = 1;
-                    int has_sb = (cp.res_count > CPANEL_DROPDOWN_VIS);
-                    int dx = 126, dy = 78, dw = 204, dh = vis * 18 + 2;
-                    int list_w = has_sb ? (dw - 18) : (dw - 2);
-                    int sbx = dx + dw - 17;
-                    int sby = dy + 1;
-                    int sbw = 16;
-                    int sbh = dh - 2;
-                    if (has_sb && pxe_point_in_rect(mx, my, sbx - 1, sby, sbw + 1, sbh)) {
-                        int max_sc = cp.res_count - CPANEL_DROPDOWN_VIS;
-                        if (max_sc < 1) max_sc = 1;
-                        int btn_h = 14;
-                        int track_y = sby + btn_h;
-                        int track_bot = sby + sbh - btn_h;
-                        int track_h = track_bot - track_y;
-                        if (my < track_y) {
-                            if (cp.res_scroll > 0) cp.res_scroll--;
-                        } else if (my >= track_bot) {
-                            if (cp.res_scroll < max_sc) cp.res_scroll++;
-                        } else {
-                            int thumb_h = (track_h * vis) / cp.res_count;
-                            if (thumb_h < 12) thumb_h = 12;
-                            if (thumb_h > track_h) thumb_h = track_h;
-                            int avail = track_h - thumb_h;
-                            int thumb_y = track_y + ((avail > 0) ? (cp.res_scroll * avail) / max_sc : 0);
-                            if (my >= thumb_y && my < thumb_y + thumb_h) {
-                                cp.drag_res_sb = 1;
-                                cp.res_sb_drag_y = my;
-                                cp.res_sb_drag_off = cp.res_scroll;
-                            } else if (my < thumb_y) {
-                                cp.res_scroll -= (vis > 1) ? (vis - 1) : 1;
-                                if (cp.res_scroll < 0) cp.res_scroll = 0;
-                            } else {
-                                cp.res_scroll += (vis > 1) ? (vis - 1) : 1;
-                                if (cp.res_scroll > max_sc) cp.res_scroll = max_sc;
-                            }
-                        }
-                        dirty = 1;
-                        continue;
-                    }
-                    if (pxe_point_in_rect(mx, my, dx + 1, dy + 1, list_w, vis * 18)) {
-                        int row = (my - (dy + 1)) / 18;
-                        int idx = cp.res_scroll + row;
-                        if (idx >= 0 && idx < cp.res_count) {
-                            int prev_hz_val = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                              ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                            cp.sel_res = idx;
-                            rebuild_hz_list(&cp, prev_hz_val);
-                            if (!mode_supported(&cp, cp.sel_res, cp.sel_bpp)) {
-                                for (int b = 0; b < 4; b++) {
-                                    if (mode_supported(&cp, cp.sel_res, b)) {
-                                        cp.sel_bpp = b;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cp.res_open = 0;
-                    cp.drag_res_sb = 0;
-                    dirty = 1;
-                    continue;
-                }
-
-                if (cp.bpp_open) {
-                    if (pxe_point_in_rect(mx, my, 126, 105, 204, 4 * 18)) {
-                        int idx = (my - 105) / 18;
-                        if (idx >= 0 && idx < 4 && mode_supported(&cp, cp.sel_res, idx)) {
-                            cp.sel_bpp = idx;
-                        }
-                    }
-                    cp.bpp_open = 0;
-                    dirty = 1;
-                    continue;
-                }
-
-                if (cp.hz_open) {
-                    int vis = (cp.hz_count > 0) ? cp.hz_count : 1;
-                    if (vis > 8) vis = 8;
-                    if (pxe_point_in_rect(mx, my, 126, 131, 204, vis * 18)) {
-                        int idx = (my - 131) / 18;
-                        if (idx >= 0 && idx < cp.hz_count) {
-                            cp.sel_hz = idx;
-                            if (!mode_supported(&cp, cp.sel_res, cp.sel_bpp)) {
-                                for (int b = 0; b < 4; b++) {
-                                    if (mode_supported(&cp, cp.sel_res, b)) {
-                                        cp.sel_bpp = b;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cp.hz_open = 0;
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Mouse speed slider */
-                if (pxe_point_in_rect(mx, my, 122, 8, 108, 22)) {
-                    int val = ((mx - 126) / 20) + 1;
-                    if (val < 1) val = 1;
-                    if (val > 5) val = 5;
-                    cp.mouse_speed = val;
-                    cp.drag_mouse = 1;
-                    pxe_mouse_set_speed(val);
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Volume slider */
-                if (pxe_point_in_rect(mx, my, 124, 33, 104, 20)) {
-                    int vol = cpanel_vol_from_x(mx);
-                    cp.drag_vol = 1;
-                    cpanel_apply_volume(&cp, vol);
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Dropdowns */
-                if (pxe_point_in_rect(mx, my, 126, 58, 204, 20)) {
-                    cp.res_open = 1;
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 126, 84, 204, 20)) {
-                    cp.bpp_open = 1;
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 126, 110, 204, 20)) {
-                    cp.hz_open = 1;
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Pattern arrows (y=138) */
-                if (pxe_point_in_rect(mx, my, 126, 138, 22, 20)) {
-                    cp.pattern = (cp.pattern + 5) % 6;
-                    pxe_desktop_set_pattern(cp.pattern);
-                    pxe_settings_save();
-                    snprintf(cp.notice, sizeof(cp.notice), "Pattern updated.");
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 308, 138, 22, 20)) {
-                    cp.pattern = (cp.pattern + 1) % 6;
-                    pxe_desktop_set_pattern(cp.pattern);
-                    pxe_settings_save();
-                    snprintf(cp.notice, sizeof(cp.notice), "Pattern updated.");
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Wallpaper row (y=166) */
-                if (cp.info.wallpaper_active) {
-                    if (pxe_point_in_rect(mx, my, 96, 166, 34, 20)) {
-                        pxe_desktop_set_wallpaper_mode(0);
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper mode: Fill.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 132, 166, 32, 20)) {
-                        pxe_desktop_set_wallpaper_mode(1);
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper mode: Fit.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 166, 166, 40, 20)) {
-                        pxe_desktop_set_wallpaper_mode(2);
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper mode: Stretch.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 208, 166, 34, 20)) {
-                        pxe_desktop_set_wallpaper_mode(3);
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper mode: Tile.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 244, 166, 40, 20)) {
-                        pxe_desktop_set_wallpaper_mode(4);
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper mode: Center.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 286, 166, 30, 20)) {
-                        pxe_desktop_clear_wallpaper();
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice), "Wallpaper cleared.");
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 318, 166, 34, 20)) {
-                        cp.wp_modal = 1;
-                        dirty = 1;
-                    }
-                } else if (pxe_point_in_rect(mx, my, 270, 166, 80, 20)) {
-                    cp.wp_modal = 1;
-                    dirty = 1;
-                }
-
-                /* Default appearance and clock options (y=194) */
-                if (pxe_point_in_rect(mx, my, 96, 194, 102, 20)) {
-                    if (pxe_desktop_restore_default_wallpaper() == 0) {
-                        cp.pattern = 0;
-                        pxe_settings_save();
-                        sync_from_sysinfo(&cp);
-                        snprintf(cp.notice, sizeof(cp.notice),
-                                 "Default wallpaper restored.");
-                    } else {
-                        pxe_beep();
-                        snprintf(cp.notice, sizeof(cp.notice),
-                                 "Failed to restore default wallpaper.");
-                    }
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 204, 194, 56, 20)) {
-                    pxe_clock_set_options(!cp.info.clock_show_date,
-                                          cp.info.clock_show_seconds);
-                    pxe_settings_save();
-                    sync_from_sysinfo(&cp);
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 264, 194, 74, 20)) {
-                    pxe_clock_set_options(cp.info.clock_show_date,
-                                          !cp.info.clock_show_seconds);
-                    pxe_settings_save();
-                    sync_from_sysinfo(&cp);
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Language selector (y=220) */
-                if (pxe_point_in_rect(mx, my, 126, 220, 88, 20)) {
-                    pxe_set_language(PXE_LANG_ZH);
-                    pxe_settings_save();
-                    sync_from_sysinfo(&cp);
-                    pxe_win_set_title(win_id, "控制面板");
-                    snprintf(cp.notice, sizeof(cp.notice), "界面语言已切换为简体中文。");
-                    dirty = 1;
-                    continue;
-                }
-                if (pxe_point_in_rect(mx, my, 222, 220, 88, 20)) {
-                    pxe_set_language(PXE_LANG_EN);
-                    pxe_settings_save();
-                    sync_from_sysinfo(&cp);
-                    pxe_win_set_title(win_id, "Control Panel");
-                    snprintf(cp.notice, sizeof(cp.notice), "UI language set to English.");
-                    dirty = 1;
-                    continue;
-                }
-
-                /* Bottom actions (y=338) */
-                if (cp.revert_sec > 0) {
-                    if (pxe_point_in_rect(mx, my, 188, 338, 156, 24)) {
-                        cp.revert_sec = 0;
-                        if (cp.pending_reboot) {
-                            cp.restart_confirm = 1;
-                        } else {
-                            if (pxe_display_set_mode_ex(cp.info.screen_w,
-                                                        cp.info.screen_h,
-                                                        cp.info.screen_bpp,
-                                                        cp.caps.current_refresh_hz) == 0) {
-                                pxe_settings_save();
-                                sync_from_sysinfo(&cp);
-                                snprintf(cp.notice, sizeof(cp.notice),
-                                         CP_TR(&cp, "显示模式已确认保存。", "Display mode confirmed."));
-                            } else {
-                                pxe_beep();
-                                snprintf(cp.notice, sizeof(cp.notice),
-                                         CP_TR(&cp, "无法持久化保存显示模式。",
-                                                    "Could not persist the display mode."));
-                            }
-                        }
-                        dirty = 1;
-                    }
-                } else {
-                    if (pxe_point_in_rect(mx, my, 10, 338, 108, 24)) {
-                        start_apply_mode(&cp);
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 126, 338, 108, 24)) {
-                        if (pxe_settings_save() == 0) {
-                            snprintf(cp.notice, sizeof(cp.notice),
-                                     CP_TR(&cp, "已保存设置到 .pse 文件。", "Saved settings to .pse."));
-                        } else {
-                            pxe_beep();
-                            snprintf(cp.notice, sizeof(cp.notice),
-                                     CP_TR(&cp, "保存失败 (当前介质只读?)。", "Save failed (read-only medium?)."));
-                        }
-                        dirty = 1;
-                    } else if (pxe_point_in_rect(mx, my, 242, 338, 108, 24)) {
-                        int tw = (cp.sel_res >= 0 && cp.sel_res < cp.res_count)
-                                 ? (int)cp.res_w[cp.sel_res] : cp.info.screen_w;
-                        int th = (cp.sel_res >= 0 && cp.sel_res < cp.res_count)
-                                 ? (int)cp.res_h[cp.sel_res] : cp.info.screen_h;
-                        int tb = k_bpps[cp.sel_bpp];
-                        int thz = (cp.sel_hz >= 0 && cp.sel_hz < cp.hz_count)
-                                  ? (int)cp.hz_vals[cp.sel_hz] : 60;
-                        if (tw != cp.info.screen_w || th != cp.info.screen_h ||
-                            tb != cp.info.screen_bpp || thz != cp.caps.current_refresh_hz) {
-                            start_apply_mode(&cp);
-                            dirty = 1;
-                        } else {
-                            pxe_desktop_set_pattern(cp.pattern);
-                            pxe_mouse_set_speed(cp.mouse_speed);
-                            pxe_settings_save();
-                            running = 0;
-                        }
-                    }
                 }
             }
         }
         if (rc < 0) break;
+        if (!app.running) break;
 
-        /* Strict 1-second monotonic countdown using pxe_get_time_ns() */
-        if (running && cp.revert_sec > 0) {
-            uint64_t now_ns = pxe_get_time_ns();
-            uint64_t elapsed_sec = (now_ns >= cp.revert_start_ns)
-                                       ? ((now_ns - cp.revert_start_ns) / 1000000000ULL)
-                                       : 0ULL;
-            int remain = 15 - (int)elapsed_sec;
-            if (remain < 0) remain = 0;
-            if (remain != cp.revert_sec) {
-                cp.revert_sec = remain;
-                if (cp.revert_sec <= 0) {
-                    cp.revert_sec = 0;
-                    cp.pending_reboot = 0;
-                    cp.restart_confirm = 0;
-                    pxe_display_apply_mode_ex(cp.prev_w, cp.prev_h, cp.prev_bpp,
-                                              cp.prev_hz > 0 ? cp.prev_hz : 60);
-                    sync_from_sysinfo(&cp);
-                    snprintf(cp.notice, sizeof(cp.notice),
-                             CP_TR(&cp, "已自动还原显示模式。", "Reverted display mode."));
-                }
-                dirty = 1;
-            }
-        }
-
-        if (running && !cp.drag_vol && sync_volume_from_sysinfo(&cp)) {
+        if (cpanel_general_tick(&app.gen)) dirty = 1;
+        if (cpanel_wifi_tick(&app.wifi)) dirty = 1;
+        if (app.active_tab == CPANEL_TAB_NET && cpanel_net_tick(&app.net)) {
             dirty = 1;
         }
+        app_sync_zh(&app);
 
-        if (dirty && running) {
-            render_cpanel(&surf, &cp);
-            pxe_win_present(win_id);
-            dirty = 0;
-        } else if (running) {
+        if (dirty) {
+            app_render(&app);
+        } else {
             pxe_sleep_ms(15);
         }
     }
 
-    pxe_win_destroy(win_id);
+    if (app.fb) free(app.fb);
+    pxe_win_destroy(app.win_id);
     return 0;
 }
-

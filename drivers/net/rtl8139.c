@@ -86,7 +86,8 @@ static int rtl8139_read_mac(uint8_t mac[6]) {
     return (zero || ff || (mac[0] & 1)) ? -1 : 0;
 }
 
-static int rtl8139_send(const void* data, size_t len) {
+static int rtl8139_send(netif_t* nif, const void* data, size_t len) {
+    (void)nif;
     if (!g_ready || !data || len == 0 || len > RTL_TX_BUFFER_SIZE) return -1;
 
     uint32_t idx = g_tx_index;
@@ -119,7 +120,8 @@ static void rtl8139_restart_rx(void) {
     rtl8139_start_rx();
 }
 
-static void rtl8139_poll(void) {
+static void rtl8139_poll(netif_t* nif) {
+    (void)nif;
     if (!g_ready) return;
     g_netif.link_up = !(inb(g_io_base + RTL_REG_MSR) & RTL_MSR_LINK_DOWN);
     if (inw(g_io_base + RTL_REG_ISR) & RTL_ISR_RX_OVERFLOW) {
@@ -134,7 +136,7 @@ static void rtl8139_poll(void) {
         uint16_t len = (uint16_t)(packet[2] | ((uint16_t)packet[3] << 8));
         if (len == 0xfff0) break; /* DMA in progress. */
         if (len < 4 || len > NET_MAX_FRAME + 4) { rtl8139_restart_rx(); break; }
-        if (status & RTL_RX_STATUS_ROK) net_receive(packet + 4, len - 4);
+        if (status & RTL_RX_STATUS_ROK) net_receive(&g_netif, packet + 4, len - 4);
         g_rx_offset = ((g_rx_offset + len + 7) & ~3u) & (RTL_RX_RING_SIZE - 1);
         outw(g_io_base + RTL_REG_CAPR, (uint16_t)(g_rx_offset - 16));
     }
@@ -188,6 +190,8 @@ int rtl8139_init(void) {
     rtl8139_start_rx();
     outl(g_io_base + RTL_REG_TCR, RTL_TCR_DEFAULT);
     strncpy(g_netif.name, "rtl8139", sizeof(g_netif.name) - 1);
+    strncpy(g_netif.driver, "rtl8139", sizeof(g_netif.driver) - 1);
+    g_netif.type = NEKO_NET_IFACE_TYPE_ETHERNET;
     g_netif.link_up = !(inb(g_io_base + RTL_REG_MSR) & RTL_MSR_LINK_DOWN);
     g_netif.send = rtl8139_send;
     g_netif.poll = rtl8139_poll;

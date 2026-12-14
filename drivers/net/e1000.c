@@ -181,7 +181,8 @@ static void e1000_write_mac(const uint8_t mac[6]) {
                 (uint32_t)mac[4] | ((uint32_t)mac[5] << 8) | E1000_RAH_AV);
 }
 
-static int e1000_send(const void* data, size_t len) {
+static int e1000_send(netif_t* nif, const void* data, size_t len) {
+    (void)nif;
     if (!g_ready || !data || len == 0 || len > E1000_TX_BUF_SIZE) return -1;
 
     volatile e1000_tx_desc_t* desc = g_tx_ring.virt;
@@ -208,7 +209,8 @@ static int e1000_send(const void* data, size_t len) {
     return 0;
 }
 
-static void e1000_poll(void) {
+static void e1000_poll(netif_t* nif) {
+    (void)nif;
     if (!g_ready) return;
     g_netif.link_up = (e1000_read(E1000_STATUS) & 0x02u) != 0;
     dma_sync_for_cpu(&g_rx_ring);
@@ -222,7 +224,7 @@ static void e1000_poll(void) {
         if ((status & E1000_RX_STATUS_EOP) && !g_rx_discard &&
             len <= E1000_RX_BUF_SIZE && !desc[i].errors) {
             dma_sync_for_cpu(&g_rx_bufs);
-            net_receive((uint8_t*)g_rx_bufs.virt + i * E1000_RX_BUF_SIZE, len);
+            net_receive(&g_netif, (uint8_t*)g_rx_bufs.virt + i * E1000_RX_BUF_SIZE, len);
         }
         g_rx_discard = !(status & E1000_RX_STATUS_EOP);
         desc[i].status = 0;
@@ -318,6 +320,8 @@ int e1000_init(void) {
     e1000_write(E1000_CTRL, e1000_read(E1000_CTRL) | E1000_CTRL_SLU);
 
     strncpy(g_netif.name, "e1000", sizeof(g_netif.name) - 1);
+    strncpy(g_netif.driver, "e1000", sizeof(g_netif.driver) - 1);
+    g_netif.type = NEKO_NET_IFACE_TYPE_ETHERNET;
     g_netif.link_up = (e1000_read(E1000_STATUS) & 0x02u) != 0;
     g_netif.send = e1000_send;
     g_netif.poll = e1000_poll;

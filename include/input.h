@@ -22,6 +22,8 @@
 #define INPUT_CODE_DELETE      0x1008
 #define INPUT_CODE_F2          0x1009
 #define INPUT_CODE_F5          0x100A
+#define INPUT_CODE_F10         0x100B
+#define INPUT_CODE_F11         0x100C
 
 #define INPUT_MOUSE_LEFT      0x01
 #define INPUT_MOUSE_RIGHT     0x02

@@ -115,6 +115,24 @@ IRQ 21, 53  ; IOAPIC GSI 21 / PCI INTx
 IRQ 22, 54  ; IOAPIC GSI 22 / PCI INTx
 IRQ 23, 55  ; IOAPIC GSI 23 / PCI INTx
 
+; 0x90..0x9F: MSI / MSI-X dynamically routed device vectors
+IRQ 24, 0x90
+IRQ 25, 0x91
+IRQ 26, 0x92
+IRQ 27, 0x93
+IRQ 28, 0x94
+IRQ 29, 0x95
+IRQ 30, 0x96
+IRQ 31, 0x97
+IRQ 32, 0x98
+IRQ 33, 0x99
+IRQ 34, 0x9A
+IRQ 35, 0x9B
+IRQ 36, 0x9C
+IRQ 37, 0x9D
+IRQ 38, 0x9E
+IRQ 39, 0x9F
+
 ; Common Exception Handler Stub
 common_isr_stub:
     PUSH_GPRS

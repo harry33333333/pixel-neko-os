@@ -1,0 +1,90 @@
+/*
+ * Small OS/filesystem helpers shared by the browser networking layer.
+ */
+#include <sysutil.h>
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <pxe/fs.h>
+#include <pxe/sys.h>
+
+int bsys_system_drive(void) {
+    pxe_basic_sysinfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (pxe_sys_get_basic_info(&si) == 0) {
+        char d = si.system_drive;
+        if (d >= 'a' && d <= 'z') d = (char)(d - 'a' + 'A');
+        if (d >= 'A' && d <= 'Z') return d;
+    }
+    return 'C';
+}
+
+int bsys_system_path(char* out, size_t cap, const char* rel) {
+    if (!out || cap < 8 || !rel) return -1;
+    while (*rel == '\\' || *rel == '/') rel++;
+    int n = snprintf(out, cap, "%c:\\%s", (char)bsys_system_drive(), rel);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+int bsys_browser_dir(char* out, size_t cap) {
+    return bsys_system_path(out, cap, "system\\browser");
+}
+
+int bsys_read_file(const char* path, void** out_buf, size_t* out_len, size_t max_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || !out_buf) return -1;
+    pxe_dirent_t st;
+    memset(&st, 0, sizeof(st));
+    if (pxe_stat(path, &st) != 0 || st.is_dir) return -1;
+    if (st.size > max_len) return -1;
+    size_t len = (size_t)st.size;
+    uint8_t* buf = (uint8_t*)malloc(len + 1u);
+    if (!buf) return -1;
+    int rc = 0;
+    if (len > 0) rc = pxe_read_file(path, buf, len);
+    if (rc < 0 || (size_t)rc > len) {
+        free(buf);
+        return -1;
+    }
+    len = (size_t)rc;
+    buf[len] = 0;
+    *out_buf = buf;
+    if (out_len) *out_len = len;
+    return 0;
+}
+
+int bsys_write_file(const char* path, const void* data, size_t len) {
+    if (!path) return -1;
+    if (!data && len) return -1;
+    int rc = pxe_write_file(path, data ? data : "", len);
+    if (rc < 0) {
+        /* Some VFS backends refuse to overwrite existing files. */
+        (void)pxe_unlink(path);
+        rc = pxe_write_file(path, data ? data : "", len);
+    }
+    return rc < 0 ? -1 : 0;
+}
+
+int bsys_mkdir(const char* path) {
+    if (!path) return -1;
+    if (pxe_mkdir(path) == 0) return 0;
+    return bsys_exists(path) ? 0 : -1;
+}
+
+int bsys_exists(const char* path) {
+    if (!path) return 0;
+    pxe_dirent_t st;
+    memset(&st, 0, sizeof(st));
+    return pxe_stat(path, &st) == 0 ? 1 : 0;
+}
+
+int bsys_unlink(const char* path) {
+    if (!path) return -1;
+    return pxe_unlink(path) == 0 ? 0 : -1;
+}

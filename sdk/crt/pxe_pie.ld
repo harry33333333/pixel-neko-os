@@ -53,6 +53,13 @@ SECTIONS
         *(.data.rel.ro .data.rel.ro.*)
     } :data
 
+    .init_array : ALIGN(8) {
+        __init_array_start = .;
+        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+    } :data
+
     .dynamic : { *(.dynamic) } :data :dynamic
     .got     : { *(.got) } :data
     .got.plt : { *(.got.plt) } :data

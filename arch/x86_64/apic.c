@@ -168,6 +168,13 @@ void apic_unmask_isa_irq(uint8_t irq_line) {
     apic_set_isa_irq_masked(irq_line, false);
 }
 
+/* Dynamic LAPIC vector pool reserved for MSI/MSI-X device interrupt routing. */
+uint8_t apic_alloc_msi_vector(void) {
+    static uint32_t next = 0;
+    uint32_t slot = __atomic_fetch_add(&next, 1u, __ATOMIC_RELAXED);
+    return (uint8_t)(0x90u + (slot & 0x0Fu));
+}
+
 static void apic_timer_handler(trap_frame_t* frame) {
     (void)frame;
     if (this_cpu_id() == 0) {

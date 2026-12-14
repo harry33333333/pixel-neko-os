@@ -18,6 +18,7 @@
 #include "fpu.h"
 #include "vfs.h"
 #include "smp.h"
+#include "random.h"
 
 static void syscall_pump_audio(thread_t* thread) {
     if (!audio_is_playing()) return;
@@ -464,6 +465,145 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
         case NEKO_SYSCALL_NET_CLOSE:
             result = net_close(process->pid, (uint32_t)frame->rdi);
             break;
+
+        case NEKO_SYSCALL_WIN_SET_STATE:
+            result = wm_pxe_win_set_state(process ? process->pid : 0,
+                                          (int)frame->rdi, (int)frame->rsi);
+            break;
+
+        case NEKO_SYSCALL_SOCK_OPEN: {
+            if (frame->rdi != NEKO_AF_INET) {
+                result = -NEKO_EAFNOSUPPORT;
+                break;
+            }
+            result = net_socket_open(process->pid, (int)frame->rsi);
+            break;
+        }
+
+        case NEKO_SYSCALL_SOCK_CONNECT:
+            result = net_socket_connect(process->pid, (int)frame->rdi,
+                                        (uint32_t)frame->rsi, (uint16_t)frame->rdx);
+            break;
+
+        case NEKO_SYSCALL_SOCK_SEND: {
+            uint64_t fd = frame->rdi, src = frame->rsi, len = frame->rdx;
+            if (len > 65536u) len = 65536u;
+            if (!len) { result = 0; break; }
+            if (!src) { result = -NEKO_EFAULT; break; }
+            uint8_t* buf = (uint8_t*)kmalloc((size_t)len);
+            if (!buf) { result = -NEKO_ENOMEM; break; }
+            if (!process_copy_from_user(process, buf, src, (size_t)len)) {
+                kfree(buf);
+                result = -NEKO_EFAULT;
+                break;
+            }
+            result = net_socket_send(process->pid, (int)fd, buf, (size_t)len);
+            kfree(buf);
+            break;
+        }
+
+        case NEKO_SYSCALL_SOCK_RECV: {
+            uint64_t fd = frame->rdi, dst = frame->rsi, len = frame->rdx;
+            if (len > 65536u) len = 65536u;
+            if (!len) { result = 0; break; }
+            if (!dst) { result = -NEKO_EFAULT; break; }
+            uint8_t* buf = (uint8_t*)kmalloc((size_t)len);
+            if (!buf) { result = -NEKO_ENOMEM; break; }
+            int n = net_socket_recv(process->pid, (int)fd, buf, (size_t)len);
+            if (n > 0 && !process_copy_to_user(process, dst, buf, (size_t)n)) n = -NEKO_EFAULT;
+            kfree(buf);
+            result = n;
+            break;
+        }
+
+        case NEKO_SYSCALL_SOCK_CLOSE:
+            result = net_socket_close(process->pid, (int)frame->rdi);
+            break;
+
+        case NEKO_SYSCALL_SOCK_SHUTDOWN:
+            result = net_socket_shutdown(process->pid, (int)frame->rdi, (int)frame->rsi);
+            break;
+
+        case NEKO_SYSCALL_SOCK_POLL: {
+            uint64_t user_fds = frame->rdi;
+            int nfds = (int)frame->rsi;
+            uint64_t timeout_ms = frame->rdx;
+            if (nfds < 0 || nfds > 32 || (nfds && !user_fds)) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            neko_pollfd_t fds[32];
+            if (nfds && !process_copy_from_user(process, fds, user_fds,
+                                                (size_t)nfds * sizeof(fds[0]))) {
+                result = -NEKO_EFAULT;
+                break;
+            }
+            int ready = net_socket_poll(process->pid, fds, nfds);
+            if (ready > 0 && nfds &&
+                !process_copy_to_user(process, user_fds, fds,
+                                      (size_t)nfds * sizeof(fds[0]))) {
+                result = -NEKO_EFAULT;
+                break;
+            }
+            if (ready == 0 && timeout_ms > 0) {
+                if (timeout_ms > 100) timeout_ms = 100;
+                scheduler_block_current_ns(cpu_monotonic_ns() +
+                                           timeout_ms * 1000000ULL);
+            }
+            result = ready > 0 ? ready : 0;
+            break;
+        }
+
+        case NEKO_SYSCALL_NET_CTRL: {
+            uint64_t cmd = frame->rdi;
+            uint64_t user_req = frame->rsi;
+            uint64_t size = frame->rdx;
+            if (!user_req || size < sizeof(neko_net_ctrl_t)) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            neko_net_ctrl_t* req = (neko_net_ctrl_t*)kmalloc(sizeof(*req));
+            if (!req) { result = -NEKO_ENOMEM; break; }
+            if (!process_copy_from_user(process, req, user_req, sizeof(*req))) {
+                kfree(req);
+                result = -NEKO_EFAULT;
+                break;
+            }
+            req->cmd = (uint32_t)cmd;
+            int rc = net_ctrl_dispatch(process->pid, req);
+            if (!process_copy_to_user(process, user_req, req, sizeof(*req))) {
+                kfree(req);
+                result = -NEKO_EFAULT;
+                break;
+            }
+            kfree(req);
+            result = rc;
+            break;
+        }
+
+        case NEKO_SYSCALL_GETRANDOM: {
+            uint64_t dst = frame->rdi;
+            uint64_t len = frame->rsi;
+            uint64_t flags = frame->rdx;
+            if (flags != 0 || (len && !dst)) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            uint8_t chunk[256];
+            uint64_t done = 0;
+            while (done < len) {
+                uint64_t n = len - done;
+                if (n > sizeof(chunk)) n = sizeof(chunk);
+                random_bytes(chunk, (size_t)n);
+                if (!process_copy_to_user(process, dst + done, chunk, (size_t)n)) {
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+                done += n;
+            }
+            if (result != -NEKO_EFAULT) result = (int64_t)len;
+            break;
+        }
 
         case NEKO_SYSCALL_NMI_TEST:
             per_cpu_nmi_test_pending = 1;

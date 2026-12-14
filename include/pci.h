@@ -65,6 +65,10 @@ uint8_t pci_find_capability(const pci_device_t* dev, uint8_t capability);
 const char* pci_class_name(uint8_t class_code, uint8_t subclass);
 const char* pci_get_backend_name(void);
 bool pci_ecam_active(void);
+int pci_msi_enable(const pci_device_t* dev, uint8_t vector);
+int pci_msi_disable(const pci_device_t* dev);
+int pci_msix_enable(const pci_device_t* dev, uint16_t entries, uint8_t vector_base);
+int pci_msix_disable(const pci_device_t* dev);
 
 static inline uint8_t pci_read8(uint8_t bus, uint8_t slot, uint8_t function, uint16_t offset) {
     uint32_t val = pci_config_read(bus, slot, function, (uint16_t)(offset & ~3u));

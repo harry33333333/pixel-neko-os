@@ -44,6 +44,8 @@
 #define PXE_KEY_DELETE       0x108
 #define PXE_KEY_F2           0x109
 #define PXE_KEY_F5           0x10A
+#define PXE_KEY_F10          0x10B
+#define PXE_KEY_F11          0x10C
 #define PXE_KEY_UTF8         0x1020
 
 /* UI language IDs (pxe_basic_sysinfo_t.ui_lang) */
@@ -61,6 +63,14 @@
 #define PXE_WIN_NO_CLOSE     (1u << 1)
 #define PXE_WIN_CENTERED     (1u << 2)
 #define PXE_WIN_TRIPLE_BUF   (1u << 3) /* Allocate 3 SHM buffers for tear-free video */
+#define PXE_WIN_NO_MAXIMIZE  (1u << 4) /* Window does not expose the Zoom button */
+#define PXE_WIN_ALLOW_FULLSCREEN (1u << 5) /* Window may enter true fullscreen */
+
+/* Window presentation states (pxe_win_set_state) */
+#define PXE_WIN_STATE_NORMAL     0
+#define PXE_WIN_STATE_MAXIMIZED  1
+#define PXE_WIN_STATE_FULLSCREEN 2
+#define PXE_WIN_STATE_QUERY      0xFFu
 
 /* Window event types */
 #define PXE_EV_NONE          0u
@@ -74,6 +84,7 @@
 #define PXE_EV_KEY_DOWN      8u
 #define PXE_EV_MENU          9u
 #define PXE_EV_MOUSE_WHEEL   10u
+#define PXE_EV_STATE_CHANGE  11u
 
 /* Mouse button masks */
 #define PXE_BTN_LEFT         (1u << 0)
@@ -82,6 +93,8 @@
 
 /* Keyboard modifier masks (ev.modifiers) */
 #define PXE_MOD_CTRL         (1u << 0)
+#define PXE_MOD_SHIFT        (1u << 1)
+#define PXE_MOD_ALT          (1u << 2)
 
 typedef struct {
     uint32_t type;       /* PXE_EV_* */
@@ -97,6 +110,9 @@ typedef struct {
     int32_t  arg1;       /* Menu item index for PXE_EV_MENU */
     char     text[256];  /* Optional payload (e.g. argv[1] on PXE_EV_ACTIVATE) */
 } pxe_event_t;
+
+/* Extended window state change payload: PXE_EV_STATE_CHANGE uses arg0 = state,
+ * w/h = new client dimensions, followed by PXE_EV_RESIZE and PXE_EV_REDRAW. */
 
 typedef struct {
     int32_t  x;          /* Screen X (-1 = auto cascade / center) */
@@ -356,4 +372,3 @@ typedef struct {
 } pxe_audio_timing_t;
 
 #endif /* _PXE_ABI_H */
-

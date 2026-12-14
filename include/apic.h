@@ -53,6 +53,7 @@ void     apic_enable_pci_irq(uint8_t irq_line);
 void     apic_enable_pci_gsi(uint8_t gsi, uint16_t flags);
 void     apic_mask_isa_irq(uint8_t irq_line);
 void     apic_unmask_isa_irq(uint8_t irq_line);
+uint8_t  apic_alloc_msi_vector(void);
 uint64_t apic_get_ticks(void);
 uint64_t apic_get_ticks_ms(void);
 

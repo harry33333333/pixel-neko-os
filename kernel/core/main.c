@@ -42,6 +42,7 @@
 #include "font.h"
 #include "ime.h"
 #include "power.h"
+#include "random.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -540,6 +541,9 @@ void kmain(void) {
     // 11. P2.2: Initialize Kernel Heap
     boot_progress_notify("Pixel Neko OS :: [11/23] Initializing Heap...");
     kheap_init();
+    random_init();
+    log_printf("[RAND] CSPRNG initialized (hardware source: %s)\n",
+               random_has_hardware_source() ? "RDRAND/RDSEED" : "TSC/APIC jitter");
 
     // 12. P2.5: Initialize ACPI Subsystem (RSDP, RSDT/XSDT, MADT, MCFG)
     boot_progress_notify("Pixel Neko OS :: [12/23] Parsing ACPI Tables...");
@@ -588,9 +592,9 @@ void kmain(void) {
     log_printf("[P4A] PCI backend=%s, device(s)=%d, input drivers bound=%d.\n",
                pci_get_backend_name(), pci_get_device_count(), bound_drivers);
 
-    /* Bring up the built-in NIC and IPv4 stack only outside installer mode. */
+    /* Initialize the network core early; drivers/config load after VFS/Settings. */
     if (!ui_install_mode_requested()) {
-        net_init();
+        net_core_init();
     } else {
         log_printf("[NET ] Installer mode: skipping network driver init.\n");
     }
@@ -616,6 +620,12 @@ void kmain(void) {
     vfs_mount_initial_floppies();
     boot_screen_tick();
 
+    /* Network drivers start after storage/VFS/settings so net.ini is available
+     * before interfaces are configured. */
+    if (!ui_install_mode_requested()) {
+        net_boot_start();
+    }
+
     if (g_main_surface.framebuffer_virt) {
         boot_screen_finish();
         boot_screen_stop();
@@ -638,6 +648,9 @@ void kmain(void) {
     fpu_init();
     scheduler_init();
     process_subsystem_init();
+    if (!ui_install_mode_requested()) {
+        net_worker_start();
+    }
 
     // 20. P3.3: Configure SYSCALL/SYSRET MSRs and GS-based per-CPU state
     boot_progress_notify("Pixel Neko OS :: [20/23] Configuring SYSCALL & MSRs...");

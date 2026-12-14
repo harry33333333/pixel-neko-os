@@ -85,3 +85,12 @@ char* strncpy(char* dest, const char* src, size_t n) {
     }
     return dest;
 }
+
+char* strchr(const char* str, int ch) {
+    if (!str) return NULL;
+    char c = (char)ch;
+    for (;; ++str) {
+        if (*str == c) return (char*)str;
+        if (*str == '\0') return NULL;
+    }
+}

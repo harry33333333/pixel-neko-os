@@ -1,4 +1,5 @@
 #include "input.h"
+#include "random.h"
 #include "apic.h"
 #include "log.h"
 
@@ -43,6 +44,13 @@ bool input_push_event(const input_event_t* event) {
 
     g_events[g_head] = *event;
     g_events[g_head].timestamp = apic_get_ticks();
+    {
+        uint64_t sample = g_events[g_head].timestamp ^
+                          ((uint64_t)(uint32_t)event->code << 32) ^
+                          (uint64_t)(uint32_t)event->dx ^
+                          ((uint64_t)(uint32_t)event->dy << 16);
+        random_add_entropy(&sample, sizeof(sample));
+    }
     g_head = next;
     g_event_count++;
     input_irq_restore(flags);

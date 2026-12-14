@@ -429,7 +429,21 @@ static int ehci_bulk(usb_hci_t* hci, usb_device_t* device,
     ehci_doorbell_wait(c);
 
     if (result != 0) return -1;
-    endpoint->toggle ^= 1;
+    {
+        /* Bulk transfers may carry several packets. The data toggle advances
+         * once per transmitted packet, not once per URB. */
+        int transferred = length;
+        if (direction == USB_DIR_IN) {
+            int remaining = (int)((c->mem->bulk_qtd.token >> 16) & 0x7FFF);
+            transferred = length - remaining;
+            if (transferred < 0) transferred = 0;
+            if (transferred > length) transferred = length;
+        }
+        int max_packet = endpoint->max_packet ? (int)endpoint->max_packet : 64;
+        int packets = (transferred + max_packet - 1) / max_packet;
+        if (transferred > 0 && packets <= 0) packets = 1;
+        if (packets & 1) endpoint->toggle ^= 1;
+    }
     if (direction == USB_DIR_IN) {
         int remaining = (int)((c->mem->bulk_qtd.token >> 16) & 0x7FFF);
         int actual = length - remaining;

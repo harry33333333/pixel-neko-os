@@ -6,6 +6,8 @@
 #include "port.h"
 #include "log.h"
 #include "string.h"
+#include "mmio.h"
+#include "apic.h"
 
 #define PCI_CONFIG_ADDRESS 0xCF8
 #define PCI_CONFIG_DATA    0xCFC
@@ -51,7 +53,7 @@ static void pci_port_write(uint8_t bus, uint8_t slot, uint8_t function,
 }
 
 static bool ecam_address(uint8_t bus, uint8_t slot, uint8_t function,
-                         uint8_t offset, uint64_t* phys_out) {
+                         uint16_t offset, uint64_t* phys_out) {
     const acpi_ecam_range_t* range = ecam_find_range(bus);
     if (!range || !phys_out || slot >= 32 || function >= 8) return false;
 
@@ -79,7 +81,7 @@ static bool ecam_ensure_mapped(uint64_t phys) {
 }
 
 static uint32_t pci_ecam_read(uint8_t bus, uint8_t slot,
-                              uint8_t function, uint8_t offset) {
+                              uint8_t function, uint16_t offset) {
     uint64_t phys = 0;
     if (!ecam_address(bus, slot, function, offset, &phys) ||
         !ecam_ensure_mapped(phys)) {
@@ -89,7 +91,7 @@ static uint32_t pci_ecam_read(uint8_t bus, uint8_t slot,
 }
 
 static void pci_ecam_write(uint8_t bus, uint8_t slot, uint8_t function,
-                           uint8_t offset, uint32_t value) {
+                           uint16_t offset, uint32_t value) {
     uint64_t phys = 0;
     if (!ecam_address(bus, slot, function, offset, &phys) ||
         !ecam_ensure_mapped(phys)) {
@@ -104,7 +106,7 @@ uint32_t pci_config_read(uint8_t bus, uint8_t slot,
     if (offset < 256 || !g_ecam_active) {
         return pci_port_read(bus, slot, function, (uint8_t)offset);
     }
-    return pci_ecam_read(bus, slot, function, offset);
+        return pci_ecam_read(bus, slot, function, (uint16_t)offset);
 }
 
 void pci_config_write(uint8_t bus, uint8_t slot, uint8_t function,
@@ -453,4 +455,82 @@ const char* pci_class_name(uint8_t class_code, uint8_t subclass) {
     if (class_code == 0x06) return "Bridge";
     if (class_code == 0x0C && subclass == 0x03) return "USB Controller";
     return "Other";
+}
+
+/* ------------------------------------------------------------------ */
+/* PCIe MSI / MSI-X support (Phase 6, for future Wi-Fi 6/7 adapters)  */
+/* ------------------------------------------------------------------ */
+static uint32_t pci_msi_address(void) {
+    uint32_t dest = lapic_get_id() & 0xFFu;
+    return 0xFEE00000u | (dest << 12);
+}
+
+int pci_msi_enable(const pci_device_t* dev, uint8_t vector) {
+    if (!dev) return -1;
+    uint8_t cap = pci_find_capability(dev, 0x05);
+    if (!cap) return -1;
+    uint16_t ctrl = pci_read16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2));
+    int is64 = (ctrl & (1u << 7)) != 0;
+    uint32_t addr = pci_msi_address();
+    pci_write32(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 4), addr);
+    uint16_t data_off = (uint16_t)(cap + (is64 ? 12 : 8));
+    if (is64) {
+        pci_write32(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 8), 0);
+    }
+    pci_write16(dev->bus, dev->slot, dev->function, data_off, (uint16_t)vector);
+    ctrl &= ~(0x7u << 1);
+    ctrl |= 1u; /* MSI Enable, single vector */
+    if (ctrl & (1u << 8)) ctrl &= ~(1u << 8); /* disable per-vector masking */
+    pci_write16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2), ctrl);
+    return 0;
+}
+
+int pci_msi_disable(const pci_device_t* dev) {
+    if (!dev) return -1;
+    uint8_t cap = pci_find_capability(dev, 0x05);
+    if (!cap) return -1;
+    uint16_t ctrl = pci_read16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2));
+    ctrl &= (uint16_t)~1u;
+    pci_write16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2), ctrl);
+    return 0;
+}
+
+int pci_msix_enable(const pci_device_t* dev, uint16_t entries, uint8_t vector_base) {
+    if (!dev) return -1;
+    uint8_t cap = pci_find_capability(dev, 0x11);
+    if (!cap) return -1;
+    uint16_t ctrl = pci_read16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2));
+    uint16_t table_size = (uint16_t)((ctrl & 0x7FFu) + 1u);
+    if (entries == 0 || entries > table_size) entries = table_size;
+    if (entries > 16) entries = 16;
+    uint32_t table = pci_read32(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 4));
+    uint8_t bir = (uint8_t)(table & 0x7u);
+    uint32_t offset = table & ~0x7u;
+    if (bir >= PCI_BAR_COUNT || !dev->bar[bir].valid) return -1;
+    uint64_t table_phys = dev->bar[bir].address + offset;
+    volatile uint8_t* base = (volatile uint8_t*)mmio_map_phys(table_phys, (size_t)entries * 16u);
+    if (!base) return -1;
+    uint32_t addr = pci_msi_address();
+    for (uint16_t i = 0; i < entries; ++i) {
+        volatile uint32_t* entry = (volatile uint32_t*)(base + (size_t)i * 16u);
+        entry[0] = addr;
+        entry[1] = 0;
+        entry[2] = (uint32_t)(vector_base + i);
+        entry[3] = 0; /* unmasked */
+    }
+    ctrl &= (uint16_t)~(1u << 14);
+    ctrl |= (uint16_t)(1u << 15);
+    pci_write16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2), ctrl);
+    return (int)entries;
+}
+
+int pci_msix_disable(const pci_device_t* dev) {
+    if (!dev) return -1;
+    uint8_t cap = pci_find_capability(dev, 0x11);
+    if (!cap) return -1;
+    uint16_t ctrl = pci_read16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2));
+    ctrl &= (uint16_t)~(1u << 15);
+    ctrl |= (uint16_t)(1u << 14);
+    pci_write16(dev->bus, dev->slot, dev->function, (uint16_t)(cap + 2), ctrl);
+    return 0;
 }

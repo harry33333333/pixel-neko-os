@@ -32,6 +32,7 @@ int  wm_pxe_win_get_surface(struct process* proc, int win_id, pxe_win_surface_t*
 int  wm_pxe_win_swap_buffer(struct process* proc, int win_id, pxe_win_surface_t* out_surf);
 int  wm_pxe_win_present(uint32_t owner_pid, int win_id, int rx, int ry, int rw, int rh);
 int  wm_pxe_win_poll_event(uint32_t owner_pid, int win_id, pxe_event_t* out_ev);
+int  wm_pxe_win_set_state(uint32_t owner_pid, int win_id, int state);
 int  wm_pxe_count_windows_for_pid(uint32_t pid);
 int  wm_pxe_focus_pid(uint32_t pid, const char* activate_arg);
 void wm_notify_banner(const char* msg);

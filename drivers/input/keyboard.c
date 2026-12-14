@@ -179,6 +179,12 @@ void keyboard_handle_byte(uint8_t scancode) {
             case 0x3F:
                 translated = INPUT_CODE_F5;
                 break;
+            case 0x44:
+                translated = INPUT_CODE_F10;
+                break;
+            case 0x57:
+                translated = INPUT_CODE_F11;
+                break;
             default:
                 translated = translate(code);
                 break;

@@ -68,6 +68,22 @@ extern void irq20(void);
 extern void irq21(void);
 extern void irq22(void);
 extern void irq23(void);
+extern void irq24(void);
+extern void irq25(void);
+extern void irq26(void);
+extern void irq27(void);
+extern void irq28(void);
+extern void irq29(void);
+extern void irq30(void);
+extern void irq31(void);
+extern void irq32(void);
+extern void irq33(void);
+extern void irq34(void);
+extern void irq35(void);
+extern void irq36(void);
+extern void irq37(void);
+extern void irq38(void);
+extern void irq39(void);
 extern void isr_kernel_yield(void);
 extern void isr_spurious(void);
 extern void isr_ipi_resched(void);
@@ -90,6 +106,9 @@ typedef struct {
 } pci_irq_slot_t;
 
 static pci_irq_slot_t g_pci_irq_slots[PCI_IRQ_NUM_LINES][PCI_IRQ_MAX_SLOTS];
+#define MSI_VECTOR_BASE 0x90u
+#define MSI_VECTOR_COUNT 16u
+static pci_irq_slot_t g_msi_slots[MSI_VECTOR_COUNT];
 
 // Forward declaration of LAPIC EOI & IOAPIC PCI enable
 extern void lapic_eoi(void);
@@ -186,6 +205,21 @@ int irq_register_pci_gsi(uint8_t gsi, uint16_t flags, pci_irq_handler_t handler,
     return 0;
 }
 
+int irq_register_msi_vector(uint8_t vector, pci_irq_handler_t handler, void* ctx) {
+    if (vector < MSI_VECTOR_BASE || vector >= MSI_VECTOR_BASE + MSI_VECTOR_COUNT ||
+        !handler) return -1;
+    pci_irq_slot_t* slot = &g_msi_slots[vector - MSI_VECTOR_BASE];
+    slot->handler = handler;
+    slot->ctx = ctx;
+    return 0;
+}
+
+void irq_unregister_msi_vector(uint8_t vector) {
+    if (vector < MSI_VECTOR_BASE || vector >= MSI_VECTOR_BASE + MSI_VECTOR_COUNT) return;
+    g_msi_slots[vector - MSI_VECTOR_BASE].handler = NULL;
+    g_msi_slots[vector - MSI_VECTOR_BASE].ctx = NULL;
+}
+
 // C-level exception dispatcher called from common_isr_stub
 trap_frame_t* c_exception_handler(trap_frame_t* frame) {
     const char* name = "Unknown Exception";
@@ -267,6 +301,11 @@ trap_frame_t* c_irq_handler(trap_frame_t* frame) {
             }
         }
     }
+    if (frame->int_no >= MSI_VECTOR_BASE &&
+        frame->int_no < MSI_VECTOR_BASE + MSI_VECTOR_COUNT) {
+        pci_irq_slot_t* slot = &g_msi_slots[frame->int_no - MSI_VECTOR_BASE];
+        if (slot->handler) slot->handler(slot->ctx);
+    }
 
     // Acknowledge before a possible address-space/context switch.
     lapic_eoi();
@@ -341,6 +380,24 @@ void idt_init(void) {
     idt_set_gate(53, (uint64_t)irq21, GDT_KERNEL_CODE_SEL, 0x8E, 0);
     idt_set_gate(54, (uint64_t)irq22, GDT_KERNEL_CODE_SEL, 0x8E, 0);
     idt_set_gate(55, (uint64_t)irq23, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+
+    // MSI / MSI-X dynamic device vectors (0x90..0x9F)
+    idt_set_gate(0x90, (uint64_t)irq24, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x91, (uint64_t)irq25, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x92, (uint64_t)irq26, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x93, (uint64_t)irq27, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x94, (uint64_t)irq28, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x95, (uint64_t)irq29, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x96, (uint64_t)irq30, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x97, (uint64_t)irq31, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x98, (uint64_t)irq32, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x99, (uint64_t)irq33, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9A, (uint64_t)irq34, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9B, (uint64_t)irq35, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9C, (uint64_t)irq36, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9D, (uint64_t)irq37, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9E, (uint64_t)irq38, GDT_KERNEL_CODE_SEL, 0x8E, 0);
+    idt_set_gate(0x9F, (uint64_t)irq39, GDT_KERNEL_CODE_SEL, 0x8E, 0);
 
     // Kernel thread cooperative reschedule gate (DPL 0 only)
     idt_set_gate(0x81, (uint64_t)isr_kernel_yield, GDT_KERNEL_CODE_SEL, 0x8E, 0);

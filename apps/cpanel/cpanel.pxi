@@ -5,13 +5,13 @@ author         = "Pixel Neko OS"
 version        = "1.1.0"
 ring           = 3
 subsystem      = GUI
-flags          = SINGLE_INST | SYS_SETTINGS
+flags          = SINGLE_INST | RESIZABLE | SYS_SETTINGS
 stack_size     = 64K
-heap_init_size = 64K
-def_w          = 360
-def_h          = 304
-min_w          = 360
-min_h          = 304
+heap_init_size = 512K
+def_w          = 480
+def_h          = 420
+min_w          = 420
+min_h          = 320
 
 [icon]
 row00 = fffffffffffffff0
@@ -30,4 +30,3 @@ row12 = f88ffffffffff880
 row13 = f888888888888880
 row14 = f888888888888880
 row15 = f000000000000000
-
