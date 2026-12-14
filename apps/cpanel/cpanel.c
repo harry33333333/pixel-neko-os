@@ -589,10 +589,10 @@ int main(int argc, char** argv) {
     desc.y = -1;
     desc.w = 480;
     desc.h = 420;
-    desc.min_w = 420;
-    desc.min_h = 320;
+    desc.min_w = 480;
+    desc.min_h = 420;
     desc.format = PXE_CANVAS_PAL8;
-    desc.flags = PXE_WIN_RESIZABLE | PXE_WIN_ALLOW_FULLSCREEN | PXE_WIN_CENTERED;
+    desc.flags = PXE_WIN_CENTERED | PXE_WIN_NO_MAXIMIZE;
     strcpy(desc.title, app.zh ? "控制面板" : "Control Panel");
 
     app.win_id = pxe_win_create(&desc, &app.surf);

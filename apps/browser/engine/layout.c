@@ -183,12 +183,20 @@ static float pref_text_width(const char* text, bstyle_t* st) {
     int bold = st->font_weight >= 600;
     float w = 0.0f;
     size_t len = strlen(text), i = 0;
+    int collapse = (st->white_space == BWS_NORMAL || st->white_space == BWS_NOWRAP);
+    int prev_space = 0;
     while (i < len) {
         uint32_t cp;
         int n = butf8_decode(text + i, len - i, &cp);
         if (n <= 0) break;
         i += (size_t)n;
+        if (collapse && (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f')) {
+            if (!prev_space) w += bfont_char_width(' ', px, bold);
+            prev_space = 1;
+            continue;
+        }
         if (cp == '\n' || cp == '\r') { w += bfont_char_width(' ', px, bold); continue; }
+        prev_space = 0;
         w += bfont_char_width(cp, px, bold);
     }
     return w;
@@ -414,7 +422,7 @@ static float pref_content_width(lctx_t* ctx, bnode_t* node, bstyle_t* st, float 
         if (!cs || cs->display == BDISPLAY_NONE) continue;
         if (cs->position == BPOS_ABSOLUTE || cs->position == BPOS_FIXED) continue;
         if (c->tag && strcmp(c->tag, "br") == 0) { if (run > best) best = run; run = 0.0f; continue; }
-        if (cs->display == BDISPLAY_INLINE) {
+        if (cs->display == BDISPLAY_INLINE || cs->display == BDISPLAY_INLINE_BLOCK) {
             if (c->tag && strcmp(c->tag, "br") == 0) { if (run > best) best = run; run = 0.0f; continue; }
             run += pref_outer_width(ctx, c, avail, depth + 1);
         } else {
@@ -1757,7 +1765,8 @@ static int layout_element(lctx_t* ctx, bnode_t* node, int parent_idx, float marg
         if (st->box_sizing == BBOX_BORDER) { border_w = spec; content_w = spec - padh - borderh; }
         else { content_w = spec; border_w = spec + padh + borderh; }
         if (content_w < 0) content_w = 0;
-        if ((auto_ml || auto_mr) && !(flags & LF_NO_AUTO_MARGIN) && !st->position) {
+        if ((auto_ml || auto_mr) && !(flags & LF_NO_AUTO_MARGIN) &&
+            st->position != BPOS_ABSOLUTE && st->position != BPOS_FIXED) {
             float rem = cb_w - border_w - (auto_ml ? 0.0f : ml) - (auto_mr ? 0.0f : mr);
             if (rem > 0.0f) {
                 if (auto_ml && auto_mr) {
@@ -1851,6 +1860,30 @@ static int layout_element(lctx_t* ctx, bnode_t* node, int parent_idx, float marg
         }
         content_h_def = def_bh >= 0 ? def_bh - padv - borderv : -1.0f;
         if (content_h_def < 0 && def_bh >= 0) content_h_def = 0;
+        /* Apply the box's own min/max-height before laying out children so
+         * percentage-height descendants resolve against the used height
+         * (e.g. a min-height'd container with height:30%). */
+        if (content_h_def >= 0) {
+            float min_ch = -1.0f, max_ch = -1.0f;
+            if (st->min_height.unit != BLEN_AUTO) {
+                float mh = resolve_len(st->min_height, cb_h, 0);
+                if (mh > 0) {
+                    if (st->box_sizing != BBOX_BORDER) mh += padv + borderv;
+                    min_ch = mh - padv - borderv;
+                    if (min_ch < 0) min_ch = 0;
+                }
+            }
+            if (st->max_height.unit != BLEN_AUTO) {
+                float mh = resolve_len(st->max_height, cb_h, 0);
+                if (mh >= 0) {
+                    if (st->box_sizing != BBOX_BORDER) mh += padv + borderv;
+                    max_ch = mh - padv - borderv;
+                    if (max_ch < 0) max_ch = 0;
+                }
+            }
+            if (min_ch >= 0 && content_h_def < min_ch) content_h_def = min_ch;
+            if (max_ch >= 0 && content_h_def > max_ch) content_h_def = max_ch;
+        }
         float used_content_h = 0.0f;
         if (st->display == BDISPLAY_FLEX) {
             float ret = flex_layout(ctx, idx, content_w, content_h_def);

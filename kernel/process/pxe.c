@@ -1309,6 +1309,11 @@ static int r0_api_rescan_pdevice_dir(void) {
     return pdv_autoload_boot_drivers(false, false);
 }
 
+static int r0_api_net_ctrl(pxe_net_ctrl_t* req) {
+    /* pxe_net_ctrl_t and neko_net_ctrl_t are layout-identical ABI mirrors. */
+    return net_ctrl_dispatch(process_current_pid(), (neko_net_ctrl_t*)req);
+}
+
 static int r0_api_enum_disks_and_parts(pxe_r0_part_info_t* out, int max_count) {
     if (!out || max_count <= 0) return -1;
     int count = 0;
@@ -1515,7 +1520,8 @@ static const pxe_ring0_api_t g_pxe_ring0_api = {
     .get_cjk_font         = r0_api_get_cjk_font,
     .get_cpu_stats        = r0_api_get_cpu_stats,
     .get_time_ns          = r0_api_get_time_ns,
-    .win_swap_buffer      = r0_api_win_swap_buffer
+    .win_swap_buffer      = r0_api_win_swap_buffer,
+    .net_ctrl             = r0_api_net_ctrl
 };
 
 /* =========================================================================
@@ -2273,4 +2279,3 @@ int pxe_ui_launch_from_path(const char* path, const char* arg1) {
     }
     return pid;
 }
-

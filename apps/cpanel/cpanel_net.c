@@ -519,21 +519,17 @@ static int net_ping_test(cpanel_net_t* n) {
         return 1;
     }
     n->bad_mask &= ~(1u << CPANEL_NET_F_PING);
-    pxe_net_ctrl_t req;
-    pxe_net_ctrl_init(&req, PXE_NET_CTRL_PING);
-    req.ip = ip;
-    int rc = pxe_net_ctrl(&req);
+    /* Use the same wait loop as the shell PING command; this path is proven
+     * to survive scheduler wakeups while the network worker is resolving ARP
+     * and delivering the ICMP reply. */
+    int rc = pxe_net_ping(ip, 2000);
     char ipstr[24];
     char msg[160];
     cpanel_format_ipv4(ip, ipstr, sizeof(ipstr));
     if (rc >= 0) {
-        if (req.result)
-            snprintf(msg, sizeof(msg),
-                     n->zh ? "Ping %s 成功，结果 %u。" : "Ping %s succeeded, result %u.",
-                     ipstr, (unsigned)req.result);
-        else
-            snprintf(msg, sizeof(msg),
-                     n->zh ? "Ping %s 成功。" : "Ping %s succeeded.", ipstr);
+        snprintf(msg, sizeof(msg),
+                 n->zh ? "Ping %s 成功，往返时间 %d ms。" : "Ping %s succeeded, RTT %d ms.",
+                 ipstr, rc);
         net_set_notice(n, 1, msg);
     } else {
         snprintf(msg, sizeof(msg),

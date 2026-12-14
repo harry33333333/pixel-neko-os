@@ -145,6 +145,75 @@ static const char* pdv_class_name(uint16_t cls) {
     }
 }
 
+static void fmt_ipv4(uint32_t ip, char* out, size_t cap) {
+    snprintf(out, cap, "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+             (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu));
+}
+
+/* Build the overview network text directly from the live NET_CTRL ABI.  The
+ * old implementation read a \PROC\net pseudo-file that is not provided by the
+ * VFS, so the overview could never see the NIC.  Returns 1 when the text
+ * changed. */
+static int refresh_net_info(sysinfo_app_t* s) {
+    char buf[512];
+    buf[0] = '\0';
+    pxe_net_iface_t chosen;
+    int have = 0;
+    pxe_net_ctrl_t req;
+    pxe_net_ctrl_init(&req, PXE_NET_CTRL_GET_COUNT);
+    uint32_t count = 0;
+    if (pxe_net_ctrl(&req) >= 0) count = req.count;
+    if (count > 16) count = 16;
+    for (uint32_t i = 0; i < count; ++i) {
+        pxe_net_iface_t iface;
+        memset(&iface, 0, sizeof(iface));
+        pxe_net_ctrl_init(&req, PXE_NET_CTRL_GET_IFACE);
+        req.index = i;
+        if (pxe_net_ctrl(&req) < 0) continue;
+        iface = req.info;
+        if (!iface.name[0] && req.iface[0]) {
+            strncpy(iface.name, req.iface, sizeof(iface.name) - 1);
+        }
+        if (!have) {
+            chosen = iface;
+            have = 1;
+        } else if ((iface.flags & PXE_NET_IFACE_DEFAULT) &&
+                   !(chosen.flags & PXE_NET_IFACE_DEFAULT)) {
+            chosen = iface;
+        } else if (iface.ip && !chosen.ip) {
+            chosen = iface;
+        }
+    }
+    if (have) {
+        char ip[24], mask[24], gw[24], dns[24], mac[24];
+        fmt_ipv4(chosen.ip, ip, sizeof(ip));
+        fmt_ipv4(chosen.netmask, mask, sizeof(mask));
+        fmt_ipv4(chosen.gateway, gw, sizeof(gw));
+        fmt_ipv4(chosen.dns1, dns, sizeof(dns));
+        snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 chosen.mac[0], chosen.mac[1], chosen.mac[2],
+                 chosen.mac[3], chosen.mac[4], chosen.mac[5]);
+        const char* drv = chosen.driver[0] ? chosen.driver :
+                          (chosen.name[0] ? chosen.name : "network");
+        char label[48];
+        if (chosen.name[0])
+            snprintf(label, sizeof(label), "%s (%s)", drv, chosen.name);
+        else
+            snprintf(label, sizeof(label), "%s", drv);
+        int up = (chosen.link_up || (chosen.flags & PXE_NET_IFACE_UP));
+        snprintf(buf, sizeof(buf),
+                 "Driver: %s\nLink: %s\nMAC: %s\nIPv4: %s\nNetmask: %s\nGateway: %s\nDNS: %s\n",
+                 label, up ? "UP" : "DOWN", mac, ip, mask, gw, dns);
+    }
+    if (strcmp(buf, s->net_text) != 0) {
+        strncpy(s->net_text, buf, sizeof(s->net_text) - 1);
+        s->net_text[sizeof(s->net_text) - 1] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
 static void refresh_all(sysinfo_app_t* s) {
     memset(&s->info, 0, sizeof(s->info));
     pxe_sys_get_basic_info(&s->info);
@@ -168,11 +237,7 @@ static void refresh_all(sysinfo_app_t* s) {
     s->pdv_count = (n > 0) ? n : 0;
     s->ime_phrases = pxe_get_ime_phrase_count();
 
-    memset(s->net_text, 0, sizeof(s->net_text));
-    n = pxe_read_file("\\PROC\\net", s->net_text, sizeof(s->net_text) - 1);
-    if (n > 0) {
-        s->net_text[n] = '\0';
-    }
+    (void)refresh_net_info(s);
 
     for (int t = 0; t < TAB_COUNT; t++) {
         int cnt = 0;
@@ -491,8 +556,11 @@ static void render_table(const pxe_win_surface_t* surf, const sysinfo_app_t* s) 
                      tot, fre);
         } else if (s->tab == TAB_PDV) {
             const pxe_r0_pdv_info_t* d = &s->pdv[idx];
+            const char* fname = d->filename[0] ? d->filename : "-";
+            if (strcmp(fname, "(built-in)") == 0)
+                fname = s->zh ? "内建驱动" : "(built-in)";
             snprintf(line, sizeof(line), "%-13.13s %-17.17s %-7.7s %-7.7s %u/%u/%u",
-                     d->filename[0] ? d->filename : "-",
+                     fname,
                      d->driver_name[0] ? d->driver_name : "(unnamed)",
                      pdv_class_name(d->driver_class),
                      d->version_str[0] ? d->version_str : "-",
@@ -686,6 +754,7 @@ int main(int argc, char** argv) {
 
     int running = 1;
     int dirty = 1;
+    uint64_t last_net_poll = pxe_get_time_ns();
 
     while (running) {
         pxe_event_t ev;
@@ -902,6 +971,17 @@ int main(int argc, char** argv) {
             }
         }
         if (rc < 0) break;
+
+        if (running) {
+            uint64_t now = pxe_get_time_ns();
+            if (now - last_net_poll >= 500000000ULL) {
+                last_net_poll = now;
+                if (refresh_net_info(s)) {
+                    refresh_all(s);
+                    dirty = 1;
+                }
+            }
+        }
 
         if (dirty && running) {
             render_sysinfo(&surf, s);

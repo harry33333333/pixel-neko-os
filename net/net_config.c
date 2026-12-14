@@ -680,12 +680,20 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
             memset(&nr, 0, sizeof(nr));
             nr.operation = NEKO_NET_PING;
             nr.ip = req->ip;
-            nr.timeout_ms = 1500;
+            nr.timeout_ms = 2000;
             int h = net_begin(owner, &nr);
             if (h < 0) return h;
-            scheduler_block_current_ns(cpu_monotonic_ns() + 1600ULL * NET_MS);
             uint32_t val = 0;
-            int st = net_status(owner, (uint32_t)h, &val);
+            int st = 0;
+            uint64_t deadline = cpu_monotonic_ns() + 2500ULL * NET_MS;
+            while ((st = net_status(owner, (uint32_t)h, &val)) == 0 &&
+                   cpu_monotonic_ns() < deadline) {
+                /* Poll in short slices, matching the proven user-mode wait
+                 * loop (pxe_net_ping).  A single 1.6s block can be woken by
+                 * unrelated scheduler activity before the echo reply lands,
+                 * which made the control-panel test report ETIMEDOUT. */
+                scheduler_block_current_ns(cpu_monotonic_ns() + 10ULL * NET_MS);
+            }
             (void)net_close(owner, (uint32_t)h);
             req->result = val;
             if (st == 1) return 0;

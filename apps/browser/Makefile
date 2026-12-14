@@ -117,6 +117,7 @@ EXTRA_CFLAGS := -isystem compat -I. \
                 -I$(BROTLI_DIR)/c/include \
                 -Ithird_party/stb \
                 -DSTBI_NO_THREAD_LOCALS \
+                -DBENGINE_USE_STBTRUETYPE \
                 -DMBEDTLS_CONFIG_FILE='"browser_mbedtls_config.h"'
 
 # Vendored third-party code is compiled as-is; keep its warnings out of the

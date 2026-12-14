@@ -280,6 +280,22 @@ int pxe_win_swap_buffer(int win_id, pxe_win_surface_t* out_surface) {
         ? __pxe_r0_api->win_swap_buffer(win_id, out_surface) : -1;
 }
 
+void pxe_net_ctrl_init(pxe_net_ctrl_t* req, uint32_t cmd) {
+    if (!req) return;
+    memset(req, 0, sizeof(*req));
+    req->cmd = cmd;
+}
+
+int pxe_net_ctrl(pxe_net_ctrl_t* req) {
+    if (!req) return -1;
+    if (__pxe_r0_api &&
+        __pxe_r0_api->struct_size >= sizeof(pxe_ring0_api_t) &&
+        __pxe_r0_api->net_ctrl) {
+        return __pxe_r0_api->net_ctrl(req);
+    }
+    return -1;
+}
+
 int pxe_win_present(int win_id) {
     return (__pxe_r0_api && __pxe_r0_api->win_present)
         ? __pxe_r0_api->win_present(win_id, 0, 0, -1, -1) : -1;

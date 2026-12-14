@@ -24,6 +24,7 @@
 #define MAX_BOOKMARKS 32
 #define MAX_HISTORY   24
 #define MAX_DOWNLOADS 8
+#define BROWSER_SB_W  14
 
 #define COL_BG        0xF0F2F5u
 #define COL_TOOL      0xE4E9F0u
@@ -120,6 +121,9 @@ static char g_status_flash[200];
 static int g_status_flash_ms = 0;
 static uint64_t g_last_anim_ns = 0;
 static int g_pc_spin = 0;
+static int g_sb_dragging = 0;
+static int g_sb_drag_start_y = 0;
+static int g_sb_drag_start_scroll = 0;
 
 static const char* home_html =
     "<!doctype html><html><head><title>Neko Browse</title><style>"
@@ -148,6 +152,7 @@ static const char* home_html =
 static void tab_load(tab_t* tab, const char* address);
 static void tab_doc_changed(tab_t* tab);
 static void flash_status(const char* text);
+static void draw_page_scrollbar(tab_t* tab);
 
 /* ------------------------------------------------------------------ */
 /* Utility helpers                                                     */
@@ -320,7 +325,8 @@ static void tab_free_doc(tab_t* tab) {
 
 static void tab_doc_changed(tab_t* tab) {
     if (!tab->doc) return;
-    int vw = g_surf.width > 0 ? g_surf.width : 800;
+    int vw = (g_surf.width > BROWSER_SB_W ? g_surf.width - BROWSER_SB_W : g_surf.width);
+    if (vw <= 0) vw = 800;
     int vh = g_surf.height - TOP_H - STATUS_H;
     if (vh < 40) vh = 40;
     bengine_layout(tab->doc, vw, vh);
@@ -1019,14 +1025,17 @@ static void render(void) {
     pxe_fill_rect(&g_surf, 0, 0, g_surf.width, g_surf.height, COL_BG);
     int page_h = g_surf.height - TOP_H - STATUS_H;
     if (page_h < 1) page_h = 1;
+    int page_w = g_surf.width - BROWSER_SB_W;
+    if (page_w < 1) page_w = 1;
     tab_t* tab = &g_tabs[g_active];
     if (tab->doc) {
         uint32_t* pixels = (uint32_t*)g_surf.pixels + (size_t)TOP_H * (size_t)g_surf.stride;
-        bengine_render(tab->doc, pixels, g_surf.stride, g_surf.width, page_h, tab->scroll_y);
+        bengine_render(tab->doc, pixels, g_surf.stride, page_w, page_h, tab->scroll_y);
     } else {
-        pxe_fill_rect(&g_surf, 0, TOP_H, g_surf.width, page_h, COL_WHITE);
+        pxe_fill_rect(&g_surf, 0, TOP_H, page_w, page_h, COL_WHITE);
         pxe_draw_text(&g_surf, 24, TOP_H + 24, tab->loading ? "Loading page..." : "No page loaded", COL_MUTED);
     }
+    draw_page_scrollbar(tab);
     draw_tabs();
     draw_nav();
     draw_status();
@@ -1094,6 +1103,47 @@ static void page_scroll_by(tab_t* tab, int delta) {
     if (tab->scroll_y < 0) tab->scroll_y = 0;
     if (tab->scroll_y > max_scroll) tab->scroll_y = max_scroll;
     g_dirty = 1;
+}
+
+static void scrollbar_thumb_geom(tab_t* tab, int* out_x, int* out_y, int* out_w,
+                                 int* out_h, int* out_view_h, int* out_max_scroll) {
+    int view_h = g_surf.height - TOP_H - STATUS_H;
+    if (view_h < 1) view_h = 1;
+    int content_h = (tab && tab->doc) ? bengine_content_height(tab->doc) : view_h;
+    int max_scroll = content_h - view_h;
+    if (max_scroll < 0) max_scroll = 0;
+    int thumb_h = view_h;
+    if (content_h > view_h && content_h > 0) {
+        thumb_h = (int)(((int64_t)view_h * (int64_t)view_h) / content_h);
+        if (thumb_h < 24) thumb_h = 24;
+        if (thumb_h > view_h) thumb_h = view_h;
+    }
+    int track_h = view_h - thumb_h;
+    int thumb_y = TOP_H;
+    if (max_scroll > 0 && track_h > 0) {
+        thumb_y = TOP_H + (int)(((int64_t)track_h * (int64_t)(tab ? tab->scroll_y : 0)) / max_scroll);
+    }
+    *out_x = g_surf.width - BROWSER_SB_W;
+    *out_y = thumb_y;
+    *out_w = BROWSER_SB_W;
+    *out_h = thumb_h;
+    *out_view_h = view_h;
+    *out_max_scroll = max_scroll;
+}
+
+static void draw_page_scrollbar(tab_t* tab) {
+    int page_w = g_surf.width - BROWSER_SB_W;
+    if (page_w < 1) return;
+    int page_h = g_surf.height - TOP_H - STATUS_H;
+    if (page_h < 1) return;
+    pxe_fill_rect(&g_surf, page_w, TOP_H, BROWSER_SB_W, page_h, COL_TOOL);
+    pxe_draw_vline(&g_surf, page_w, TOP_H, page_h, COL_BORDER);
+    int tx, ty, tw, th, vh, ms;
+    scrollbar_thumb_geom(tab, &tx, &ty, &tw, &th, &vh, &ms);
+    if (ms <= 0) return;
+    pxe_fill_rect(&g_surf, tx + 2, TOP_H + 1, tw - 4, page_h - 2, 0xD7DEE7u);
+    pxe_fill_rect(&g_surf, tx + 2, ty, tw - 4, th, 0x9AA8B8u);
+    pxe_draw_rect(&g_surf, tx + 2, ty, tw - 4, th, COL_MUTED);
 }
 
 static void page_find_eval(tab_t* tab) {
@@ -1256,7 +1306,25 @@ static void handle_event(const pxe_event_t* ev) {
             page_scroll_by(tab, delta);
             break;
         }
+        case PXE_EV_MOUSE_UP:
+            g_sb_dragging = 0;
+            break;
         case PXE_EV_MOUSE_MOVE:
+            if (g_sb_dragging && (ev->buttons & PXE_BTN_LEFT) && tab->doc) {
+                int tx, ty, tw, th, vh, ms;
+                scrollbar_thumb_geom(tab, &tx, &ty, &tw, &th, &vh, &ms);
+                int track = vh - th;
+                if (track < 1) track = 1;
+                int delta = ((ev->y - g_sb_drag_start_y) * ms) / track;
+                int ns = g_sb_drag_start_scroll + delta;
+                if (ns < 0) ns = 0;
+                if (ns > ms) ns = ms;
+                if (ns != tab->scroll_y) {
+                    tab->scroll_y = ns;
+                    g_dirty = 1;
+                }
+                break;
+            }
             if (!tab->doc || ev->y < TOP_H || ev->y >= g_surf.height - STATUS_H) {
                 if (g_hover_url[0]) { g_hover_url[0] = 0; g_dirty = 1; }
                 break;
@@ -1347,6 +1415,22 @@ static void handle_event(const pxe_event_t* ev) {
                 break;
             }
             if (y >= g_surf.height - STATUS_H) break;
+            if (x >= g_surf.width - BROWSER_SB_W) {
+                int tx, ty, tw, th, vh, ms;
+                scrollbar_thumb_geom(tab, &tx, &ty, &tw, &th, &vh, &ms);
+                if (ms > 0 && y >= TOP_H && y < g_surf.height - STATUS_H) {
+                    if (y >= ty && y < ty + th) {
+                        g_sb_dragging = 1;
+                        g_sb_drag_start_y = y;
+                        g_sb_drag_start_scroll = tab->scroll_y;
+                    } else if (y < ty) {
+                        page_scroll_by(tab, -(vh - 32));
+                    } else {
+                        page_scroll_by(tab, vh - 32);
+                    }
+                }
+                break;
+            }
             page_mouse_down(tab, x, y);
             break;
         }
@@ -1455,8 +1539,21 @@ static void downloads_tick(void) {
 }
 
 int main(int argc, char** argv) {
-    void* font = (void*)(uintptr_t)0x00006F0000000000ULL;
-    (void)bengine_set_cjk_font(font);
+    void* cjk_font = (void*)(uintptr_t)0x00006F0000000000ULL;
+    (void)bengine_set_cjk_font(cjk_font);
+    {
+        char font_path[260];
+        if (bsys_find_system_file("system\\fonts\\NotoSans-Regular.ttf",
+                                  font_path, sizeof(font_path))) {
+            void* font_data = NULL;
+            size_t font_len = 0;
+            if (bsys_read_file(font_path, &font_data, &font_len, 2u * 1024u * 1024u) == 0 &&
+                font_data) {
+                (void)bengine_set_font_data(font_data, font_len);
+                free(font_data);
+            }
+        }
+    }
     init_paths();
     bookmarks_load();
     for (int i = 0; i < MAX_DOWNLOADS; ++i) memset(&g_downloads[i], 0, sizeof(g_downloads[i]));

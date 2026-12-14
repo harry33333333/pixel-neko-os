@@ -2,13 +2,14 @@
 #define _PXE_RING0_H
 
 #include "abi.h"
+#include "sys.h"
 
 /*
  * Pixel Neko OS Ring 0 Privileged Application API (<pxe/ring0.h>)
  * Available ONLY to PXE_RING_0 executables (e.g. sysinfo.pxe, install.pxe, taskmgr.pxe).
  */
 
-#define PXE_R0_API_VERSION  0x0103u
+#define PXE_R0_API_VERSION  0x0104u
 
 /* Process states */
 #define PXE_PROC_READY      0u
@@ -217,6 +218,7 @@ typedef struct pxe_ring0_api {
                               pxe_r0_cpu_core_stat_t* out_cores, int max_cores);
     uint64_t (*get_time_ns)(void);
     int      (*win_swap_buffer)(int win_id, pxe_win_surface_t* out_surf);
+    int      (*net_ctrl)(pxe_net_ctrl_t* req);
 } pxe_ring0_api_t;
 
 /* Public Ring 0 C API Wrappers (implemented in libpxe_r0.a) */
@@ -242,4 +244,3 @@ int  pxe_r0_get_cpu_stats(pxe_r0_cpu_summary_t* out_summary,
                           pxe_r0_cpu_core_stat_t* out_cores, int max_cores);
 
 #endif /* _PXE_RING0_H */
-

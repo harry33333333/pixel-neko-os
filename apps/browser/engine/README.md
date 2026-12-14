@@ -99,7 +99,12 @@ bengine_free(doc);
 
 ### CJK font
 
-`bengine_set_cjk_font(table)` expects the NKFT header (magic `NKFT`, version 1:
+The Neko Browse application build enables `-DBENGINE_USE_STBTRUETYPE` and loads
+`system/fonts/NotoSans-Regular.ttf` (SIL OFL 1.1) at startup through
+`bengine_set_font_data()`; Latin/ASCII text then uses crisp TrueType
+rasterisation at the requested CSS pixel size, while CJK falls back to the
+shared bitmap table. If the TTF is unavailable the built-in 8x16 bitmap font is
+used. `bengine_set_cjk_font(table)` expects the NKFT header (magic `NKFT`, version 1:
 `glyph_count`, `cp_offset`, `g16_offset`, `g12_offset`, `total_size`) mapped by the
 kernel at `BENGINE_CJK_FONT_VA = 0x00006F0000000000` in Ring 3.  The engine uses
 the 16x16 glyph table and scales it to the requested font size.  Without it,

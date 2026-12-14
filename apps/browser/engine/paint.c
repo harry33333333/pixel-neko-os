@@ -479,16 +479,6 @@ static void paint_box(pctx_t* pc, int idx, int in_fixed) {
     int sh = (int)(box->h + 0.5f);
     int save_x0 = pc->clip_x0, save_y0 = pc->clip_y0, save_x1 = pc->clip_x1, save_y1 = pc->clip_y1;
 
-    if (box->overflow_hidden) {
-        int cx0 = sx + (int)(box->border[3] + 0.5f);
-        int cy0 = sy + (int)(box->border[0] + 0.5f);
-        int cx1 = sx + sw - (int)(box->border[1] + 0.5f);
-        int cy1 = sy + sh - (int)(box->border[2] + 0.5f);
-        if (cx0 > pc->clip_x0) pc->clip_x0 = cx0;
-        if (cy0 > pc->clip_y0) pc->clip_y0 = cy0;
-        if (cx1 < pc->clip_x1) pc->clip_x1 = cx1;
-        if (cy1 < pc->clip_y1) pc->clip_y1 = cy1;
-    }
     int radius = st->border_radius;
     if (sw > 0 && sh > 0) {
         int bl = (int)(box->border[3] + 0.5f), br = (int)(box->border[1] + 0.5f);
@@ -524,6 +514,18 @@ static void paint_box(pctx_t* pc, int idx, int in_fixed) {
             if (bb == 0) cb = 0;
             px_round_border(pc, sx, sy, sw, sh, radius, bl, bt, br, bb, cl, ct, cr, cb);
         }
+    }
+    /* overflow clips descendants/content, not the box's own background and
+     * border (which must remain visible for e.g. <input style="overflow:hidden">). */
+    if (box->overflow_hidden) {
+        int cx0 = sx + (int)(box->border[3] + 0.5f);
+        int cy0 = sy + (int)(box->border[0] + 0.5f);
+        int cx1 = sx + sw - (int)(box->border[1] + 0.5f);
+        int cy1 = sy + sh - (int)(box->border[2] + 0.5f);
+        if (cx0 > pc->clip_x0) pc->clip_x0 = cx0;
+        if (cy0 > pc->clip_y0) pc->clip_y0 = cy0;
+        if (cx1 < pc->clip_x1) pc->clip_x1 = cx1;
+        if (cy1 < pc->clip_y1) pc->clip_y1 = cy1;
     }
     if (box->is_control) paint_control(pc, box, sx, sy, sw, sh, dyf);
     /* image element */

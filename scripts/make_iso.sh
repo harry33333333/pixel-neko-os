@@ -138,6 +138,11 @@ if [ -f "system/CAROOTS.PEM" ]; then
     cp system/CAROOTS.PEM iso_root/system/CAROOTS.PEM
     cp system/CAROOTS.PEM iso_root/payload/system/CAROOTS.PEM
 fi
+if [ -d "system/fonts" ]; then
+    mkdir -p iso_root/system/fonts iso_root/payload/system/fonts
+    cp -r system/fonts/. iso_root/system/fonts/
+    cp -r system/fonts/. iso_root/payload/system/fonts/
+fi
 if [ -d "system/firmware" ]; then
     mkdir -p iso_root/system/firmware iso_root/payload/system/firmware
     cp -r system/firmware/. iso_root/system/firmware/
