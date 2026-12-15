@@ -82,7 +82,11 @@ EXE3="build/renderer_host/tab_thread_host_test.exe"
 [ -f "$EXE3" ] || EXE3="build/renderer_host/tab_thread_host_test"
 if [ -x "$EXE3" ]; then
   WINPAGE="$(cygpath -m "$ROOT/tests/browser/reduced/scroll_page.html" 2>/dev/null || echo "$ROOT/tests/browser/reduced/scroll_page.html")"
-  if "$EXE3" "file:///$WINPAGE" > "$OUT/tab_thread.log" 2>&1; then
+  case "$WINPAGE" in
+    /*) PAGE_URL="file://$WINPAGE" ;;
+    *)  PAGE_URL="file:///$WINPAGE" ;;
+  esac
+  if "$EXE3" "$PAGE_URL" > "$OUT/tab_thread.log" 2>&1; then
     echo "ok    tab_thread host smoke: $(grep TAB_THREAD_SMOKE "$OUT/tab_thread.log")" | tee -a "$LOG"
   else
     echo "FAIL  tab_thread host smoke (see $OUT/tab_thread.log)" | tee -a "$LOG"
