@@ -25,6 +25,11 @@ PYTHON3 ?= python3
 SDK_DIR  := $(or $(SDK_DIR),$(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST)))))
 MKPXE    ?= $(SDK_DIR)/tools/mkpxe.py
 
+# Keep the application image as the default goal even if an SDK helper rule
+# (for example an order-only dependency on a runtime archive) is declared
+# before the `all` target below.
+.DEFAULT_GOAL := all
+
 PXE_RING    ?= 3
 PXE_RUNTIME ?= classic
 APP_PXI     ?= $(APP_NAME).pxi
