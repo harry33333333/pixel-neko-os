@@ -5,10 +5,13 @@ SDK_DIR  ?= ../../sdk
 
 # The v3 browser is C++20 with LLVM libc++; build it with Clang/LLD even when
 # the surrounding kernel uses other defaults. Command-line/root overrides win.
-CC  ?= clang
-CXX ?= clang++
-LD  ?= ld.lld
-AR  ?= ar
+# Use makefile defaults rather than `?=` so a stray environment CC/LD cannot
+# silently compile the C++/libc++ engine with the host compiler or link with
+# GNU ld (which lacks --icf).  Explicit make command-line overrides still win.
+CC  := clang
+CXX := clang++
+LD  := ld.lld
+AR  := ar
 
 MBEDTLS_DIR := third_party/mbedtls
 MINIZ_DIR   := third_party/miniz
