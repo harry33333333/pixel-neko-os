@@ -263,6 +263,15 @@ static void tab_on_navigate(void *user, const neko_navigation *nav)
     pthread_mutex_unlock(&t->lock);
 }
 
+static char *tab_strdup(const char *s)
+{
+    if(!s) s = "";
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if(p) memcpy(p, s, n);
+    return p;
+}
+
 /* ---------------- optional neko_js bridge ---------------- */
 #ifdef NEKO_TAB_HAVE_JS
 
@@ -288,15 +297,6 @@ typedef struct tab_fetch_blob {
     char *status_text;
     neko_js_http_header_t header;
 } tab_fetch_blob;
-
-static char *tab_strdup(const char *s)
-{
-    if(!s) s = "";
-    size_t n = strlen(s) + 1;
-    char *p = (char *)malloc(n);
-    if(p) memcpy(p, s, n);
-    return p;
-}
 
 static void tab_js_fetch_free(void *user, void *handle)
 {

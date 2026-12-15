@@ -41,7 +41,12 @@ compile_lexbor() {
 }
 export -f compile_lexbor
 export CC LEX_CFLAGS FORCE
-find "$LEX/lexbor" -name '*.c' -print0 | xargs -0 -P "${JOBS:-24}" -I{} bash -c '
+# Windows port files are not buildable on Linux/macOS; only the POSIX memory
+# allocator port is needed (matching the renderer host build).
+{
+  find "$LEX/lexbor" -name '*.c' ! -path '*/ports/*' -print0
+  printf '%s\0' "$LEX/lexbor/ports/posix/lexbor/core/memory.c"
+} | xargs -0 -P "${JOBS:-24}" -I{} bash -c '
   src="$1"
   rel="${src#'"$LEX"'/lexbor/}"
   obj="'"$BUILD"'/lexbor/$(echo "$rel" | sed "s|/|__|g; s|\\.c$|\\.o|")"
