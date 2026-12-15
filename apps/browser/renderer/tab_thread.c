@@ -740,7 +740,13 @@ static void tab_render_frame(tab_thread_t *t)
 
 static void tab_load_url(tab_thread_t *t, const char *url, int push, int plain_text)
 {
+    char url_copy[TAB_URL_MAX];
     if(!t || !url || !*url) return;
+    /* The initial load passes t->current_url by pointer. Copy it first so the
+     * snprintf below never formats a buffer into itself (glibc/picolibc can
+     * return an empty result for overlapping source/destination). */
+    snprintf(url_copy, sizeof(url_copy), "%s", url);
+    url = url_copy;
     if(!t->r)
     {
         snprintf(t->current_url, sizeof(t->current_url), "%s", url);
