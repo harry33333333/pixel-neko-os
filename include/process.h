@@ -111,6 +111,8 @@ struct process {
     uint64_t heap_brk;
     uint64_t heap_limit;
     uint64_t next_shm_virt;
+    struct vm_region* vm_regions;
+    uint32_t vm_region_count;
 
     /* Ring 0 PXE Relocatable Slot & Segment Tracking */
     int32_t r0_slot;

@@ -848,3 +848,256 @@ void pxe_audio_stream_flush(void) {
 int pxe_audio_get_timing(pxe_audio_timing_t* out_timing) {
     return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_GET_TIMING, 0, 0, (long)out_timing);
 }
+
+/* =========================================================================
+ * Phase A2-A6: VM, poll-multi, waker, socket options, time, TLS, queries
+ * ========================================================================= */
+
+_Static_assert(sizeof(pxe_pollfd_t) == sizeof(neko_pollfd_t), "pollfd ABI");
+_Static_assert(sizeof(pxe_net_ctrl_t) == sizeof(neko_net_ctrl_t), "net ctrl ABI");
+_Static_assert(sizeof(pxe_time_status_t) == sizeof(neko_time_status_t), "time status ABI");
+_Static_assert(sizeof(pxe_meminfo_t) == sizeof(neko_meminfo_t), "meminfo ABI");
+_Static_assert(PXE_POLLIN == NEKO_POLLIN && PXE_POLLOUT == NEKO_POLLOUT &&
+               PXE_POLLERR == NEKO_POLLERR && PXE_POLLHUP == NEKO_POLLHUP &&
+               PXE_POLLNVAL == NEKO_POLLNVAL, "poll events ABI");
+
+int pxe_vm_map_ex(void* hint, size_t length, uint32_t prot, void** out_addr) {
+    if (!out_addr || length == 0) return -NEKO_EINVAL;
+    long rc = _pxe_syscall4(NEKO_SYSCALL_VM_MAP, (long)hint, (long)length,
+                            (long)prot, 0);
+    if (rc < 0) return (int)rc;
+    *out_addr = (void*)(uintptr_t)rc;
+    return 0;
+}
+
+void* pxe_vm_map(void* hint, size_t length, uint32_t prot) {
+    void* addr = (void*)0;
+    if (pxe_vm_map_ex(hint, length, prot, &addr) != 0) return (void*)0;
+    return addr;
+}
+
+int pxe_vm_unmap(void* addr, size_t length) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_VM_UNMAP, (long)addr, (long)length);
+}
+
+int pxe_vm_protect(void* addr, size_t length, uint32_t prot) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_VM_PROTECT, (long)addr, (long)length,
+                              (long)prot);
+}
+
+int pxe_sock_poll_multi_until(pxe_pollfd_t* fds, int nfds, uint64_t deadline_ns) {
+    if (!fds || nfds < 0 || nfds > (int)NEKO_SOCK_POLL_MAX) return -NEKO_EINVAL;
+    for (;;) {
+        for (int i = 0; i < nfds; ++i) fds[i].revents = 0;
+        int64_t raw_timeout = -1;
+        if (deadline_ns == UINT64_MAX) {
+            raw_timeout = 0;
+        } else if (deadline_ns != 0) {
+            uint64_t now = pxe_get_time_ns();
+            if (now >= deadline_ns) return 0;
+            uint64_t remain_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+            if (remain_ms > 50ULL) remain_ms = 50ULL;
+            if (remain_ms == 0) remain_ms = 1;
+            raw_timeout = (int64_t)remain_ms;
+        }
+        int rc = (int)_pxe_syscall4(NEKO_SYSCALL_SOCK_POLL_MULTI, (long)fds,
+                                    (long)nfds, (long)raw_timeout, 0);
+        if (rc < 0) return rc;
+        if (rc > 0) return rc;
+        if (deadline_ns == UINT64_MAX) return 0;
+        if (deadline_ns != 0 && pxe_get_time_ns() >= deadline_ns) return 0;
+    }
+}
+
+int pxe_sock_poll_multi(pxe_pollfd_t* fds, int nfds, int timeout_ms) {
+    if (nfds < 0 || nfds > (int)NEKO_SOCK_POLL_MAX) return -NEKO_EINVAL;
+    if (timeout_ms < 0) return pxe_sock_poll_multi_until(fds, nfds, 0);
+    if (timeout_ms == 0) return pxe_sock_poll_multi_until(fds, nfds, UINT64_MAX);
+    uint64_t deadline = pxe_get_time_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    return pxe_sock_poll_multi_until(fds, nfds, deadline);
+}
+
+int pxe_sock_setopt(int fd, int opt, int value) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_SOCK_OPT, (long)fd, (long)opt,
+                              (long)value, 1);
+}
+
+int pxe_sock_getopt(int fd, int opt) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_SOCK_OPT, (long)fd, (long)opt, 0, 0);
+}
+
+int pxe_sock_get_error(int fd, int* out_error) {
+    int rc = pxe_sock_getopt(fd, PXE_SO_ERROR);
+    if (rc == -NEKO_ENOENT) return -NEKO_ENOENT;
+    if (out_error) *out_error = rc;
+    return 0;
+}
+
+int pxe_sock_waker_open(uint32_t flags) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_WAKER, 0, (long)flags, 0);
+}
+
+int pxe_sock_waker_write(int handle, uint64_t value) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_WAKER, 1, (long)handle, (long)value);
+}
+
+int pxe_sock_waker_read(int handle, uint64_t* out_value) {
+    uint64_t value = 0;
+    long rc = _pxe_syscall3(NEKO_SYSCALL_SOCK_WAKER, 2, (long)handle,
+                            (long)&value);
+    if (rc == 0 && out_value) *out_value = value;
+    return (int)rc;
+}
+
+int pxe_sock_waker_close(int handle) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SOCK_WAKER, 3, (long)handle, 0);
+}
+
+int64_t pxe_get_unix_time_ms(void) {
+    return (int64_t)_pxe_syscall1(NEKO_SYSCALL_TIME, NEKO_TIME_GET_UNIX_MS);
+}
+
+int pxe_time_get_tz_offset_min(void) {
+    return (int)_pxe_syscall1(NEKO_SYSCALL_TIME, NEKO_TIME_GET_TZ_OFFSET);
+}
+
+int pxe_time_set_tz_offset_min(int minutes) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_TIME, NEKO_TIME_SET_TZ_OFFSET,
+                              (long)minutes);
+}
+
+int pxe_time_set_timezone(const char* name) {
+    if (!name || !name[0]) return -NEKO_EINVAL;
+    return (int)_pxe_syscall2(NEKO_SYSCALL_TIME, NEKO_TIME_SET_TZ_NAME,
+                              (long)name);
+}
+
+int pxe_time_get_timezone(char* buf, size_t cap) {
+    if (!buf || cap == 0) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_TIME, NEKO_TIME_GET_TZ_NAME,
+                              (long)buf, (long)cap);
+}
+
+int pxe_time_set_unix_ms(int64_t utc_ms) {
+    return (int)_pxe_syscall2(NEKO_SYSCALL_TIME, NEKO_TIME_SET_UNIX_MS,
+                              (long)utc_ms);
+}
+
+int pxe_time_get_status(pxe_time_status_t* out) {
+    if (!out) return -NEKO_EINVAL;
+    memset(out, 0, sizeof(*out));
+    return (int)_pxe_syscall3(NEKO_SYSCALL_TIME, NEKO_TIME_GET_STATUS,
+                              (long)out, 0);
+}
+
+int pxe_time_timezone_lookup(const char* name, int* out_offset_min) {
+    static const struct { const char* name; int offset; } zones[] = {
+        { "UTC", 0 }, { "GMT", 0 }, { "Asia/Shanghai", 480 },
+        { "Asia/Chongqing", 480 }, { "Asia/Hong_Kong", 480 },
+        { "Asia/Taipei", 480 }, { "Asia/Singapore", 480 },
+        { "Asia/Tokyo", 540 }, { "Asia/Seoul", 540 },
+        { "Asia/Kolkata", 330 }, { "Asia/Bangkok", 420 },
+        { "Asia/Dubai", 240 }, { "Europe/London", 0 },
+        { "Europe/Paris", 60 }, { "Europe/Berlin", 60 },
+        { "Europe/Madrid", 60 }, { "Europe/Moscow", 180 },
+        { "America/New_York", -300 }, { "America/Chicago", -360 },
+        { "America/Denver", -420 }, { "America/Los_Angeles", -480 },
+        { "America/Sao_Paulo", -180 }, { "Australia/Sydney", 600 },
+        { "Pacific/Auckland", 720 },
+    };
+    if (!name || !name[0]) return -NEKO_EINVAL;
+    for (size_t i = 0; i < sizeof(zones) / sizeof(zones[0]); ++i) {
+        if (strcmp(name, zones[i].name) == 0) {
+            if (out_offset_min) *out_offset_min = zones[i].offset;
+            return 0;
+        }
+    }
+    if ((name[0] == 'U' || name[0] == 'u') && (name[1] == 'T' || name[1] == 't') &&
+        (name[2] == 'C' || name[2] == 'c') && (name[3] == '+' || name[3] == '-')) {
+        int sign = name[3] == '-' ? -1 : 1;
+        int h = 0, m = 0, n = 0;
+        const char* p = name + 4;
+        while (*p >= '0' && *p <= '9') { h = h * 10 + (*p - '0'); p++; n++; }
+        if (*p == ':') {
+            p++;
+            while (*p >= '0' && *p <= '9') { m = m * 10 + (*p - '0'); p++; }
+        }
+        if (n >= 1 && n <= 2 && h <= 14 && m < 60) {
+            if (out_offset_min) *out_offset_min = sign * (h * 60 + m);
+            return 0;
+        }
+    }
+    return -NEKO_EINVAL;
+}
+
+int pxe_sys_query_meminfo(pxe_meminfo_t* out) {
+    if (!out) return -NEKO_EINVAL;
+    return (int)_pxe_syscall3(NEKO_SYSCALL_SYS_QUERY, NEKO_SYS_QUERY_MEMINFO,
+                              (long)out, (long)sizeof(*out));
+}
+
+int pxe_thread_set_tls(void* base) {
+    if ((uint64_t)(uintptr_t)base >= NEKO_USER_LIMIT) return -NEKO_EINVAL;
+    return (int)_pxe_syscall2(NEKO_SYSCALL_SET_FS_BASE, (long)base, 0);
+}
+
+void* pxe_thread_get_tls(void) {
+    long rc = _pxe_syscall2(NEKO_SYSCALL_SET_FS_BASE, 0, 1);
+    return (void*)(uintptr_t)rc;
+}
+
+static int runtime_parse_ipv4(const char* host, uint32_t* out_ip) {
+    if (!host) return 0;
+    uint32_t ip = 0;
+    unsigned octet = 0, seen = 0, parts = 0;
+    for (const char* p = host; *p; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            octet = octet * 10 + (unsigned)(*p - '0');
+            if (octet > 255) return 0;
+            seen = 1;
+        } else if (*p == '.') {
+            if (!seen) return 0;
+            ip = (ip << 8) | octet;
+            octet = 0; seen = 0; parts++;
+        } else {
+            return 0;
+        }
+    }
+    if (!seen || parts != 3) return 0;
+    ip = (ip << 8) | octet;
+    if (out_ip) *out_ip = ip;
+    return 1;
+}
+
+int pxe_net_resolve_all(const char* host, uint32_t* out_ips, int max_ips,
+                        int timeout_ms) {
+    if (!host || !host[0] || !out_ips || max_ips <= 0) return -NEKO_EINVAL;
+    if (max_ips > (int)PXE_NET_RESOLVE_MAX) max_ips = (int)PXE_NET_RESOLVE_MAX;
+    size_t hlen = strlen(host);
+    if (hlen == 0 || hlen >= 256) return -NEKO_EINVAL;
+    uint32_t literal = 0;
+    if (runtime_parse_ipv4(host, &literal) && literal != 0 && literal != 0xffffffffu) {
+        out_ips[0] = literal;
+        return 1;
+    }
+    if (timeout_ms <= 0) timeout_ms = 5000;
+    pxe_net_ctrl_t req;
+    memset(&req, 0, sizeof(req));
+    req.cmd = PXE_NET_CTRL_RESOLVE_ALL;
+    strncpy(req.host, host, sizeof(req.host) - 1);
+    uint64_t deadline = pxe_get_time_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    for (;;) {
+        int rc = pxe_net_ctrl(&req);
+        if (rc == 0) {
+            int n = (int)req.resolve_count;
+            if (n > max_ips) n = max_ips;
+            if (n <= 0) return -NEKO_ENOENT;
+            for (int i = 0; i < n; ++i) out_ips[i] = req.resolve_ip[i];
+            return n;
+        }
+        if (rc != -NEKO_EAGAIN) return rc;
+        uint64_t now = pxe_get_time_ns();
+        if (now >= deadline) return -NEKO_ETIMEDOUT;
+        pxe_sleep_ms(10);
+    }
+}

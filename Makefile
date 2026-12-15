@@ -6,8 +6,8 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 400
-PIXEL_NEKO_BUILD_SUFFIX ?= b
+PIXEL_NEKO_BUILD_NUMBER ?= 410
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
@@ -72,6 +72,9 @@ C_SRCS   = kernel/core/main.c \
            kernel/mm/vmm.c \
            kernel/mm/heap.c \
            kernel/mm/dma.c \
+           kernel/mm/vm.c \
+           kernel/time/time.c \
+           kernel/time/sntp.c \
            kernel/process/process.c \
            kernel/process/scheduler.c \
            kernel/process/elf.c \
@@ -111,6 +114,7 @@ C_SRCS   = kernel/core/main.c \
             net/udp.c \
             net/dhcp.c \
             net/dns.c \
+            net/dns_parse.c \
             net/tcp.c \
             net/socket.c \
             net/net_worker.c \
@@ -174,11 +178,16 @@ PXE_EXAMPLES = $(PXE_OUT_DIR)/hello.pxe
 PXE_SDK_STAMP = build/pxe_sdk.stamp
 PXE_SDK_DEPS = sdk/pxe_app.mk \
                include/neko_abi.h \
-               sdk/crt/crt0_r3.asm sdk/crt/crt0_r0.asm sdk/crt/pxe_pie.ld \
+               sdk/crt/crt0_r3.asm sdk/crt/crt0_r0.asm sdk/crt/crt0_r3_posix.asm \
+               sdk/crt/pxe_pie.ld \
                sdk/libpxe/runtime_r3.c sdk/libpxe/runtime_r0.c \
-               sdk/libpxe/thread.c \
+               sdk/libpxe/thread.c sdk/libpxe/pthread.c sdk/libpxe/bsdsock.c \
                sdk/libpxe/gfx.c sdk/libpxe/str.c \
-               $(wildcard sdk/include/pxe/*.h)
+               sdk/libc/build.sh sdk/libc/pxe/*.c sdk/libc/pxe/*.h \
+               sdk/libcxx/build.sh sdk/libcxx/include/__config_site \
+               sdk/libcxx/pxe/*.cpp \
+               sdk/libc/mimalloc/build.sh sdk/libc/mimalloc/pxe_mimalloc.c \
+               $(wildcard sdk/posix/include/*.h sdk/include/pxe/*.h)
 
 # Built-in Modular PXE Applications (*.pxe in APPS\)
 APPS_OUT_DIR = build/apps
@@ -241,6 +250,15 @@ endef
 $(foreach app,$(APPS_PXE_NAMES),$(eval $(call BUILD_BUILTIN_APP,$(app))))
 
 $(APPS_OUT_DIR)/vplayer.pxe: apps/vplayer/third_party/miniaac/maac.h drivers/audio/minimp3.h
+
+# Neko Browse v3 has its own engine subtrees; keep incremental root builds
+# honest when any browser source/SDK file changes.
+$(APPS_OUT_DIR)/browser.pxe: $(wildcard apps/browser/shell/* apps/browser/ui/*.[ch] \
+                             apps/browser/net/*.[ch] apps/browser/renderer/*.[ch] \
+                             apps/browser/renderer/*.cpp apps/browser/js/*.[ch] \
+                             apps/browser/js/*/*.[ch] apps/browser/js/runtime/*.[ch] \
+                             apps/browser/compat/*.[ch] apps/browser/third_party/*/LICENSE) \
+                             $(PXE_SDK_DEPS)
 
 $(GAMES_OUT_DIR)/puzzle.pxe: $(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
                              apps/puzzle/puzzle.c apps/puzzle/puzzle.pxi \
@@ -330,6 +348,9 @@ $(TARGET): $(OBJS) link64.ld
 
 iso: all
 	@bash scripts/make_iso.sh
+
+host-test:
+	@bash scripts/test_kernel_a2a6.sh
 
 clean:
 	rm -rf bin build iso_root $(OBJS) *.iso *.log boot/limine/limine sdk/lib sdk/crt/*.o

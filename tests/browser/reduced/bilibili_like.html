@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko 哔哩 — 精简版 Grid 信息流</title>
+<style>
+  :root { --brand: #fb7299; --ink: #18191c; --muted: #9499a0; --gap: 16px; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif; color: var(--ink); background: #f6f7f8; }
+  .topbar { position: sticky; top: 0; height: 56px; background: #ffffff; border-bottom: 1px solid #e3e5e7; z-index: 10; }
+  .topbar .inner { display: flex; align-items: center; height: 56px; padding: 0 24px; gap: 20px; }
+  .brand { color: var(--brand); font-size: 20px; font-weight: 700; }
+  .topbar a { color: var(--ink); font-size: 14px; }
+  .topbar a.active { color: var(--brand); font-weight: 700; }
+  .topbar .spacer { flex: 1; }
+  .topbar .search { width: 220px; height: 34px; border-radius: 17px; background: #f1f2f3; border: 0; padding: 0 14px;
+                    color: var(--muted); font-size: 13px; }
+  .banner { height: 96px; margin: 16px 24px 0 24px; border-radius: 12px;
+            background-image: linear-gradient(100deg, #fb7299 0%, #ff9db5 45%, #7bd3ff 100%); }
+  .section { padding: 18px 24px 28px 24px; }
+  .section h2 { margin: 0 0 14px 0; font-size: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--gap); }
+  .card { background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .cover { width: 100%; height: 112px; background-color: #dde3ea; background-size: cover; background-position: center; }
+  .c1 .cover { background-image: url("assets/cover.png"); }
+  .c2 .cover { background-image: url("assets/photo.webp"); }
+  .c3 .cover { background-image: url("assets/icon-ok.svg"); background-size: 64px 64px; background-repeat: no-repeat; background-position: center; }
+  .c4 .cover { background-image: url("assets/logo.png"); background-size: contain; background-repeat: no-repeat; background-position: center; background-color: #eef4ff; }
+  .card .body { padding: 10px 12px 12px 12px; }
+  .title { font-size: 14px; line-height: 20px; height: 40px; font-weight: 500; overflow: hidden;
+           display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; text-overflow: ellipsis; }
+  .meta { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .up { display: inline-block; padding: 1px 6px; border-radius: 4px; background: #fff0f4; color: var(--brand); }
+  .row { display: flex; gap: 18px; margin-top: 26px; }
+  .panel { flex: 1; padding: 14px 16px; border-radius: 10px; background: #ffffff; }
+  .panel h3 { margin: 0 0 10px 0; font-size: 15px; }
+  .panel p { margin: 6px 0; font-size: 13px; line-height: 20px; color: #555555; }
+  .inline-icons { color: #fb7299; width: 48px; height: 48px; }
+  .tag { display: inline-block; margin: 2px 6px 2px 0; padding: 2px 8px; border-radius: 10px; background: #f1f2f3;
+         font-size: 12px; color: #61666d; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="inner">
+      <span class="brand">Neko 哔哩</span>
+      <a class="active" href="/">首页</a><a href="/anime">番剧</a><a href="/live">直播</a><a href="/game">游戏中心</a><a href="/vip">会员购</a>
+      <span class="spacer"></span>
+      <input class="search" type="search" placeholder="搜索视频、UP主" value="">
+    </div>
+  </div>
+  <div class="banner"></div>
+  <div class="section">
+    <h2>推荐信息流</h2>
+    <div class="grid">
+      <div class="card c1">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">【精简复现页】这是一段比较长的视频标题，用来验证两行省略号与卡片在 Grid 信息流里的换行表现</div>
+          <div class="meta"><span class="up">NekoUP</span><span>12.3万播放</span><span>·</span><span>今天</span></div>
+        </div>
+      </div>
+      <div class="card c2">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">WebP 封面图懒加载与 CSS Grid 自适应列宽</div>
+          <div class="meta"><span class="up">渲染组</span><span>8.8万播放</span><span>·</span><span>昨天</span></div>
+        </div>
+      </div>
+      <div class="card c3">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">SVG 图标按 background-size 缩放并居中显示</div>
+          <div class="meta"><span class="up">图标组</span><span>4.1万播放</span><span>·</span><span>2天前</span></div>
+        </div>
+      </div>
+      <div class="card c4">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">多列卡片与 flex 布局：UP 主信息、播放量与发布时间</div>
+          <div class="meta"><span class="up">排版组</span><span>9.9万播放</span><span>·</span><span>3天前</span></div>
+        </div>
+      </div>
+      <div class="card c1">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">自定义属性 var() 与 calc() 布局的回归测试卡片</div>
+          <div class="meta"><span class="up">NekoUP</span><span>6.6万播放</span><span>·</span><span>本周</span></div>
+        </div>
+      </div>
+      <div class="card c2">
+        <div class="cover"></div>
+        <div class="body">
+          <div class="title">热门标签、圆角、阴影与内嵌 SVG currentColor</div>
+          <div class="meta"><span class="up">渲染组</span><span>3.2万播放</span><span>·</span><span>上周</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="panel">
+        <h3>视频信息（静态 SSR 部分）</h3>
+        <p>标题：Neko Browse v3 渲染器测试视频</p>
+        <p>UP 主：NekoUP · 播放：12.3 万 · 弹幕：321 · 发布时间：2026-12-15</p>
+        <p>简介：用于验证视频页标题、UP 信息、简介与标签的排版；视频播放不在本渲染器范围内。</p>
+        <div><span class="tag">浏览器</span><span class="tag">渲染</span><span class="tag">Lexbor</span><span class="tag">litehtml</span><span class="tag">plutovg</span></div>
+      </div>
+      <div class="panel">
+        <h3>内联 SVG &lt;use&gt; 雪碧图</h3>
+        <svg class="inline-icons" viewBox="0 0 48 48" fill="currentColor">
+          <symbol id="ico-star" viewBox="0 0 24 24"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.2 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8z"/></symbol>
+          <symbol id="ico-heart" viewBox="0 0 24 24"><path d="M12 21s-7.5-4.6-9.6-9.2C.8 8.2 3.1 4.5 6.8 4.5c2.1 0 3.7 1.1 5.2 2.9 1.5-1.8 3.1-2.9 5.2-2.9 3.7 0 6 3.7 4.4 7.3C19.5 16.4 12 21 12 21z"/></symbol>
+          <use href="#ico-star" x="0" y="0" width="24" height="24"/>
+          <use href="#ico-heart" x="24" y="0" width="24" height="24"/>
+        </svg>
+        <p>两个图标使用 currentColor 继承所在元素的文字颜色。</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -98,6 +98,12 @@ def parse_size(val: str) -> int:
     elif s.endswith("M"):
         mult = 1024 * 1024
         s = s[:-1].strip()
+    elif s.endswith("GB"):
+        mult = 1024 * 1024 * 1024
+        s = s[:-2].strip()
+    elif s.endswith("G"):
+        mult = 1024 * 1024 * 1024
+        s = s[:-1].strip()
     return int(s, 0) * mult
 
 
@@ -142,6 +148,7 @@ def parse_pxi(path: str):
         "flags": 0,
         "stack_size": 65536,
         "heap_init_size": 131072,
+        "heap_max": 1024 * 1024 * 1024,
         "def_w": 320,
         "def_h": 220,
         "min_w": 200,
@@ -199,6 +206,8 @@ def parse_pxi(path: str):
                     app["stack_size"] = parse_size(val)
                 elif key == "heap_init_size":
                     app["heap_init_size"] = parse_size(val)
+                elif key == "heap_max":
+                    app["heap_max"] = parse_size(val)
                 elif key == "def_w":
                     app["def_w"] = int(val, 0)
                 elif key == "def_h":
@@ -225,6 +234,10 @@ def parse_pxi(path: str):
         raise ValueError(f"{path}: Missing required [app] name")
     if not app["title"]:
         app["title"] = app["name"]
+    if app["heap_max"] < 1024 * 1024 or app["heap_max"] > 4 * 1024 * 1024 * 1024:
+        raise ValueError(f"{path}: heap_max must be between 1M and 4G")
+    if app["heap_init_size"] > app["heap_max"]:
+        raise ValueError(f"{path}: heap_init_size exceeds heap_max")
 
     if len(icon_rows) == 16:
         icon_bytes = encode_icon_rows([icon_rows[i] for i in range(16)])
@@ -373,6 +386,38 @@ def pack_fixed_str(text: str, length: int) -> bytes:
     return raw + b"\x00" * (length - len(raw))
 
 
+def pack_header(app: dict, elf_size: int, crc32_val: int) -> bytes:
+    """Pack the 128-byte PXE header. heap_max_size sits at offset 0x78
+    (the last 8 bytes of the historical 28-byte reserved area)."""
+    header = struct.pack(
+        "<4sHHBBHIIIIIIIHHHHI32s16s20sQ",
+        PXE_MAGIC,
+        PXE_ABI_VERSION_1_0,
+        PXE_ARCH_X86_64,
+        app["ring"],
+        SUBSYSTEM_MAP[app["subsystem"]],
+        app["flags"],
+        PXE_HEADER_SIZE,
+        PXE_RSRC_OFFSET,
+        PXE_RSRC_SIZE,
+        PXE_ELF_OFFSET,
+        elf_size,
+        app["stack_size"],
+        app["heap_init_size"],
+        app["def_w"],
+        app["def_h"],
+        app["min_w"],
+        app["min_h"],
+        crc32_val,
+        pack_fixed_str(app["name"], 32),
+        pack_fixed_str(app["version"], 16),
+        b"\x00" * 20,
+        app["heap_max"],
+    )
+    assert len(header) == PXE_HEADER_SIZE
+    return header
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build Pixel Neko OS *.pxe application image")
     parser.add_argument("--manifest", required=True, help="Input .pxi manifest file")
@@ -399,30 +444,8 @@ def main():
     pad_len = PXE_ELF_OFFSET - (PXE_HEADER_SIZE + PXE_RSRC_SIZE)
     assert pad_len >= 0
 
-    header_zero_crc = struct.pack(
-        "<4sHHBBHIIIIIIIHHHHI32s16s28s",
-        PXE_MAGIC,
-        PXE_ABI_VERSION_1_0,
-        PXE_ARCH_X86_64,
-        app["ring"],
-        SUBSYSTEM_MAP[app["subsystem"]],
-        app["flags"],
-        PXE_HEADER_SIZE,
-        PXE_RSRC_OFFSET,
-        PXE_RSRC_SIZE,
-        PXE_ELF_OFFSET,
-        len(elf_bytes),
-        app["stack_size"],
-        app["heap_init_size"],
-        app["def_w"],
-        app["def_h"],
-        app["min_w"],
-        app["min_h"],
-        0,  # checksum_crc32 placeholder at offset 0x30..0x33
-        pack_fixed_str(app["name"], 32),
-        pack_fixed_str(app["version"], 16),
-        b"\x00" * 28,
-    )
+    # checksum_crc32 placeholder at offset 0x30..0x33 is zero while hashing
+    header_zero_crc = pack_header(app, len(elf_bytes), 0)
     assert len(header_zero_crc) == PXE_HEADER_SIZE
 
     image_zero_crc = header_zero_crc + rsrc_blob + (b"\x00" * pad_len) + elf_bytes

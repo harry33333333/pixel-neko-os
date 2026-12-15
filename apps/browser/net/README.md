@@ -1,8 +1,69 @@
-# Neko Browse v2 networking layer
+# Neko Browse networking layer (v2 legacy transport + v3 services)
 
 Phase 5.1 runtime base: freestanding compat shim, TLS, HTTP/1.1 client, proxy
 support, CookieJar and streaming downloads. All code is C11, Ring 3 PXE only,
 no host libc, no GPL sources.
+
+## v3 additions (Phase B)
+
+- `bnet_platform.h` + `platform.c` — tiny portability layer (mutex/condvar,
+  UTC wall clock via `pxe_get_unix_time_ms()`, atomic file write, listdir,
+  Live CD read-only detection). Host tests replace it with
+  `tests/browser/support/bnet_host_test.c`.
+- `cookie.c` (rewritten) — RFC 6265bis CookieJar: registrable-domain hash
+  buckets, 4000/180/4096 limits with expired-then-LRU eviction, SameSite
+  Strict/Lax/None, `__Secure-`/`__Host-`, public-suffix protection via
+  `psl_min.c`, SameSite-aware header building for navigation/fetch/form POST,
+  optional third-party blocking, `document.cookie` getter/setter sharing the
+  jar lock, management/list/delete APIs, versioned TSV persistence at
+  `<drive>:\system\browser\cookies.txt` with atomic write, 2 s debounced
+  autosave (`bnet_cookies_autosave_tick`) and forced save/save-on-exit.
+- `psl_min.c` — original compact public-suffix table (no MPL PSL data).
+- `http_date.c` — HTTP-date parser/formatter shared by cookies and cache.
+- `url.c` — URL helpers moved out of `http.c` so they are host-testable.
+- `cache.c` — memory LRU (64 MiB) + disk cache (512 MiB,
+  `<drive>:\system\browser\cache\`), Cache-Control/Expires freshness,
+  stale-while-revalidate, ETag/Last-Modified validators with 304 metadata
+  refresh, in-flight request coalescing. Integrated in `bnet_fetch` (default,
+  `BNET_CACHE_MODE_RELOAD`, `BNET_CACHE_MODE_BYPASS`, `ONLY_IF_CACHED` for
+  back/forward). `Vary` is not implemented; bodies are cached decoded.
+- `storage.c` — localStorage per origin (5 MiB quota, versioned TSV files
+  `<drive>:\system\browser\storage\<hash>.ls`, atomic writes), per-tab
+  sessionStorage in memory, IndexedDB availability flag hook.
+- `policy.c` — origins/sites, Referrer-Policy (default
+  strict-origin-when-cross-origin), mixed-content policy, UA modes (default
+  Chromium-compatible Chrome/140 + NekoBrowse/3.0; pure NekoBrowse option),
+  Accept/Accept-Language headers, per-tab limiter/breaker.
+- `cors.c` — same-origin helpers, simple-request classification, preflight and
+  actual response validation; `bnet_fetch` checks cross-origin CORS responses
+  for `cors_mode=CORS`; `bnet_cors_preflight_fetch()` issues the OPTIONS hop.
+- `hsts.c` — dynamic HSTS store (built-in target-site list, atomic TSV
+  persistence `<drive>:\system\browser\hsts.txt`), used by `bnet_fetch` for
+  http->https upgrades before requests.
+- `transport.h` + `transport.c` — single-hop transport ops seam
+  (`bnet_transport_*`) for the curl multi backend, priority constants and
+  `bnet_prio_queue_*`. `http.c` dispatches every hop through the active
+  backend's `fetch` when it is not the built-in legacy one (and falls back to
+  legacy if no ops are registered). The legacy backend remains the default
+  (`BNET_BACKEND=legacy`); it speaks HTTP/1.1 only and does not advertise
+  ALPN `h2`. `net/transport_curl.c` (registered and selected by
+  `shell/browser_v3.c`) supplies curl multi + nghttp2 + ALPN h2.
+- `bnet_fetch` v3: buffered body cap 64 MiB (streaming still uncapped),
+  browser-level redirects up to 20, HSTS/mixed-content/CORS/cache/cookie
+  handling, `Accept` per resource type, `Referer`/`Origin`, extended HTTP
+  methods (HEAD/OPTIONS/PUT/DELETE/PATCH), optional per-tab limiter, and
+  CORS response-header outputs. Legacy v2 API symbols are preserved.
+
+Host unit tests: `make -C tests/browser run` (see `tests/browser/README.md`).
+
+**Legacy backend limitations:** synchronous per-request I/O (priority values
+are carried to the transport seam and ordered by the curl backend's priority
+queue, but not scheduled by the legacy backend), HTTP/1.1 only (no ALPN h2),
+no upload streaming. The curl backend decodes Content-Encoding itself, so the
+browser layer skips its legacy decoder for backend hops. Shared cache/CORS
+simplifications: no `Vary`-aware cache keys,
+`stale-while-revalidate`/`immutable` handling is simplified, and CORS preflight
+must be requested by the JS layer via `bnet_cors_preflight_fetch()`.
 
 ## Files
 

@@ -1,0 +1,54 @@
+# Pixel Neko OS — web-platform-tests subset (Phase H)
+#
+# WPT checkout pinned by scripts/wpt_run.py:
+#   https://github.com/web-platform-tests/wpt
+#   commit 494eb53f1674159fe70f23bd63d29d443feca0e4 (master, 2026-12-15)
+#
+# Format: one path glob per line, relative to the WPT checkout root.
+#   #  comment
+#   !  exclusion glob (applied after includes)
+# Patterns are expanded against the local checkout; no WPT files are ever
+# committed to this repository.  Fetch on demand with:
+#   python scripts/wpt_run.py --fetch
+#
+# The runner keeps only "pure testharness" HTML tests:
+#   * must reference resources/testharness.js;
+#   * must not be reftests (<link rel=match|mismatch> / *-ref.html);
+#   * must not use testdriver, testdriver-vendor, .sub/.https/.window
+#     wrappers, manual tests or crash tests.
+#
+# Selection follows next_browser_plan.md Phase H: dom/, html/syntax/parsing,
+# css/css-flexbox, css/css-grid, css/css-variables, css/css-values, cookies/.
+# With the pinned commit the resolver selects 830 pure testharness tests
+# (476 files are filtered out as reftests, crashtests, manual tests,
+# testdriver tests, server-side .sub/.https wrappers or non-testharness).
+
+# --- DOM (Lexbor parser -> DOM tree, JS DOM bindings) -----------------------
+dom/nodes/*.html
+dom/collections/*.html
+dom/events/*.html
+dom/traversal/*.html
+
+# --- HTML parsing (Lexbor) --------------------------------------------------
+html/syntax/parsing/*.html
+# Generated html5lib suite: dozens of very large documents; enable once the
+# host runner is fast enough (kept out of the baseline to keep CI quick).
+!html/syntax/parsing/html5lib_*.html
+
+# --- CSS flexbox ------------------------------------------------------------
+css/css-flexbox/getcomputedstyle/*.html
+css/css-flexbox/parsing/*.html
+
+# --- CSS grid ---------------------------------------------------------------
+css/css-grid/parsing/*.html
+
+# --- CSS variables / custom properties --------------------------------------
+css/css-variables/*.html
+
+# --- CSS values -------------------------------------------------------------
+css/css-values/*.html
+css/css-values/urls/*.html
+
+# --- Cookies (server-backed tests are filtered out; pure testharness only) --
+cookies/*.html
+cookies/attributes/*.html

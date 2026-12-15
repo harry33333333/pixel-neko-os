@@ -91,6 +91,27 @@
 #define NEKO_SYSCALL_NET_CTRL       91
 #define NEKO_SYSCALL_SOCK_SHUTDOWN  92
 
+/* Phase A2: anonymous private virtual memory (Ring 3). Args: hint, length, prot[, flags] */
+#define NEKO_SYSCALL_VM_MAP         93
+#define NEKO_SYSCALL_VM_UNMAP       94
+#define NEKO_SYSCALL_VM_PROTECT     95
+
+/* Phase A3: multi-fd poll, eventfd-like waker, socket options */
+#define NEKO_SYSCALL_SOCK_POLL_MULTI 96
+#define NEKO_SYSCALL_SOCK_WAKER     97
+
+/* Phase A4: corrected UTC time, timezone, SNTP status; NTP settings live in net.ini */
+#define NEKO_SYSCALL_TIME           98
+
+/* Phase A2: physical memory / system pressure queries */
+#define NEKO_SYSCALL_SYS_QUERY      99
+
+/* Phase A3: per-socket options (SO_RCVBUF, TCP_NODELAY, keepalive, ...) */
+#define NEKO_SYSCALL_SOCK_OPT       100
+
+/* Phase A1: set the current thread's FS/TLS base */
+#define NEKO_SYSCALL_SET_FS_BASE    101
+
 /* Window state ABI (Phase 1) */
 #define NEKO_SYSCALL_WIN_SET_STATE  28
 
@@ -134,6 +155,100 @@ typedef struct {
 #define NEKO_NET_CTRL_PING           17
 #define NEKO_NET_CTRL_WIFI_KNOWN     18
 #define NEKO_NET_CTRL_WIFI_SET_PRIORITY 19
+/* Phase A3/A4 additions (use the appended neko_net_ctrl_t fields below) */
+#define NEKO_NET_CTRL_RESOLVE_ALL    20
+#define NEKO_NET_CTRL_NTP_GET        21
+#define NEKO_NET_CTRL_NTP_SET        22
+
+#define NEKO_NET_RESOLVE_MAX         8
+#define NEKO_NTP_SERVER_MAX          192
+
+/* ===== Phase A2: virtual memory ABI ===== */
+#define NEKO_VM_PROT_NONE            0u
+#define NEKO_VM_PROT_READ            1u
+#define NEKO_VM_PROT_WRITE           2u
+#define NEKO_VM_PROT_EXEC            4u
+
+/* User VA reserved for VM_MAP allocations. Kept clear of the sbrk heap
+ * (heap_base + up to 4 GiB), shared surfaces (0x6000...) and stacks. */
+#define NEKO_VM_ARENA_BASE           0x0000001000000000ULL
+#define NEKO_VM_ARENA_END            0x0000400000000000ULL
+#define NEKO_VM_HEAP_MAX_DEFAULT     (1024ULL * 1024ULL * 1024ULL)
+#define NEKO_VM_HEAP_MAX_LIMIT       (4ULL * 1024ULL * 1024ULL * 1024ULL)
+
+/* ===== Phase A3: sockets ===== */
+#define NEKO_NET_SOCK_MAX            256
+#define NEKO_NET_SOCK_QUOTA          128
+#define NEKO_SOCK_POLL_MAX           256
+#define NEKO_WAKER_MAX               16
+#define NEKO_WAKER_HANDLE_BASE       0x400
+#define NEKO_WAKER_FLAG_NONBLOCK     1u
+
+/* Socket option ids (shared by NEKO_SYSCALL_SOCK_OPT and SDK wrappers). */
+#define NEKO_SO_RCVBUF               0x1001
+#define NEKO_SO_TCP_NODELAY          0x1002
+#define NEKO_SO_KEEPALIVE            0x1003
+#define NEKO_SO_KEEPALIVE_IDLE       0x1004
+#define NEKO_SO_CONNECT_TIMEOUT      0x1005
+#define NEKO_SO_REUSEADDR            0x1006
+#define NEKO_SO_ERROR                0x1007
+#define NEKO_SO_STATE                0x1008
+#define NEKO_SO_KEEPALIVE_INTVL      0x1009
+#define NEKO_SO_RCVBUF_MIN           4096u
+#define NEKO_SO_RCVBUF_MAX           (256u * 1024u)
+#define NEKO_SO_KEEPALIVE_IDLE_DEF   60u
+#define NEKO_SO_KEEPALIVE_INTVL_DEF  10u
+#define NEKO_SO_CONNECT_TIMEOUT_DEF  15000u
+
+/* Socket states returned by NEKO_SO_STATE (keep in sync with tcp_state_t). */
+#define NEKO_TCP_CLOSED              0
+#define NEKO_TCP_SYN_SENT            1
+#define NEKO_TCP_ESTABLISHED         2
+#define NEKO_TCP_FIN_WAIT_1          3
+#define NEKO_TCP_FIN_WAIT_2          4
+#define NEKO_TCP_CLOSE_WAIT          5
+#define NEKO_TCP_LAST_ACK            6
+#define NEKO_TCP_TIME_WAIT           7
+
+/* ===== Phase A4: time ===== */
+#define NEKO_TIME_GET_UNIX_MS        0  /* -> int64 UTC milliseconds */
+#define NEKO_TIME_GET_TZ_OFFSET      1  /* -> int32 minutes east of UTC */
+#define NEKO_TIME_SET_TZ_OFFSET      2  /* rsi = minutes (requires SYS_SETTINGS) */
+#define NEKO_TIME_GET_TZ_NAME        3  /* rsi = buf, rdx = cap -> length */
+#define NEKO_TIME_SET_TZ_NAME        4  /* rsi = name (requires SYS_SETTINGS) */
+#define NEKO_TIME_GET_STATUS         5  /* rsi = neko_time_status_t* */
+#define NEKO_TIME_SET_UNIX_MS        6  /* rsi = UTC ms (requires SYS_SETTINGS) */
+#define NEKO_TIME_DEFAULT_TZ_OFFSET  480
+#define NEKO_TIME_TZ_NAME_MAX        32
+
+typedef struct {
+    uint32_t size;                 /* sizeof(neko_time_status_t) */
+    uint32_t synced;               /* 1 after a successful SNTP sync */
+    int64_t  last_sync_unix_ms;    /* 0 = never */
+    int64_t  last_offset_ms;       /* delta applied at last sync */
+    int64_t  utc_now_ms;
+    int32_t  tz_offset_min;
+    char     tz_name[NEKO_TIME_TZ_NAME_MAX];
+    int32_t  sntp_enabled;
+    int32_t  sntp_interval_sec;
+    uint32_t sync_count;
+    uint32_t fail_count;
+    uint32_t next_sync_in_sec;
+    int32_t  reserved;
+    char     server[128];          /* server currently/last used */
+} neko_time_status_t;
+
+/* ===== Phase A2: system queries ===== */
+#define NEKO_SYS_QUERY_MEMINFO       1
+
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint64_t used_bytes;
+    uint64_t process_used_bytes;   /* current process mapped pages */
+    uint32_t page_size;
+    uint32_t reserved;
+} neko_meminfo_t;
 
 #define NEKO_NET_IFACE_TYPE_ETHERNET 1
 #define NEKO_NET_IFACE_TYPE_WIFI     2
@@ -208,6 +323,16 @@ typedef struct {
     char     proxy_pass[32];
     char     proxy_bypass[128];
     neko_net_iface_t info;
+    /* ---- Phase A3/A4 appended fields (kernel accepts legacy shorter size) ---- */
+    char     host[256];                  /* RESOLVE_ALL hostname input */
+    uint32_t resolve_count;              /* RESOLVE_ALL: # A records (0 = pending if rc==-EAGAIN) */
+    uint32_t resolve_ttl;                /* RESOLVE_ALL: minimum TTL seconds */
+    uint32_t resolve_ip[NEKO_NET_RESOLVE_MAX];
+    uint32_t ntp_enabled;                /* NTP_GET/SET */
+    uint32_t ntp_synced;                 /* NTP_GET */
+    uint32_t ntp_last_sync;              /* NTP_GET: unix seconds of last sync */
+    uint32_t ntp_interval_sec;           /* NTP_GET/SET: refresh interval (default 21600) */
+    char     ntp_servers[NEKO_NTP_SERVER_MAX]; /* NTP_GET/SET: comma-separated hosts */
 } neko_net_ctrl_t;
 #define NEKO_NET_PING               1
 #define NEKO_NET_DHCP               2
@@ -235,6 +360,7 @@ typedef struct {
 #define NEKO_ENOMEM                12
 #define NEKO_EFAULT                14
 #define NEKO_EINVAL                22
+#define NEKO_EMFILE                24
 #define NEKO_ENOSPC                28
 #define NEKO_EPIPE                 32
 #define NEKO_EAFNOSUPPORT          97
@@ -246,6 +372,7 @@ typedef struct {
 #define NEKO_EINPROGRESS           115
 
 #define NEKO_USER_LIMIT            0x0000800000000000ULL
+#define NEKO_CLIPBOARD_MAX         (64u * 1024u) /* including NUL terminator */
 #define NEKO_SHM_BASE              0x0000600000000000ULL
 #define NEKO_SHM_STRIDE            0x0000000004000000ULL /* 64 MB stride per mapped surface */
 #define NEKO_CJK_FONT_R3_VA        0x00006F0000000000ULL /* Shared read-only CJK bitmap font */

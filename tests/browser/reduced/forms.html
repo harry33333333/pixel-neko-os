@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko 表单控件自检</title>
+<style>
+  body { font-family: "Noto Sans SC", Arial, sans-serif; font-size: 14px; color: #222222; margin: 0; padding: 24px; background: #f7f8fa; }
+  .panel { width: 620px; margin: 0 auto; padding: 22px 24px; background: #ffffff; border-radius: 10px; border: 1px solid #e3e5e7; }
+  h1 { margin: 0 0 18px 0; font-size: 20px; }
+  .row { margin-bottom: 14px; }
+  label { display: inline-block; width: 92px; color: #555555; }
+  input[type=text], input[type=password], input[type=search], input[type=email] {
+    width: 300px; height: 34px; border: 1px solid #c8ccd4; border-radius: 6px; padding: 0 10px; color: #222222; font-size: 14px;
+  }
+  input.wide { width: 430px; }
+  textarea { width: 430px; height: 74px; border: 1px solid #c8ccd4; border-radius: 6px; padding: 8px 10px; color: #222222; font-size: 14px; }
+  select { width: 180px; height: 34px; border: 1px solid #c8ccd4; border-radius: 6px; padding: 0 8px; color: #222222; font-size: 14px; }
+  button, input[type=submit], input[type=button] {
+    height: 36px; padding: 0 18px; border: 0; border-radius: 6px; background: #2970ff; color: #ffffff; font-size: 14px; font-weight: 700;
+  }
+  input[disabled] { background: #f1f2f3; color: #a0a4ab; }
+  input[readonly] { background: #fbfbfc; color: #61666d; }
+  .checkline { margin-right: 18px; }
+  .hint { color: #9499a0; font-size: 12px; margin-left: 6px; }
+  .hidden-box { display: none; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h1>表单控件与属性</h1>
+    <form id="search-form" action="/search" method="get">
+      <div class="row"><label for="q">搜索词</label><input id="q" name="q" type="text" class="wide" placeholder="请输入搜索内容" value="Neko" autofocus maxlength="12"><span class="hint">autofocus / maxlength=12</span></div>
+      <div class="row"><label for="pwd">密码</label><input id="pwd" name="pwd" type="password" value="secret"><span class="hint">type=password</span></div>
+      <div class="row"><label>单行输入</label><input name="search" type="search" placeholder="search 类型"><input name="email" type="email" placeholder="email 类型"></div>
+      <div class="row"><label>多行文本</label><textarea name="comment" rows="3">第一行中文
+第二行 English</textarea></div>
+      <div class="row"><label>下拉选择</label>
+        <select name="city">
+          <option value="bj">北京</option>
+          <option value="sh" selected>上海</option>
+          <option value="gz">广州</option>
+          <option value="sz">深圳</option>
+        </select>
+        <span class="hint">selected=上海</span>
+      </div>
+      <div class="row"><label>复选/单选</label>
+        <label class="checkline"><input type="checkbox" name="cb1" checked> 已勾选</label>
+        <label class="checkline"><input type="checkbox" name="cb2"> 未勾选</label>
+        <label class="checkline"><input type="radio" name="r" checked> 选项A</label>
+        <label class="checkline"><input type="radio" name="r"> 选项B</label>
+      </div>
+      <div class="row"><label>按钮</label>
+        <button type="submit" name="go" value="1">提交表单</button>
+        <button type="button">普通按钮</button>
+        <input type="submit" value="input 提交">
+        <input type="reset" value="重置">
+      </div>
+      <div class="row"><label>禁用/只读</label>
+        <input type="text" disabled value="禁用输入框" placeholder="disabled">
+        <input type="text" readonly value="只读内容">
+      </div>
+      <div class="row"><label>列表选择</label>
+        <select name="multi" multiple size="3">
+          <option>第一项</option>
+          <option selected>第二项</option>
+          <option>第三项</option>
+        </select>
+        <span class="hint">multiple size=3</span>
+      </div>
+    </form>
+  </div>
+</body>
+</html>

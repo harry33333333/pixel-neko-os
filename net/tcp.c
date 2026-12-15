@@ -22,6 +22,7 @@ struct __attribute__((packed)) tcp_header {
 static inline int seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 static inline int seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
 static inline int seq_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+static inline int seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
 static uint16_t tcp_window_field(const net_socket_t* s) {
     size_t avail = s->rx_cap - s->rx_len;
@@ -135,6 +136,10 @@ void net_tcp_socket_init(net_socket_t* s) {
     s->close_requested = 0;
     s->timewait_until = 0;
     s->error = 0;
+    s->in_recovery = 0;
+    s->keepalive_probes = 0;
+    s->recover_seq = 0;
+    s->rtx_flag = 0;
 }
 
 void net_tcp_socket_release(net_socket_t* s) {
@@ -157,8 +162,15 @@ int net_tcp_connect_socket(net_socket_t* s) {
     s->wscale_ok = 0;
     s->rcv_wscale = 7;
     s->state = TCP_SYN_SENT;
-    s->rtx_at = cpu_monotonic_ns() + (uint64_t)s->rto * NET_MS;
+    uint64_t now = cpu_monotonic_ns();
+    s->rtx_at = now + (uint64_t)s->rto * NET_MS;
     s->rtx_count = 0;
+    s->connect_started_ns = now;
+    if (!s->connect_timeout_ms) s->connect_timeout_ms = NEKO_SO_CONNECT_TIMEOUT_DEF;
+    s->connect_deadline_ns = now + (uint64_t)s->connect_timeout_ms * NET_MS;
+    s->last_keepalive_ns = now;
+    s->keepalive_probes = 0;
+    s->in_recovery = 0;
     (void)tcp_send_raw(s, s->iss, TCP_SYN, NULL, 0);
     return 0;
 }
@@ -499,6 +511,9 @@ void net_tcp_input(netif_t* nif, uint32_t src, uint32_t dst,
             s->state = TCP_ESTABLISHED;
             s->rtx_at = 0;
             s->rtx_count = 0;
+            s->connect_deadline_ns = 0;
+            s->last_keepalive_ns = now;
+            s->keepalive_probes = 0;
             s->dupacks = 0;
             s->cwnd = (uint32_t)s->peer_mss * 2;
             s->ssthresh = 65535;
@@ -516,6 +531,8 @@ void net_tcp_input(netif_t* nif, uint32_t src, uint32_t dst,
     }
 
     s->last_rx_ns = now;
+    s->last_keepalive_ns = now;
+    s->keepalive_probes = 0;
     if (!(flags & TCP_ACK)) return;
     if (seq_gt(ack, s->snd_nxt)) {
         tcp_send_ack(s);
@@ -533,10 +550,26 @@ void net_tcp_input(netif_t* nif, uint32_t src, uint32_t dst,
         s->dupacks = 0;
         s->rtx_count = 0;
         s->rtx_at = 0;
-        if (data_acked > 0) {
+        int partial_ack = 0;
+        if (s->in_recovery) {
+            if (seq_ge(ack, s->recover_seq)) {
+                /* NewReno: full ACK of the recovery window ends fast recovery. */
+                s->in_recovery = 0;
+                s->cwnd = s->ssthresh;
+            } else {
+                partial_ack = 1;
+            }
+        }
+        if (data_acked > 0 && !partial_ack) {
             if (s->cwnd < s->ssthresh) s->cwnd += s->peer_mss;
             else s->cwnd += (uint32_t)s->peer_mss * s->peer_mss / (s->cwnd ? s->cwnd : 1);
             if (s->cwnd > 65535u * 4u) s->cwnd = 65535u * 4u;
+        } else if (data_acked > 0 && partial_ack) {
+            /* NewReno partial ACK: stay in fast recovery and retransmit the
+             * next unacknowledged segment without waiting for the RTO. */
+            s->cwnd = s->ssthresh + 3u * s->peer_mss;
+            s->rtx_count = 0;
+            tcp_retransmit(s, now);
         }
         if (s->fin_acked) {
             if (s->state == TCP_FIN_WAIT_1) s->state = TCP_FIN_WAIT_2;
@@ -553,14 +586,20 @@ void net_tcp_input(netif_t* nif, uint32_t src, uint32_t dst,
     } else if (ack == s->snd_una && plen == 0 && !(flags & (TCP_SYN | TCP_FIN))) {
         if (s->snd_nxt != s->snd_una) {
             s->dupacks++;
-            if (s->dupacks == 3) {
-                s->ssthresh = s->cwnd / 2;
-                if (s->ssthresh < (uint32_t)s->peer_mss * 2)
-                    s->ssthresh = (uint32_t)s->peer_mss * 2;
-                s->cwnd = s->ssthresh + 3u * s->peer_mss;
-                s->rtx_count++;
-                tcp_retransmit(s, now);
-            } else if (s->dupacks > 3) {
+            if (!s->in_recovery) {
+                if (s->dupacks == 3) {
+                    /* NewReno fast retransmit: remember recover_seq, cut
+                     * ssthresh, inflate cwnd and retransmit snd_una. */
+                    s->recover_seq = s->snd_nxt;
+                    s->ssthresh = s->cwnd / 2;
+                    if (s->ssthresh < (uint32_t)s->peer_mss * 2)
+                        s->ssthresh = (uint32_t)s->peer_mss * 2;
+                    s->cwnd = s->ssthresh + 3u * s->peer_mss;
+                    s->in_recovery = 1;
+                    s->rtx_count = 0;
+                    tcp_retransmit(s, now);
+                }
+            } else {
                 s->cwnd += s->peer_mss;
             }
         }
@@ -634,6 +673,14 @@ in_order:
 void net_tcp_tick_socket(net_socket_t* s, uint64_t now) {
     if (!s || s->type != NEKO_SOCK_STREAM || s->state == TCP_CLOSED) return;
     if (s->state == TCP_SYN_SENT) {
+        if (s->connect_deadline_ns && now >= s->connect_deadline_ns) {
+            s->error = -NEKO_ETIMEDOUT;
+            s->state = TCP_CLOSED;
+            s->rx_eof = 1;
+            s->rtx_at = 0;
+            g_net_generation++;
+            return;
+        }
         if (s->rtx_at && now >= s->rtx_at) {
             if (++s->rtx_count > 5) {
                 s->error = -NEKO_ETIMEDOUT;
@@ -658,6 +705,29 @@ void net_tcp_tick_socket(net_socket_t* s, uint64_t now) {
             g_net_generation++;
         }
         return;
+    }
+    /* Phase A3: TCP keepalive probes on idle established connections. */
+    if (s->keepalive &&
+        (s->state == TCP_ESTABLISHED || s->state == TCP_CLOSE_WAIT ||
+         s->state == TCP_FIN_WAIT_2)) {
+        uint64_t window_sec = s->keepalive_probes == 0
+            ? (uint64_t)(s->keepalive_idle_sec ? s->keepalive_idle_sec : NEKO_SO_KEEPALIVE_IDLE_DEF)
+            : (uint64_t)(s->keepalive_intvl_sec ? s->keepalive_intvl_sec : NEKO_SO_KEEPALIVE_INTVL_DEF);
+        if (s->last_keepalive_ns &&
+            now - s->last_keepalive_ns >= window_sec * NET_S) {
+            if (s->keepalive_probes >= 9) {
+                s->error = -NEKO_ETIMEDOUT;
+                s->state = TCP_CLOSED;
+                s->rx_eof = 1;
+                s->rtx_at = 0;
+                g_net_generation++;
+                return;
+            }
+            /* Send an empty ACK one sequence number behind snd_una (probe). */
+            (void)tcp_send_raw(s, s->snd_una - 1u, TCP_ACK, NULL, 0);
+            s->keepalive_probes++;
+            s->last_keepalive_ns = now;
+        }
     }
     if (s->fin_pending && !s->fin_sent) net_tcp_output(s);
     if (s->rtx_at && now >= s->rtx_at && s->snd_una != s->snd_nxt) {

@@ -1,0 +1,12 @@
+Pixel Neko OS SDK POSIX runtime
+--------------------------------
+picolibc 1.8.10 (newlib 4.3.0)  - sdk/libc/picolibc
+LLVM libc++/libc++abi/libunwind 19.1.7 - sdk/libcxx/llvm
+PXE POSIX glue, pthread, BSD sockets - sdk/libc/pxe, sdk/libpxe/{pthread,bsdsock}.c
+
+Phase A1  (v26A410a): picolibc + libc++ + pthread + bsdsock baseline.
+Phase A1.1: add compiler-rt/libgcc integer builtins subset
+            (sdk/libc/pxe/compiler_rt.c) to libpxec.a: __udivti3/__umodti3/
+            __divti3/__modti3/__divmodti4/__multi3, 128-bit shifts,
+            popcount/clz/ctz/parity/bswap/clrsb helpers (needed by Mbed TLS
+            bignum and other 128-bit arithmetic in browser v3).

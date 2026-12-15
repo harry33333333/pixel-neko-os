@@ -55,7 +55,9 @@ def run(iso, nic):
             ]
             with console.open("wb") as stderr, subprocess.Popen(args, stdout=stderr, stderr=stderr) as qemu:
                 try:
-                    deadline = time.monotonic() + 75
+                    # Neko Browse v3 starts QuickJS/renderer threads and parses
+                    # its embedded shims; allow extra headroom under TCG.
+                    deadline = time.monotonic() + 180
                     while qemu.poll() is None and time.monotonic() < deadline:
                         serial = logfile.read_bytes()
                         if (b"[BROWSE] HTTP HTML rendered" in serial and

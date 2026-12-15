@@ -5,9 +5,17 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #include <pxe/fs.h>
 #include <pxe/sys.h>
+
+/* Force picolibc's stdio globals archive member to be linked.  The only
+ * references to `stdout` are weak until something strongly references it;
+ * the PXE image loader (mkpxe) requires all symbols to be resolved. */
+FILE* bsys_stdio_anchor(void) {
+    return stdout;
+}
 
 int bsys_system_drive(void) {
     char drives[4];

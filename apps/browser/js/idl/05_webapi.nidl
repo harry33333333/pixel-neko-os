@@ -1,0 +1,261 @@
+// Neko NIDL - Browser Web APIs (Location/History/Navigator/fetch/XHR/...).
+
+interface Location {
+  attribute DOMString href;
+  readonly attribute DOMString origin;
+  attribute DOMString protocol;
+  attribute DOMString host;
+  attribute DOMString hostname;
+  attribute DOMString port;
+  attribute DOMString pathname;
+  attribute DOMString search;
+  attribute DOMString hash;
+  undefined assign(DOMString url);
+  undefined replace(DOMString url);
+  undefined reload();
+  DOMString toString();
+};
+
+interface History {
+  readonly attribute unsigned long length;
+  readonly attribute any state;
+  attribute DOMString scrollRestoration;
+  undefined pushState(any data, DOMString unused, optional DOMString? url = null);
+  undefined replaceState(any data, DOMString unused, optional DOMString? url = null);
+  undefined back();
+  undefined forward();
+  undefined go(optional long delta = 0);
+};
+
+interface Navigator {
+  readonly attribute DOMString userAgent;
+  readonly attribute DOMString appName;
+  readonly attribute DOMString appVersion;
+  readonly attribute DOMString platform;
+  readonly attribute DOMString product;
+  readonly attribute DOMString vendor;
+  readonly attribute DOMString language;
+  readonly attribute any languages;
+  readonly attribute boolean onLine;
+  readonly attribute boolean cookieEnabled;
+  readonly attribute unsigned long hardwareConcurrency;
+  readonly attribute long maxTouchPoints;
+  readonly attribute boolean webdriver;
+  readonly attribute DOMString? doNotTrack;
+  boolean sendBeacon(DOMString url, optional any data = null);
+};
+
+interface Screen {
+  readonly attribute unsigned long width;
+  readonly attribute unsigned long height;
+  readonly attribute unsigned long availWidth;
+  readonly attribute unsigned long availHeight;
+  readonly attribute unsigned long colorDepth;
+  readonly attribute unsigned long pixelDepth;
+};
+
+interface Storage {
+  readonly attribute unsigned long length;
+  DOMString? key(unsigned long index);
+  DOMString? getItem(DOMString key);
+  undefined setItem(DOMString key, DOMString value);
+  undefined removeItem(DOMString key);
+  undefined clear();
+};
+
+interface Console {
+  undefined log(any... args);
+  undefined info(any... args);
+  undefined warn(any... args);
+  undefined error(any... args);
+  undefined debug(any... args);
+  undefined trace(any... args);
+  undefined dir(any... args);
+  undefined dirxml(any... args);
+  undefined table(any... args);
+  undefined group(any... args);
+  undefined groupCollapsed(any... args);
+  undefined groupEnd();
+  undefined assert(any condition, optional any args = null);
+  undefined count(optional DOMString label = "default");
+  undefined countReset(optional DOMString label = "default");
+  undefined time(optional DOMString label = "default");
+  undefined timeEnd(optional DOMString label = "default");
+  undefined clear();
+};
+
+interface Performance {
+  readonly attribute double timeOrigin;
+  double now();
+  undefined mark(DOMString markName, optional any markOptions = {});
+  undefined measure(DOMString measureName, optional any startMark = null, optional any endMark = null);
+  any getEntries();
+  any getEntriesByName(DOMString name, optional DOMString type = "");
+  any getEntriesByType(DOMString type);
+  undefined clearMarks(optional DOMString markName = "");
+  undefined clearMeasures(optional DOMString measureName = "");
+};
+
+interface Crypto {
+  any getRandomValues(any array);
+  DOMString randomUUID();
+};
+
+interface URL {
+  constructor(DOMString url, optional DOMString base = "");
+  attribute DOMString href;
+  readonly attribute DOMString origin;
+  attribute DOMString protocol;
+  attribute DOMString username;
+  attribute DOMString password;
+  attribute DOMString host;
+  attribute DOMString hostname;
+  attribute DOMString port;
+  attribute DOMString pathname;
+  attribute DOMString search;
+  attribute DOMString hash;
+  readonly attribute URLSearchParams searchParams;
+  DOMString toString();
+  DOMString toJSON();
+};
+
+interface URLSearchParams {
+  constructor(optional any init = "");
+  readonly attribute unsigned long size;
+  undefined append(DOMString name, DOMString value);
+  undefined delete(DOMString name);
+  DOMString? get(DOMString name);
+  sequence<DOMString> getAll(DOMString name);
+  boolean has(DOMString name, optional DOMString value);
+  undefined set(DOMString name, DOMString value);
+  undefined sort();
+  undefined forEach(any callback, optional any thisArg = null);
+  DOMString toString();
+};
+
+interface TextEncoder {
+  constructor();
+  readonly attribute DOMString encoding;
+  any encode(optional DOMString input = "");
+  any encodeInto(DOMString source, any destination);
+};
+
+interface TextDecoder {
+  constructor(optional DOMString label = "utf-8", optional any options = {});
+  readonly attribute DOMString encoding;
+  readonly attribute boolean fatal;
+  readonly attribute boolean ignoreBOM;
+  DOMString decode(optional any input = null, optional any options = {});
+};
+
+interface Headers {
+  constructor(optional any init = null);
+  undefined append(DOMString name, DOMString value);
+  undefined delete(DOMString name);
+  DOMString? get(DOMString name);
+  boolean has(DOMString name);
+  undefined set(DOMString name, DOMString value);
+  undefined forEach(any callback, optional any thisArg = null);
+};
+
+interface Request {
+  constructor(any input, optional any init = {});
+  readonly attribute DOMString method;
+  readonly attribute DOMString url;
+  readonly attribute Headers headers;
+  readonly attribute DOMString destination;
+  readonly attribute DOMString credentials;
+  readonly attribute DOMString mode;
+  readonly attribute DOMString cache;
+  readonly attribute DOMString redirect;
+  readonly attribute DOMString referrer;
+  readonly attribute boolean keepalive;
+  readonly attribute AbortSignal? signal;
+  Request clone();
+};
+
+interface Response {
+  constructor(optional any body = null, optional any init = {});
+  readonly attribute DOMString type;
+  readonly attribute DOMString url;
+  readonly attribute boolean redirected;
+  readonly attribute unsigned short status;
+  readonly attribute boolean ok;
+  readonly attribute DOMString statusText;
+  readonly attribute Headers headers;
+  Response clone();
+  any text();
+  any json();
+  any arrayBuffer();
+};
+
+interface AbortSignal : EventTarget {
+  readonly attribute boolean aborted;
+  readonly attribute any reason;
+  undefined throwIfAborted();
+};
+
+interface AbortController {
+  constructor();
+  readonly attribute AbortSignal signal;
+  undefined abort(optional any reason = null);
+};
+
+interface XMLHttpRequest : EventTarget {
+  constructor();
+  const unsigned short UNSENT = 0;
+  const unsigned short OPENED = 1;
+  const unsigned short HEADERS_RECEIVED = 2;
+  const unsigned short LOADING = 3;
+  const unsigned short DONE = 4;
+  readonly attribute unsigned short readyState;
+  readonly attribute unsigned short status;
+  readonly attribute DOMString statusText;
+  readonly attribute DOMString responseURL;
+  readonly attribute DOMString responseText;
+  attribute DOMString responseType;
+  readonly attribute any response;
+  readonly attribute any responseXML;
+  attribute unsigned long timeout;
+  attribute boolean withCredentials;
+  attribute any onreadystatechange;
+  attribute any onload;
+  attribute any onerror;
+  attribute any onabort;
+  attribute any ontimeout;
+  attribute any onprogress;
+  attribute any onloadstart;
+  attribute any onloadend;
+  undefined open(DOMString method, DOMString url, optional boolean async = true, optional DOMString? user = null, optional DOMString? password = null);
+  undefined setRequestHeader(DOMString name, DOMString value);
+  undefined send(optional any body = null);
+  undefined abort();
+  DOMString? getResponseHeader(DOMString name);
+  DOMString getAllResponseHeaders();
+  undefined overrideMimeType(DOMString mime);
+};
+
+interface MutationObserver {
+  constructor(any callback);
+  undefined observe(Node target, optional any options = {});
+  undefined disconnect();
+  any takeRecords();
+};
+
+interface IntersectionObserver {
+  constructor(any callback, optional any options = {});
+  readonly attribute Element? root;
+  readonly attribute DOMString rootMargin;
+  readonly attribute any thresholds;
+  undefined observe(Element target);
+  undefined unobserve(Element target);
+  undefined disconnect();
+  any takeRecords();
+};
+
+interface ResizeObserver {
+  constructor(any callback);
+  undefined observe(Element target, optional any options = {});
+  undefined unobserve(Element target);
+  undefined disconnect();
+};

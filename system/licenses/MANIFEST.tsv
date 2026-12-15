@@ -1,0 +1,30 @@
+component	license_file	spdx	upstream	version	notes
+Mbed TLS	MbedTLS.txt	Apache-2.0	https://github.com/Mbed-TLS/mbedtls	v3.6.8 (82e6999)	Upstream offers a copyleft alternative; Pixel Neko OS selects Apache-2.0 only. The vendored LICENSE contains the Apache-2.0 text only. Used by libcurl and the browser TLS layer.
+Brotli	Brotli.txt	MIT	https://github.com/google/brotli	v1.2.1 (db24a98)	Decoder and common/include only; used for br decoding and WOFF2.
+miniz	miniz.txt	MIT	https://github.com/richgel999/miniz	3.1.2 (77d0dce)	Single-file miniz.c/miniz.h amalgamation.
+stb	stb.txt	MIT OR Unlicense	https://github.com/nothings/stb	master (2186693)	MIT / Unlicense dual license; stb_image.h and stb_truetype.h only.
+Lexbor	Lexbor.txt	Apache-2.0	https://github.com/lexbor/lexbor	v2.7.0 (de30a79)	DOM, HTML, CSS, URL and selector library.
+Lexbor	Lexbor-NOTICE.txt	Apache-2.0	https://github.com/lexbor/lexbor	v2.7.0 (de30a79)	Upstream NOTICE file.
+QuickJS-NG	QuickJS-NG.txt	MIT	https://github.com/quickjs-ng/quickjs	v0.18.0 (d7215b0)	JavaScript engine.
+litehtml	litehtml.txt	BSD-3-Clause	https://github.com/litehtml/litehtml	827f3b0799907ff2fbcf96b853a091e18e938313	Style/layout engine; local PXE/picolibc portability patches in src/.
+plutovg	plutovg.txt	MIT	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	2D vector renderer. Vendored source tree also carries FreeType-derived optional files under FTL; see THIRD_PARTY_LICENSES.md.
+plutovg	plutovg-FTL.TXT	FTL	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	FreeType License for the optional FreeType-derived files source/plutovg-ft-*.{c,h} and source/FTL.TXT. Permissive, non-copyleft exception approved by the lead on 2026-12-15; MIT remains the main plutovg license. See THIRD_PARTY_LICENSES.md.
+plutosvg	plutosvg.txt	MIT	https://github.com/sammycage/plutosvg	v0.0.8 (fd8a080)	SVG parser/renderer on top of plutovg.
+libwebp	libwebp.txt	BSD-3-Clause	https://github.com/webmproject/libwebp	v1.5.0 (a4d7a71)	Decoder subset (src/ only) for WebP images.
+libwebp	libwebp-PATENTS.txt	BSD-3-Clause	https://github.com/webmproject/libwebp	v1.5.0 (a4d7a71)	Additional patent grant referenced by libwebp COPYING; kept alongside the BSD-3-Clause license.
+woff2	woff2.txt	MIT	https://github.com/google/woff2	v1.0.3 (4edca8e)	Decoder subset only; uses Brotli.
+libunibreak	libunibreak.txt	Zlib	https://github.com/adah1972/libunibreak	libunibreak_6_1 (304585d)	UAX #14 line breaking and UAX #29 grapheme/word breaking.
+libcurl	libcurl.txt	curl	https://github.com/curl/curl	8.24.0 (release tarball sha256 879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4)	HTTP/1.1+HTTP/2 transfer layer. A few retained source files (inet_ntop.c, inet_pton.c, vssh.c) also carry ISC notices; see source headers.
+nghttp2	nghttp2.txt	MIT	https://github.com/nghttp2/nghttp2	v1.71.0 (release tarball sha256 0cdd35ecec77919b4b7b245f87fe8d2216e3d62da854eb0838c594ff058042fc)	HTTP/2 frame layer used by libcurl.
+picolibc	picolibc.txt	BSD-3-Clause	https://github.com/picolibc/picolibc	1.8.10	Upstream COPYING.picolibc (Debian copyright index) kept verbatim. Its copyleft stanzas describe upstream files that were removed from our vendored tree; see sdk/libc/README.md.
+picolibc	picolibc-COPYING.NEWLIB.txt	Multiple permissive (BSD-2-Clause AND BSD-3-Clause AND MIT AND ISC AND Zlib)	https://github.com/picolibc/picolibc	1.8.10	Per-file newlib license index kept verbatim; two copyleft stanzas are for Linux-only files that are not vendored.
+LLVM libc++	libcxx.txt	Apache-2.0 WITH LLVM-exception	https://github.com/llvm/llvm-project	llvmorg-19.1.7	C++ standard library. File also contains the legacy UIUC/MIT dual-license notice.
+LLVM libc++abi	LLVM-libcxxabi-LICENSE.txt	Apache-2.0 WITH LLVM-exception	https://github.com/llvm/llvm-project	llvmorg-19.1.7	C++ ABI library. File also contains the legacy UIUC/MIT dual-license notice.
+LLVM libunwind	LLVM-libunwind-LICENSE.txt	Apache-2.0 WITH LLVM-exception	https://github.com/llvm/llvm-project	llvmorg-19.1.7	Stack unwinder. File also contains the legacy UIUC/MIT dual-license notice.
+mimalloc	mimalloc.txt	MIT	https://github.com/microsoft/mimalloc	v3.7.2 (d152301e379fd5040408a9a1f60b4b0db9811ab4, 2026-11-30)	Browser-process allocator (MI_MALLOC_VERSION 30702), vendored at apps/browser/third_party/mimalloc. MIT license text matches upstream LICENSE byte-for-byte (sha256 82ade5d7…). Local PXE additions: src/prim/pxe/prim.c, small patches in src/prim/prim.c and src/prim/prim-tls.c; README.neko.md and neko-pxe.patch document/provide the local changes.
+fake-indexeddb	fake-indexeddb-LICENSE.txt	Apache-2.0	https://github.com/dumbmatter/fakeIndexedDB	6.2.9 (npm tarball shasum 137b8c54d76f61ecbc45d8703cbf0ffa753ab056)	Pure-JS in-memory IndexedDB shim bundled as a classic IIFE script.
+Noto Sans SC	NotoSansSC.txt	OFL-1.1	https://github.com/google/fonts	NotoSansSC[wght].ttf 2.004-H2; static wght 400/700 subsets	OFL text copied from system/fonts/NotoSansSC-OFL.txt; Regular/Bold CJK subset fonts in system/fonts.
+Noto Sans	NotoSans-OFL.txt	OFL-1.1	https://github.com/googlefonts/noto-fonts	Regular 2.008, Bold 2.008	Regular was already shipped in 26A400b; Bold is new in 26A410a.
+Noto Sans Mono	NotoSansMono-OFL.txt	OFL-1.1	https://github.com/googlefonts/noto-fonts	Regular 2.007	Monospace fallback font.
+web-platform-tests	wpt-LICENSE.md	BSD-3-Clause	https://github.com/web-platform-tests/wpt	pinned per tests/browser/wpt_manifest.txt	Test-only. Not shipped in the ISO; license included for audit.
+fontTools	fontTools-LICENSE.txt	MIT	https://github.com/fonttools/fonttools	4.x (host build tool)	Used by scripts/subset_fonts.py on the build host only; not shipped.

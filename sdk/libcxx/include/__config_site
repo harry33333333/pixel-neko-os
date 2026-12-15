@@ -1,0 +1,25 @@
+#ifndef _LIBCPP___CONFIG_SITE
+#define _LIBCPP___CONFIG_SITE
+
+/* Pixel Neko OS PXE freestanding configuration for LLVM libc++ 19.1.7. */
+#define _LIBCPP_ABI_VERSION 1
+
+/* Hardening checks are disabled; standard containers stay usable without
+ * locale/threads/filesystem support. */
+#define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+
+/* picolibc is built single-threaded/global-errno and has no locale,
+ * wide-character, timezone or random-device support.  pthread exists for C
+ * code, but libc++ is deliberately built with _LIBCPP_HAS_NO_THREADS. */
+#define _LIBCPP_HAS_NO_THREADS
+#define _LIBCPP_HAS_NO_LOCALIZATION
+#define _LIBCPP_HAS_NO_WIDE_CHARACTERS
+#define _LIBCPP_HAS_NO_TIME_ZONE_DATABASE
+#define _LIBCPP_HAS_NO_MONOTONIC_CLOCK
+#define _LIBCPP_HAS_NO_RANDOM_DEVICE
+#define _LIBCPP_HAS_NO_FILESYSTEM
+#define _LIBCPP_HAS_NO_STD_MODULES
+#define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS
+#define _LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS
+
+#endif /* _LIBCPP___CONFIG_SITE */

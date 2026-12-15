@@ -1,0 +1,367 @@
+// Neko NIDL - HTML element interfaces.
+
+interface HTMLElement : Element {
+  attribute DOMString title;
+  attribute DOMString lang;
+  attribute DOMString dir;
+  attribute boolean hidden;
+  attribute long tabIndex;
+  attribute DOMString accessKey;
+  attribute boolean draggable;
+  attribute DOMString contentEditable;
+  readonly attribute boolean isContentEditable;
+  attribute DOMString innerText;
+  attribute DOMString outerText;
+  readonly attribute Element? offsetParent;
+  readonly attribute long offsetTop;
+  readonly attribute long offsetLeft;
+  readonly attribute long offsetWidth;
+  readonly attribute long offsetHeight;
+  attribute any onclick;
+  attribute any ondblclick;
+  attribute any onmousedown;
+  attribute any onmouseup;
+  attribute any onmousemove;
+  attribute any onmouseover;
+  attribute any onmouseout;
+  attribute any onmouseenter;
+  attribute any onmouseleave;
+  attribute any onkeydown;
+  attribute any onkeyup;
+  attribute any onkeypress;
+  attribute any oninput;
+  attribute any onchange;
+  attribute any onsubmit;
+  attribute any onfocus;
+  attribute any onblur;
+  attribute any onload;
+  attribute any onerror;
+  attribute any onscroll;
+  attribute any onwheel;
+  attribute any oncontextmenu;
+  attribute any onpointerdown;
+  attribute any onpointerup;
+  attribute any onpointermove;
+  attribute any onpointerover;
+  attribute any onpointerout;
+  attribute any ontouchstart;
+  attribute any ontouchend;
+  attribute any ontouchmove;
+  undefined focus(optional any options = {});
+  undefined blur();
+  undefined click();
+};
+
+interface HTMLHtmlElement : HTMLElement {
+  attribute DOMString version;
+};
+
+interface HTMLHeadElement : HTMLElement {
+};
+
+interface HTMLBodyElement : HTMLElement {
+};
+
+interface HTMLTitleElement : HTMLElement {
+  attribute DOMString text;
+};
+
+interface HTMLMetaElement : HTMLElement {
+  attribute DOMString name;
+  attribute DOMString content;
+  attribute DOMString httpEquiv;
+  attribute DOMString scheme;
+};
+
+interface HTMLLinkElement : HTMLElement {
+  attribute DOMString href;
+  attribute DOMString rel;
+  attribute DOMString type;
+  attribute DOMString media;
+  attribute DOMString as;
+  attribute boolean disabled;
+  attribute DOMString crossOrigin;
+  attribute DOMString sizes;
+  attribute DOMString hreflang;
+};
+
+interface HTMLStyleElement : HTMLElement {
+  attribute DOMString media;
+  attribute DOMString type;
+  attribute boolean disabled;
+};
+
+interface HTMLScriptElement : HTMLElement {
+  attribute DOMString src;
+  attribute DOMString type;
+  attribute boolean async;
+  attribute boolean defer;
+  attribute boolean noModule;
+  attribute DOMString text;
+  attribute DOMString crossOrigin;
+  attribute DOMString charset;
+};
+
+interface HTMLTemplateElement : HTMLElement {
+  readonly attribute DocumentFragment content;
+};
+
+interface HTMLIFrameElement : HTMLElement {
+  attribute DOMString src;
+  attribute DOMString srcdoc;
+  attribute DOMString name;
+  attribute DOMString width;
+  attribute DOMString height;
+  attribute DOMString allow;
+  attribute DOMString loading;
+  readonly attribute any contentWindow;
+  readonly attribute Document? contentDocument;
+};
+
+interface HTMLAnchorElement : HTMLElement {
+  attribute DOMString href;
+  attribute DOMString target;
+  attribute DOMString download;
+  attribute DOMString rel;
+  attribute DOMString hreflang;
+  attribute DOMString type;
+  readonly attribute DOMString protocol;
+  readonly attribute DOMString host;
+  readonly attribute DOMString hostname;
+  readonly attribute DOMString port;
+  readonly attribute DOMString pathname;
+  readonly attribute DOMString search;
+  readonly attribute DOMString hash;
+  readonly attribute DOMString origin;
+  readonly attribute DOMString text;
+};
+
+interface HTMLImageElement : HTMLElement {
+  constructor(optional unsigned long width, optional unsigned long height);
+  attribute DOMString src;
+  attribute DOMString alt;
+  attribute unsigned long width;
+  attribute unsigned long height;
+  readonly attribute boolean complete;
+  readonly attribute unsigned long naturalWidth;
+  readonly attribute unsigned long naturalHeight;
+  readonly attribute DOMString currentSrc;
+  attribute DOMString decoding;
+  attribute DOMString loading;
+  attribute DOMString crossOrigin;
+  attribute DOMString useMap;
+  attribute boolean isMap;
+  attribute DOMString referrerPolicy;
+};
+
+interface HTMLInputElement : HTMLElement {
+  attribute DOMString type;
+  attribute DOMString name;
+  attribute DOMString value;
+  attribute DOMString defaultValue;
+  attribute boolean checked;
+  attribute boolean defaultChecked;
+  attribute DOMString placeholder;
+  attribute boolean disabled;
+  attribute boolean readOnly;
+  attribute boolean required;
+  attribute long maxLength;
+  attribute long minLength;
+  attribute unsigned long size;
+  attribute boolean multiple;
+  attribute DOMString accept;
+  attribute DOMString autocomplete;
+  attribute boolean indeterminate;
+  attribute DOMString min;
+  attribute DOMString max;
+  attribute DOMString step;
+  attribute DOMString pattern;
+  readonly attribute any form;
+  attribute long selectionStart;
+  attribute long selectionEnd;
+  attribute DOMString selectionDirection;
+  undefined focus(optional any options = {});
+  undefined blur();
+  undefined select();
+  undefined click();
+  undefined setSelectionRange(long start, long end, optional DOMString direction = "none");
+  boolean checkValidity();
+  boolean reportValidity();
+  undefined setCustomValidity(DOMString message);
+};
+
+interface HTMLTextAreaElement : HTMLElement {
+  attribute DOMString name;
+  attribute DOMString value;
+  attribute DOMString defaultValue;
+  attribute DOMString placeholder;
+  attribute boolean disabled;
+  attribute boolean readOnly;
+  attribute boolean required;
+  attribute unsigned long rows;
+  attribute unsigned long cols;
+  attribute long maxLength;
+  readonly attribute any form;
+  attribute long selectionStart;
+  attribute long selectionEnd;
+  attribute DOMString selectionDirection;
+  undefined focus(optional any options = {});
+  undefined blur();
+  undefined select();
+  undefined setSelectionRange(long start, long end, optional DOMString direction = "none");
+};
+
+interface HTMLSelectElement : HTMLElement {
+  attribute DOMString name;
+  attribute DOMString value;
+  attribute boolean disabled;
+  attribute boolean multiple;
+  attribute unsigned long size;
+  attribute boolean required;
+  readonly attribute HTMLCollection options;
+  attribute long selectedIndex;
+  readonly attribute HTMLCollection selectedOptions;
+  readonly attribute unsigned long length;
+  readonly attribute any form;
+  undefined add(Element element, optional any before = null);
+  undefined remove(optional any index);
+  Element? item(unsigned long index);
+  Element? namedItem(DOMString name);
+};
+
+interface HTMLOptionElement : HTMLElement {
+  constructor(optional DOMString text = "", optional DOMString value = "", optional boolean defaultSelected = false, optional boolean selected = false);
+  attribute DOMString value;
+  attribute DOMString text;
+  attribute DOMString label;
+  attribute boolean selected;
+  attribute boolean defaultSelected;
+  attribute boolean disabled;
+  readonly attribute long index;
+  readonly attribute any form;
+};
+
+interface HTMLFormElement : HTMLElement {
+  attribute DOMString action;
+  attribute DOMString method;
+  attribute DOMString name;
+  attribute DOMString target;
+  attribute DOMString enctype;
+  attribute DOMString encoding;
+  attribute boolean noValidate;
+  readonly attribute HTMLCollection elements;
+  readonly attribute unsigned long length;
+  undefined submit();
+  undefined requestSubmit(optional any submitter = null);
+  undefined reset();
+  boolean checkValidity();
+  boolean reportValidity();
+};
+
+interface HTMLButtonElement : HTMLElement {
+  attribute DOMString type;
+  attribute DOMString name;
+  attribute DOMString value;
+  attribute boolean disabled;
+  readonly attribute any form;
+  undefined click();
+  undefined focus(optional any options = {});
+  undefined blur();
+  boolean checkValidity();
+  boolean reportValidity();
+  undefined setCustomValidity(DOMString message);
+};
+
+interface HTMLLabelElement : HTMLElement {
+  attribute DOMString htmlFor;
+  readonly attribute any control;
+  readonly attribute any form;
+};
+
+interface HTMLUListElement : HTMLElement {
+  attribute boolean compact;
+  attribute DOMString type;
+};
+
+interface HTMLOListElement : HTMLElement {
+  attribute boolean reversed;
+  attribute long start;
+  attribute DOMString type;
+};
+
+interface HTMLLIElement : HTMLElement {
+  attribute DOMString type;
+  attribute long value;
+};
+
+interface HTMLTableElement : HTMLElement {
+  attribute DOMString border;
+  readonly attribute HTMLCollection rows;
+  undefined insertRow(optional long index = -1);
+  undefined deleteRow(long index);
+};
+
+interface HTMLCanvasElement : HTMLElement {
+  attribute unsigned long width;
+  attribute unsigned long height;
+  any getContext(DOMString contextId, optional any options = {});
+  DOMString toDataURL(optional DOMString type = "image/png", optional any quality = null);
+};
+
+interface HTMLMediaElement : HTMLElement {
+  attribute DOMString src;
+  attribute boolean controls;
+  attribute boolean autoplay;
+  attribute boolean loop;
+  attribute boolean muted;
+  readonly attribute boolean paused;
+  attribute double currentTime;
+  readonly attribute double duration;
+  attribute double volume;
+  any play();
+  undefined pause();
+  undefined load();
+};
+
+interface HTMLVideoElement : HTMLMediaElement {
+  attribute unsigned long width;
+  attribute unsigned long height;
+  attribute DOMString poster;
+  readonly attribute unsigned long videoWidth;
+  readonly attribute unsigned long videoHeight;
+};
+
+interface HTMLAudioElement : HTMLMediaElement {
+  constructor();
+};
+
+interface HTMLSourceElement : HTMLElement {
+  attribute DOMString src;
+  attribute DOMString type;
+  attribute DOMString srcset;
+  attribute DOMString media;
+  attribute DOMString sizes;
+};
+
+interface HTMLPictureElement : HTMLElement {
+};
+
+interface HTMLSlotElement : HTMLElement {
+  attribute DOMString name;
+  sequence<Node> assignedNodes(optional any options = {});
+  sequence<Element> assignedElements(optional any options = {});
+};
+
+interface HTMLDivElement : HTMLElement {
+  attribute DOMString align;
+};
+
+interface HTMLSpanElement : HTMLElement {
+};
+
+interface HTMLParagraphElement : HTMLElement {
+  attribute DOMString align;
+};
+
+interface HTMLUnknownElement : HTMLElement {
+};

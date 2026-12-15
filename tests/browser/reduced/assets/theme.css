@@ -1,0 +1,11 @@
+/* Imported by base.css to exercise @import handling. */
+:root {
+  --neko-brand: #2970ff;
+  --neko-ink: #222222;
+  --neko-muted: #777777;
+}
+
+.neko-note {
+  color: var(--neko-brand);
+  font-weight: 700;
+}

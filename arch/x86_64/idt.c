@@ -7,6 +7,7 @@
 #include "scheduler.h"
 #include "percpu.h"
 #include "process.h"
+#include "vm.h"
 #include "wm.h"
 
 // External assembly ISR declarations (0..31)
@@ -225,6 +226,16 @@ trap_frame_t* c_exception_handler(trap_frame_t* frame) {
     const char* name = "Unknown Exception";
     if (frame && frame->int_no < 32) {
         name = exception_names[frame->int_no];
+    }
+
+    /* Phase A2: resolve lazy anonymous VM faults and retry the instruction. */
+    if (frame && frame->int_no == 14) {
+        uint64_t cr2 = 0;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        process_t* fault_proc = process_current();
+        if (fault_proc && process_vm_fault(fault_proc, cr2, frame->err_code)) {
+            return frame;
+        }
     }
 
     if (frame && (frame->cs & 3) == 3 &&

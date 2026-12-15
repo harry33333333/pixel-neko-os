@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko 搜索 — 精简版百度首页/结果页</title>
+<link rel="stylesheet" href="assets/base.css">
+<style>
+  .topbar { height: 36px; padding: 0 24px; line-height: 36px; text-align: right; font-size: 13px; }
+  .topbar a { margin-left: 18px; color: #555555; }
+  .wrap { width: 660px; margin: 40px auto 20px auto; text-align: center; }
+  .logo { margin-bottom: 18px; }
+  .logo img { width: 170px; height: 60px; }
+  .search { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .q { width: calc(540px - 2px); height: 40px; border: 2px solid #c4c7ce; border-radius: 10px; padding: 0 12px;
+       font-size: 16px; color: #222222; outline: none; }
+  .btn { width: 108px; height: 44px; border: 0; border-radius: 10px; background-color: #4e6ef2; color: #ffffff;
+         font-size: 16px; font-weight: 700; }
+  .quick { margin-top: 18px; font-size: 13px; color: #626675; }
+  .quick a { color: #626675; margin: 0 10px; }
+  .sprite { display: inline-block; width: 16px; height: 16px; background-image: url("assets/sprite.png");
+            background-repeat: no-repeat; background-size: 32px 16px; vertical-align: -3px; }
+  .sprite.s1 { background-position: 0 0; }
+  .sprite.s2 { background-position: -16px 0; }
+  .page { width: 620px; margin: 18px auto 40px auto; }
+  .result { margin-bottom: 22px; }
+  .result h3 { margin: 0 0 6px 0; font-size: 18px; font-weight: 400; line-height: 24px; }
+  .result .abs { margin: 0; font-size: 13px; line-height: 22px; color: #333333; }
+  .result em { color: #c00; font-style: normal; }
+  .meta { margin-top: 4px; font-size: 12px; color: #9195a3; }
+  .pager { text-align: center; margin-top: 24px; }
+  .pager a { display: inline-block; min-width: 20px; padding: 4px 8px; margin: 0 2px; border-radius: 4px;
+             background: #f5f5f6; color: #333333; }
+  .pager a.cur { background: #4e6ef2; color: #ffffff; }
+  .side { position: fixed; right: 24px; top: 300px; width: 220px; padding: 14px; background: #f7f8fa;
+          border-radius: 12px; border: 1px solid #e6e8ee; }
+  .side h4 { margin: 0 0 10px 0; font-size: 14px; }
+  .side p { margin: 8px 0; font-size: 12px; color: #555555; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <a href="/">新闻</a><a href="/hao">hao123</a><a href="/map">地图</a><a href="/video">视频</a><a href="/login">登录</a>
+  </div>
+  <div class="wrap">
+    <div class="logo"><img src="assets/logo.png" width="170" height="60" alt="Neko"></div>
+    <form class="search" action="/s" method="get">
+      <input class="q" name="wd" type="text" placeholder="请输入搜索内容" value="Neko Browse 渲染">
+      <button class="btn" type="submit">百度一下</button>
+    </form>
+    <div class="quick">
+      <a href="/s?wd=1"><span class="sprite s1"></span> 网页</a>
+      <a href="/s?wd=2"><span class="sprite s2"></span> 图片</a>
+      <a href="/s?wd=3"><span class="sprite s1"></span> 资讯</a>
+      <a href="/s?wd=4"><span class="sprite s2"></span> 视频</a>
+    </div>
+  </div>
+  <div class="page">
+    <div class="result">
+      <h3><a href="/s?wd=neko">Neko Browse v3 渲染器 — 精简复现页</a></h3>
+      <p class="abs">这是用于回归测试的<em>精简复现页</em>：页面包含搜索框、按钮、顶部导航、结果列表、右侧栏与
+        <em>雪碧图</em> 图标。所有文字与图片均为项目原创，用来验证排版、绘制与滚动行为。</p>
+      <div class="meta"><span class="sprite s1"></span> 2026年12月 · 渲染测试</div>
+    </div>
+    <div class="result">
+      <h3><a href="/s?wd=lexbor">Lexbor DOM + litehtml 样式布局</a></h3>
+      <p class="abs">Lexbor 负责 HTML5 解析、编码转换与 DOM，litehtml 保存渲染镜像，plutovg 负责矢量绘制，
+        stb_truetype 负责 Noto Sans SC 中文矢量字体渲染。</p>
+      <div class="meta"><span class="sprite s2"></span> 2026年12月 · 渲染测试</div>
+    </div>
+    <div class="result">
+      <h3><a href="/s?wd=plutovg">渐变、圆角、阴影与 Sprite 背景定位</a></h3>
+      <p class="abs">搜索按钮和输入框使用圆角矩形；图标使用 background-image 与 background-position 从
+        32×16 的雪碧图里取 16×16 的切片。</p>
+      <div class="meta"><span class="sprite s1"></span> 2026年12月 · 渲染测试</div>
+    </div>
+    <div class="pager">
+      <a class="cur" href="/s?wd=neko">1</a><a href="/s?wd=neko&pn=10">2</a><a href="/s?wd=neko&pn=20">3</a>
+      <a href="/s?wd=neko&pn=30">下一页 &gt;</a>
+    </div>
+  </div>
+  <div class="side">
+    <h4>Neko 热搜</h4>
+    <p>1. 精简复现页通过渲染回归</p>
+    <p>2. 中文字体 Noto Sans SC</p>
+    <p>3. Grid / Flex / var() / calc()</p>
+    <p>4. position: sticky 顶栏</p>
+  </div>
+</body>
+</html>

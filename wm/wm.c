@@ -4577,10 +4577,22 @@ int wm_pxe_win_present(uint32_t owner_pid, int win_id, int rx, int ry, int rw, i
         rw = cw;
         rh = ch;
     } else {
-        if (rx < 0) { rw += rx; rx = 0; }
-        if (ry < 0) { rh += ry; ry = 0; }
-        if (rx + rw > cw) rw = cw - rx;
-        if (ry + rh > ch) rh = ch - ry;
+        /* Safe partial present: clip with 64-bit math so extreme rectangles
+         * cannot overflow or produce negative dirty extents. */
+        int64_t x0 = rx, y0 = ry, x1 = (int64_t)rx + rw, y1 = (int64_t)ry + rh;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > cw) x1 = cw;
+        if (y1 > ch) y1 = ch;
+        if (x1 <= x0 || y1 <= y0) {
+            rw = 0;
+            rh = 0;
+        } else {
+            rx = (int)x0;
+            ry = (int)y0;
+            rw = (int)(x1 - x0);
+            rh = (int)(y1 - y0);
+        }
     }
 
     if (rw > 0 && rh > 0) {

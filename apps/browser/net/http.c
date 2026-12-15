@@ -14,14 +14,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <pxe/sys.h>
 #include <pxe/thread.h>
 
+#include "bnet_platform.h"
+#include "cache.h"
 #include "cookie.h"
+#include "cors.h"
+#include "hsts.h"
 #include "netutil.h"
+#include "policy.h"
 #include "proxy.h"
 #include "tls.h"
+#include "transport.h"
 
 #include "miniz.h"
 #include <brotli/decode.h>
@@ -46,6 +53,11 @@ static const char* default_err_text(int rc) {
         case BNET_ERR_ABORTED: return "request aborted";
         case BNET_ERR_IO: return "connection I/O error";
         case BNET_ERR_UNSUPPORTED: return "unsupported feature";
+        case BNET_ERR_BLOCKED: return "blocked by security policy";
+        case BNET_ERR_CORS: return "blocked by CORS policy";
+        case BNET_ERR_LIMIT: return "per-tab network limit exceeded";
+        case BNET_ERR_CACHE_MISS: return "resource not in cache";
+        case BNET_ERR_QUOTA: return "quota exceeded";
         default: return "network error";
     }
 }
@@ -67,6 +79,32 @@ void bnet_request_init(bnet_request_t* req) {
     req->max_redirects = BNET_DEFAULT_MAX_REDIRECTS;
     req->timeout_ms = BNET_DEFAULT_TIMEOUT_MS;
     req->content_length = -1;
+    /* v3 defaults: legacy/v2 behaviour unless the caller sets the new fields. */
+    req->resource_type = BNET_RT_DOCUMENT;
+    req->priority = -1; /* derived from resource_type at fetch time */
+    req->referrer_policy = BNET_REFERRER_STRICT_ORIGIN_WHEN_CROSS_ORIGIN;
+}
+
+static int http_method_has_body(int method) {
+    return method == BNET_METHOD_POST || method == BNET_METHOD_PUT ||
+           method == BNET_METHOD_PATCH;
+}
+
+static const char* http_method_name(int method) {
+    switch (method) {
+        case BNET_METHOD_POST: return "POST";
+        case BNET_METHOD_HEAD: return "HEAD";
+        case BNET_METHOD_OPTIONS: return "OPTIONS";
+        case BNET_METHOD_PUT: return "PUT";
+        case BNET_METHOD_DELETE: return "DELETE";
+        case BNET_METHOD_PATCH: return "PATCH";
+        case BNET_METHOD_GET:
+        default: return "GET";
+    }
+}
+
+static int http_method_valid(int method) {
+    return method >= BNET_METHOD_GET && method <= BNET_METHOD_PATCH;
 }
 
 const char* bnet_strerror(int rc) {
@@ -86,6 +124,11 @@ const char* bnet_strerror(int rc) {
         case BNET_ERR_ABORTED: return "aborted";
         case BNET_ERR_IO: return "socket I/O error";
         case BNET_ERR_UNSUPPORTED: return "unsupported URL scheme or encoding";
+        case BNET_ERR_BLOCKED: return "blocked by security policy";
+        case BNET_ERR_CORS: return "blocked by CORS policy";
+        case BNET_ERR_LIMIT: return "per-tab network limit exceeded";
+        case BNET_ERR_CACHE_MISS: return "resource not in cache";
+        case BNET_ERR_QUOTA: return "storage quota exceeded";
         default: return "unknown network error";
     }
 }
@@ -99,7 +142,10 @@ static int deadline_remaining(uint64_t deadline) {
 
 /* =========================================================================
  * URL parsing / resolution
+ * (v3: moved to net/url.c; old copy disabled until the legacy backend is
+ *  removed after v3 acceptance)
  * ========================================================================= */
+#if 0
 
 int bnet_parse_ipv4(const char* s, uint32_t* out_ip) {
     if (!s || !out_ip) return 0;
@@ -348,6 +394,8 @@ int bnet_resolve_url(const char* base, const char* ref, char* out, size_t out_ca
     if (url_serialize(&u, out, out_cap) != 0) return BNET_ERR_INVALID;
     return BNET_OK;
 }
+
+#endif /* 0: URL helpers moved to net/url.c */
 
 /* =========================================================================
  * String builder
@@ -741,7 +789,8 @@ static int parse_content_encoding(const char* val) {
 typedef struct {
     int status;
     int http11;
-    int64_t content_length; /* -1 = absent */
+    int64_t content_length; /* -1 = absent for final response bodies */
+    int64_t header_content_length; /* Content-Length header value or -1 */
     int chunked;
     int conn_close;
     int conn_keepalive;
@@ -749,12 +798,33 @@ typedef struct {
     char location[BNET_MAX_URL];
     int has_location;
     char content_type[128];
+    /* v3 response headers used by cache, HSTS, CORS and referrer policy. */
+    char cache_control[1024];
+    char etag[256];
+    char last_modified[128];
+    char expires[128];
+    char date[128];
+    char pragma[64];
+    char strict_transport_security[256];
+    char acao[256];
+    char acac[16];
+    char acam[256];
+    char acah[512];
+    char referrer_policy[64];
 } http_headers_t;
+
+static void hdr_append(char* dst, size_t cap, const char* val) {
+    size_t used = strlen(dst);
+    if (used + 1 >= cap) return;
+    int n = snprintf(dst + used, cap - used, "%s%s", used ? ", " : "", val ? val : "");
+    (void)n;
+}
 
 static int http_parse_header_block(char* buf, size_t len, const char* url,
                                    bnet_cookiejar_t* jar, http_headers_t* h) {
     memset(h, 0, sizeof(*h));
     h->content_length = -1;
+    h->header_content_length = -1;
     h->encoding = 0;
     char* p = buf;
     char* end = buf + len;
@@ -801,6 +871,7 @@ static int http_parse_header_block(char* buf, size_t len, const char* url,
             if (*ep != '\0') return BNET_ERR_HTTP;
             if (h->content_length >= 0 && h->content_length != (int64_t)cl) return BNET_ERR_HTTP;
             h->content_length = (int64_t)cl;
+            h->header_content_length = (int64_t)cl;
         } else if (strcasecmp(name, "Transfer-Encoding") == 0) {
             if (header_has_token(val, "chunked")) h->chunked = 1;
         } else if (strcasecmp(name, "Connection") == 0) {
@@ -818,6 +889,30 @@ static int http_parse_header_block(char* buf, size_t len, const char* url,
         } else if (strcasecmp(name, "Content-Encoding") == 0) {
             int enc = parse_content_encoding(val);
             h->encoding = enc;
+        } else if (strcasecmp(name, "Cache-Control") == 0) {
+            hdr_append(h->cache_control, sizeof(h->cache_control), val);
+        } else if (strcasecmp(name, "ETag") == 0) {
+            snprintf(h->etag, sizeof(h->etag), "%s", val);
+        } else if (strcasecmp(name, "Last-Modified") == 0) {
+            snprintf(h->last_modified, sizeof(h->last_modified), "%s", val);
+        } else if (strcasecmp(name, "Expires") == 0) {
+            snprintf(h->expires, sizeof(h->expires), "%s", val);
+        } else if (strcasecmp(name, "Date") == 0) {
+            snprintf(h->date, sizeof(h->date), "%s", val);
+        } else if (strcasecmp(name, "Pragma") == 0) {
+            snprintf(h->pragma, sizeof(h->pragma), "%s", val);
+        } else if (strcasecmp(name, "Strict-Transport-Security") == 0) {
+            snprintf(h->strict_transport_security, sizeof(h->strict_transport_security), "%s", val);
+        } else if (strcasecmp(name, "Access-Control-Allow-Origin") == 0) {
+            snprintf(h->acao, sizeof(h->acao), "%s", val);
+        } else if (strcasecmp(name, "Access-Control-Allow-Credentials") == 0) {
+            snprintf(h->acac, sizeof(h->acac), "%s", val);
+        } else if (strcasecmp(name, "Access-Control-Allow-Methods") == 0) {
+            snprintf(h->acam, sizeof(h->acam), "%s", val);
+        } else if (strcasecmp(name, "Access-Control-Allow-Headers") == 0) {
+            snprintf(h->acah, sizeof(h->acah), "%s", val);
+        } else if (strcasecmp(name, "Referrer-Policy") == 0) {
+            snprintf(h->referrer_policy, sizeof(h->referrer_policy), "%s", val);
         }
     }
     return BNET_OK;
@@ -897,14 +992,17 @@ static int body_emit(body_ctx_t* bc, const uint8_t* data, size_t len) {
     if (bc->failed) return -1;
     if (len == 0) return 0;
     if (bc->buffering) {
-        if (bc->body_len + len > BNET_MAX_BODY_BYTES) {
-            body_fail(bc, BNET_ERR_TOO_LARGE, "response body exceeds the 8 MiB buffer limit");
+        size_t limit = bc->req->max_body_bytes ? (size_t)bc->req->max_body_bytes
+                                               : (size_t)BNET_MAX_BODY_BYTES;
+        if (limit > 256u * 1024u * 1024u) limit = 256u * 1024u * 1024u;
+        if (bc->body_len + len > limit) {
+            body_fail(bc, BNET_ERR_TOO_LARGE, "response body exceeds the buffered body limit");
             return -1;
         }
         if (bc->body_len + len > bc->body_cap) {
             size_t ncap = bc->body_cap ? bc->body_cap * 2 : 8192;
             while (ncap < bc->body_len + len) ncap *= 2;
-            if (ncap > BNET_MAX_BODY_BYTES) ncap = BNET_MAX_BODY_BYTES;
+            if (ncap > limit) ncap = limit;
             uint8_t* nb = (uint8_t*)realloc(bc->body, ncap);
             if (!nb) {
                 body_fail(bc, BNET_ERR_NOMEM, "out of memory while buffering response body");
@@ -1238,6 +1336,84 @@ typedef struct {
     int from_pool;
 } http_txn_t;
 
+/* Builds the complete request header block WITHOUT the request line, any
+ * Proxy-Authorization (the legacy transport adds that itself) and without the
+ * terminating empty line. Shared by the legacy HTTP/1.1 transport and the
+ * transport_ops_t backend seam (curl) so both send identical browser-layer
+ * headers (Host, UA, Accept*, Cookie, Origin, Referer, conditional headers,
+ * Content-Type/Length, extra headers). */
+static int http_build_header_lines(const bnet_url_t* u, const char* url,
+                                   const bnet_request_t* req, int method, size_t body_len,
+                                   bnet_cookiejar_t* jar, sb_t* sb) {
+    char hostport[300];
+    int default_port = u->https ? 443 : 80;
+    if (u->port != default_port)
+        snprintf(hostport, sizeof(hostport), "%s:%u", u->host, (unsigned)u->port);
+    else
+        snprintf(hostport, sizeof(hostport), "%s", u->host);
+    sb_printf(sb, "Host: %s\r\n", hostport);
+    sb_printf(sb, "User-Agent: %s\r\n", bnet_user_agent());
+    sb_printf(sb, "Accept: %s\r\n", bnet_accept_for_resource(req->resource_type));
+    sb_append(sb, "Accept-Encoding: gzip, deflate, br\r\n");
+    sb_printf(sb, "Accept-Language: %s\r\n", bnet_accept_language());
+    sb_append(sb, "Connection: keep-alive\r\n");
+    if (jar) {
+        bnet_cookie_ctx_t cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.top_level_url = req->initiator_url;
+        cctx.is_navigation = req->is_navigation;
+        cctx.is_http_api = (req->cors_mode == BNET_CORS_MODE_CORS);
+        cctx.is_form_post = req->is_navigation && http_method_has_body(method);
+        char* ck = NULL;
+        if (bnet_cookie_build_header_alloc(jar, url, &cctx, &ck) > 0 && ck)
+            sb_printf(sb, "Cookie: %s\r\n", ck);
+        free(ck);
+    }
+    /* Origin header: on body-bearing methods and for CORS fetch/XHR. */
+    {
+        const char* origin = NULL;
+        char origin_buf[300];
+        origin_buf[0] = '\0';
+        if (req->origin_override && req->origin_override[0]) {
+            origin = req->origin_override;
+        } else if (req->initiator_url &&
+                   (http_method_has_body(method) || req->cors_mode != BNET_CORS_MODE_NO_CORS)) {
+            if (bnet_origin_serialize(req->initiator_url, origin_buf, sizeof(origin_buf)) == BNET_OK)
+                origin = origin_buf;
+        }
+        if (origin && origin[0]) sb_printf(sb, "Origin: %s\r\n", origin);
+    }
+    /* Referer: generated from the initiator document with Referrer-Policy
+     * (default strict-origin-when-cross-origin). */
+    if (req->initiator_url && req->initiator_url[0]) {
+        char ref[BNET_MAX_URL];
+        ref[0] = '\0';
+        if (bnet_referrer_generate(req->referrer_policy, req->initiator_url, url, ref,
+                                   sizeof(ref)) == 0 && ref[0])
+            sb_printf(sb, "Referer: %s\r\n", ref);
+    }
+    if (req->if_none_match && req->if_none_match[0])
+        sb_printf(sb, "If-None-Match: %s\r\n", req->if_none_match);
+    if (req->if_modified_since && req->if_modified_since[0])
+        sb_printf(sb, "If-Modified-Since: %s\r\n", req->if_modified_since);
+    if (http_method_has_body(method)) {
+        const char* ct = (req->post_content_type && req->post_content_type[0])
+                             ? req->post_content_type
+                             : "application/x-www-form-urlencoded";
+        sb_printf(sb, "Content-Type: %s\r\n", ct);
+        sb_printf(sb, "Content-Length: %llu\r\n", (unsigned long long)body_len);
+    }
+    if (req->extra_headers && req->extra_headers[0]) {
+        sb_append(sb, req->extra_headers);
+        size_t el = strlen(req->extra_headers);
+        if (!(el >= 2 && req->extra_headers[el - 2] == '\r' && req->extra_headers[el - 1] == '\n'))
+            sb_append(sb, "\r\n");
+    }
+    return sb->oom ? -1 : 0;
+}
+
+/* Legacy HTTP/1.1 request: request line + shared header block +
+ * Proxy-Authorization (for plain-HTTP proxying) + terminating empty line. */
 static int http_build_request(const bnet_url_t* u, const char* url, const bnet_request_t* req,
                               int method, size_t body_len, const bnet_proxy_t* proxy,
                               int proxy_http_plain, bnet_cookiejar_t* jar, sb_t* sb) {
@@ -1252,39 +1428,12 @@ static int http_build_request(const bnet_url_t* u, const char* url, const bnet_r
         snprintf(target, sizeof(target), "http://%s%s", hostport, u->path);
     else
         snprintf(target, sizeof(target), "%s", u->path);
-    const char* mname = method == BNET_METHOD_POST ? "POST" : "GET";
-    sb_printf(sb, "%s %s HTTP/1.1\r\n", mname, target);
-    sb_printf(sb, "Host: %s\r\n", hostport);
-    sb_append(sb, "User-Agent: NekoBrowse/2.0 (Pixel Neko OS)\r\n");
-    sb_append(sb, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
-    sb_append(sb, "Accept-Encoding: gzip, deflate, br\r\n");
-    if (pxe_is_zh())
-        sb_append(sb, "Accept-Language: zh-CN,zh;q=0.9,en;q=0.6\r\n");
-    else
-        sb_append(sb, "Accept-Language: en-US,en;q=0.9\r\n");
-    sb_append(sb, "Connection: keep-alive\r\n");
-    if (jar) {
-        char cookies[4096];
-        int cl = bnet_cookie_build_header(jar, url, cookies, sizeof(cookies));
-        if (cl > 0) sb_printf(sb, "Cookie: %s\r\n", cookies);
-    }
-    if (proxy_http_plain && proxy->has_auth) {
+    sb_printf(sb, "%s %s HTTP/1.1\r\n", http_method_name(method), target);
+    if (http_build_header_lines(u, url, req, method, body_len, jar, sb) != 0) return -1;
+    if (proxy_http_plain && proxy && proxy->has_auth) {
         char auth[320];
         if (bnet_proxy_basic_auth(proxy->user, proxy->pass, auth, sizeof(auth)) > 0)
             sb_printf(sb, "Proxy-Authorization: %s\r\n", auth);
-    }
-    if (method == BNET_METHOD_POST) {
-        const char* ct = (req->post_content_type && req->post_content_type[0])
-                             ? req->post_content_type
-                             : "application/x-www-form-urlencoded";
-        sb_printf(sb, "Content-Type: %s\r\n", ct);
-        sb_printf(sb, "Content-Length: %llu\r\n", (unsigned long long)body_len);
-    }
-    if (req->extra_headers && req->extra_headers[0]) {
-        sb_append(sb, req->extra_headers);
-        size_t el = strlen(req->extra_headers);
-        if (!(el >= 2 && req->extra_headers[el - 2] == '\r' && req->extra_headers[el - 1] == '\n'))
-            sb_append(sb, "\r\n");
     }
     sb_append(sb, "\r\n");
     return sb->oom ? -1 : 0;
@@ -1302,7 +1451,7 @@ static int http_send_and_read_headers(http_txn_t* txn, const sb_t* reqsb, const 
         bnet_copy_error(req->error, sizeof(req->error), default_err_text(wrc));
         return wrc;
     }
-    if (method == BNET_METHOD_POST && body_len > 0) {
+    if (http_method_has_body(method) && body_len > 0) {
         wrc = stream_write(&txn->stream, body, body_len, deadline, req);
         if (wrc != BNET_OK) {
             bnet_copy_error(req->error, sizeof(req->error), default_err_text(wrc));
@@ -1368,11 +1517,20 @@ static int http_read_body(http_txn_t* txn, bnet_request_t* req, int method,
                           int* out_reusable) {
     http_headers_t* h = &txn->hdr;
     http_reader_t* r = &txn->reader;
-    (void)method;
     *out_reusable = 0;
     if (h->status == 204 || h->status == 304) {
         req->content_length = -1;
         req->received = 0;
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        *out_reusable = txn->keep_alive;
+        return BNET_OK;
+    }
+    if (method == BNET_METHOD_HEAD) {
+        /* HEAD responses never carry a body, even with Content-Length. */
+        req->content_length = h->content_length;
+        req->received = 0;
+        if (req->progress) req->progress(req->progress_user, 0, h->content_length);
         if (out_body) *out_body = NULL;
         if (out_len) *out_len = 0;
         *out_reusable = txn->keep_alive;
@@ -1571,6 +1729,326 @@ static int http_read_body(http_txn_t* txn, bnet_request_t* req, int method,
     return BNET_OK;
 }
 
+/* Response cache-relevant headers, copied out of the final hop for the HTTP
+ * cache (freshness / validators / 304 refresh). */
+typedef struct {
+    char cache_control[1024];
+    char expires[128];
+    char date[128];
+    char etag[256];
+    char last_modified[128];
+    int  status;
+} http_cache_headers_t;
+
+/* Common response-header processing for both transports (legacy HTTP/1.1 and
+ * the bnet_transport_ops_t seam): copies status/content-type/CORS/referrer
+ * policy headers to req, fills the cache header snapshot, learns HSTS over
+ * HTTPS and enforces CORS on cross-origin fetch/XHR responses (including
+ * redirect responses). Returns BNET_OK or BNET_ERR_CORS with req->error set. */
+static int http_process_response_headers(const bnet_url_t* u, const char* url,
+                                         bnet_request_t* req, http_headers_t* h,
+                                         http_cache_headers_t* out_cache_hdrs) {
+    req->status = h->status;
+    bnet_copy_error(req->content_type, sizeof(req->content_type), h->content_type);
+    bnet_copy_error(req->cors_allow_origin, sizeof(req->cors_allow_origin), h->acao);
+    bnet_copy_error(req->cors_allow_credentials, sizeof(req->cors_allow_credentials), h->acac);
+    bnet_copy_error(req->cors_allow_methods, sizeof(req->cors_allow_methods), h->acam);
+    bnet_copy_error(req->cors_allow_headers, sizeof(req->cors_allow_headers), h->acah);
+    bnet_copy_error(req->response_referrer_policy, sizeof(req->response_referrer_policy),
+                    h->referrer_policy);
+    if (out_cache_hdrs) {
+        snprintf(out_cache_hdrs->cache_control, sizeof(out_cache_hdrs->cache_control), "%s",
+                 h->cache_control);
+        snprintf(out_cache_hdrs->expires, sizeof(out_cache_hdrs->expires), "%s", h->expires);
+        snprintf(out_cache_hdrs->date, sizeof(out_cache_hdrs->date), "%s", h->date);
+        snprintf(out_cache_hdrs->etag, sizeof(out_cache_hdrs->etag), "%s", h->etag);
+        snprintf(out_cache_hdrs->last_modified, sizeof(out_cache_hdrs->last_modified), "%s",
+                 h->last_modified);
+        out_cache_hdrs->status = h->status;
+    }
+    /* HSTS: learn from Strict-Transport-Security only over verified HTTPS. */
+    if (u->https && h->strict_transport_security[0]) {
+        (void)bnet_hsts_observe(bnet_hsts_global(), u->host, h->strict_transport_security,
+                                bnet_time_sec(), 1);
+    }
+    /* CORS check for fetch/XHR (cross-origin responses need ACAO, and ACAC
+     * when credentials are included). Applied to redirect responses too. */
+    if (req->cors_mode == BNET_CORS_MODE_CORS) {
+        char origin[300];
+        origin[0] = '\0';
+        int have_origin = 0;
+        if (req->origin_override && req->origin_override[0]) {
+            snprintf(origin, sizeof(origin), "%s", req->origin_override);
+            have_origin = 1;
+        } else if (req->initiator_url &&
+                   bnet_origin_serialize(req->initiator_url, origin, sizeof(origin)) == BNET_OK) {
+            have_origin = 1;
+        }
+        int same_origin = 0;
+        if (!req->origin_override && req->initiator_url)
+            same_origin = bnet_urls_same_origin(req->initiator_url, url);
+        if (have_origin && !same_origin) {
+            int creds = req->credentials_mode != BNET_CRED_OMIT;
+            if (bnet_cors_check_actual(origin, creds, h->acao, h->acac) != BNET_OK) {
+                req->cors_blocked = 1;
+                return http_fail(req, BNET_ERR_CORS,
+                                 "blocked by CORS policy (Access-Control-Allow-Origin)");
+            }
+        }
+    }
+    return BNET_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Transport-ops backend hop (curl multi / mock): single HTTP hop through
+ * bnet_transport_ops_t->fetch with the same browser-layer request/response
+ * semantics as the legacy HTTP/1.1 path. Backends deliver decoded body bytes
+ * in on_body, so the legacy gzip/deflate/br decoder is deliberately bypassed
+ * (no double decoding). Redirects, cookies, Referer/Origin, HSTS, CORS, cache
+ * and the limiter all stay in the browser layer (bnet_fetch_core).
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    const char* url;
+    bnet_cookiejar_t* jar;
+    bnet_request_t* req;
+    int method;
+    uint8_t** out_body;
+    size_t* out_len;
+    http_headers_t hdr;
+    int got_headers;
+    int header_error;
+    body_ctx_t bc;
+    int bc_init;
+} http_backend_ctx_t;
+
+static void http_backend_init_body(http_backend_ctx_t* c) {
+    if (c->bc_init) return;
+    c->bc_init = 1;
+    memset(&c->bc, 0, sizeof(c->bc));
+    http_headers_t* h = &c->hdr;
+    int64_t total = -1;
+    if (h->content_length >= 0 && h->encoding == 0 && !h->chunked)
+        total = h->content_length;
+    c->bc.req = c->req;
+    c->bc.total = total;
+    c->bc.buffering = ((c->req->stream == NULL || c->req->buffer_body) &&
+                       c->out_body && c->out_len) ? 1 : 0;
+    c->req->content_length = total;
+    c->req->received = 0;
+    if (c->req->progress) c->req->progress(c->req->progress_user, 0, total);
+}
+
+static int http_backend_on_headers(void* user, int status, const char* block, size_t len) {
+    http_backend_ctx_t* c = (http_backend_ctx_t*)user;
+    (void)status;
+    if (!c || !block || len == 0) return 0;
+    char* copy = (char*)malloc(len + 1);
+    if (!copy) {
+        c->header_error = BNET_ERR_NOMEM;
+        return 1;
+    }
+    memcpy(copy, block, len);
+    copy[len] = '\0';
+    http_headers_t h;
+    int rc = http_parse_header_block(copy, len, c->url, c->jar, &h);
+    free(copy);
+    if (rc != BNET_OK) {
+        c->header_error = rc;
+        return 1;
+    }
+    if (h.status >= 100 && h.status <= 199) return 0; /* informational block */
+    c->hdr = h;
+    c->got_headers = 1;
+    return 0;
+}
+
+static int http_backend_on_body(void* user, const uint8_t* data, size_t len) {
+    http_backend_ctx_t* c = (http_backend_ctx_t*)user;
+    if (!c) return 0;
+    if (!c->got_headers) return 0; /* body before final headers: ignore */
+    if (!c->bc_init) http_backend_init_body(c);
+    if (body_emit(&c->bc, data, len) != 0) return 1; /* abort transport */
+    return 0;
+}
+
+static int http_backend_is_canceled(void* user) {
+    http_backend_ctx_t* c = (http_backend_ctx_t*)user;
+    if (!c || !c->req) return 0;
+    return bnet_is_canceled(c->req->is_canceled, c->req->cancel_user);
+}
+
+static int http_exchange_backend(const bnet_transport_ops_t* ops, const bnet_url_t* u,
+                                 const char* url, bnet_request_t* req, int method,
+                                 const void* body, size_t body_len, bnet_cookiejar_t* jar,
+                                 uint64_t deadline, int follow, int redirects_left,
+                                 uint8_t** out_body, size_t* out_len, int* out_redirect,
+                                 char* redirect_url, size_t redirect_cap,
+                                 http_cache_headers_t* out_cache_hdrs) {
+    *out_redirect = 0;
+    if (out_cache_hdrs) memset(out_cache_hdrs, 0, sizeof(*out_cache_hdrs));
+    req->error[0] = '\0';
+    if (!ops || !ops->fetch)
+        return http_fail(req, BNET_ERR_UNSUPPORTED, "transport backend unavailable");
+
+    sb_t hsb;
+    memset(&hsb, 0, sizeof(hsb));
+    if (http_build_header_lines(u, url, req, method, body_len, jar, &hsb) != 0) {
+        free(hsb.p);
+        return http_fail(req, BNET_ERR_NOMEM, "out of memory building request headers");
+    }
+
+    http_backend_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.url = url;
+    ctx.jar = jar;
+    ctx.req = req;
+    ctx.method = method;
+    ctx.out_body = out_body;
+    ctx.out_len = out_len;
+
+    bnet_transport_request_t treq;
+    memset(&treq, 0, sizeof(treq));
+    treq.struct_size = (uint32_t)sizeof(treq);
+    treq.method = method;
+    treq.method_name = http_method_name(method);
+    treq.url = url;
+    treq.headers = hsb.p ? hsb.p : "";
+    if (http_method_has_body(method)) {
+        treq.body = (const uint8_t*)body;
+        treq.body_len = body_len;
+    } else {
+        treq.body = NULL;
+        treq.body_len = 0;
+    }
+    int remain = deadline_remaining(deadline);
+    if (remain <= 0) {
+        free(hsb.p);
+        return http_fail(req, BNET_ERR_TIMEOUT, "request timed out");
+    }
+    treq.timeout_ms = remain;
+    treq.allow_insecure = req->allow_insecure ? 1 : 0;
+    treq.priority = req->priority >= 0 ? req->priority
+                                       : bnet_priority_for_resource(req->resource_type);
+    treq.resource_type = req->resource_type;
+    treq.cb.user = &ctx;
+    treq.cb.on_headers = http_backend_on_headers;
+    treq.cb.on_body = http_backend_on_body;
+    treq.cb.on_progress = NULL; /* body_emit() drives req->progress */
+    treq.cb.is_canceled = http_backend_is_canceled;
+
+    bnet_transport_response_t tresp;
+    memset(&tresp, 0, sizeof(tresp));
+    tresp.struct_size = (uint32_t)sizeof(tresp);
+    int rc = ops->fetch(ops, &treq, &tresp);
+    free(hsb.p);
+
+    /* Certificate warning / error details from the backend. */
+    if (tresp.cert_warning) {
+        req->cert_warning = 1;
+        bnet_copy_error(req->cert_warning_text, sizeof(req->cert_warning_text),
+                        tresp.cert_warning_text);
+    } else if (tresp.cert_warning_text[0]) {
+        bnet_copy_error(req->cert_warning_text, sizeof(req->cert_warning_text),
+                        tresp.cert_warning_text);
+    }
+    if (rc != BNET_OK) {
+        if (ctx.bc.failed) {
+            req->received = ctx.bc.received;
+            bnet_copy_error(req->error, sizeof(req->error), ctx.bc.err_msg);
+            int erc = ctx.bc.err_code ? ctx.bc.err_code : rc;
+            free(ctx.bc.body);
+            return erc;
+        }
+        if (ctx.header_error != 0) {
+            free(ctx.bc.body);
+            if (ctx.header_error == BNET_ERR_NOMEM)
+                return http_fail(req, BNET_ERR_NOMEM, "out of memory reading headers");
+            return http_fail(req, BNET_ERR_HTTP, "malformed HTTP response headers");
+        }
+        free(ctx.bc.body);
+        const char* msg = tresp.error[0] ? tresp.error
+                        : (tresp.cert_warning_text[0] ? tresp.cert_warning_text
+                                                      : default_err_text(rc));
+        bnet_copy_error(req->error, sizeof(req->error), msg);
+        return rc;
+    }
+    if (ctx.header_error != 0) {
+        free(ctx.bc.body);
+        if (ctx.header_error == BNET_ERR_NOMEM)
+            return http_fail(req, BNET_ERR_NOMEM, "out of memory reading headers");
+        return http_fail(req, BNET_ERR_HTTP, "malformed HTTP response headers");
+    }
+    if (!ctx.got_headers) {
+        free(ctx.bc.body);
+        return http_fail(req, BNET_ERR_HTTP, "connection closed before HTTP response");
+    }
+    req->reused_connection = tresp.reused_connection;
+
+    http_headers_t* h = &ctx.hdr;
+    int hprc = http_process_response_headers(u, url, req, h, out_cache_hdrs);
+    if (hprc != BNET_OK) {
+        free(ctx.bc.body);
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        return hprc;
+    }
+    int is_redirect = (h->status == 301 || h->status == 302 || h->status == 303 ||
+                       h->status == 307 || h->status == 308);
+    if (follow && is_redirect && h->has_location) {
+        if (redirects_left <= 0) {
+            free(ctx.bc.body);
+            return http_fail(req, BNET_ERR_HTTP, "too many redirects");
+        }
+        if (redirect_url && redirect_cap)
+            snprintf(redirect_url, redirect_cap, "%s", h->location);
+        *out_redirect = 1;
+        req->received = 0;
+        req->content_length = -1;
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        free(ctx.bc.body);
+        return BNET_OK;
+    }
+    if (h->status == 204 || h->status == 304) {
+        req->content_length = -1;
+        req->received = 0;
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        free(ctx.bc.body);
+        return BNET_OK;
+    }
+    if (method == BNET_METHOD_HEAD) {
+        req->content_length = h->content_length;
+        req->received = 0;
+        if (req->progress) req->progress(req->progress_user, 0, h->content_length);
+        if (out_body) *out_body = NULL;
+        if (out_len) *out_len = 0;
+        free(ctx.bc.body);
+        return BNET_OK;
+    }
+    if (!ctx.bc_init) http_backend_init_body(&ctx);
+    req->received = ctx.bc.received;
+    if (ctx.bc.failed) {
+        int erc = ctx.bc.err_code ? ctx.bc.err_code : BNET_ERR_DECODE;
+        bnet_copy_error(req->error, sizeof(req->error), ctx.bc.err_msg);
+        free(ctx.bc.body);
+        return erc;
+    }
+    if (out_body && out_len) {
+        if (ctx.bc.buffering) {
+            *out_body = ctx.bc.body;
+            *out_len = ctx.bc.body_len;
+        } else {
+            *out_body = NULL;
+            *out_len = 0;
+            free(ctx.bc.body);
+        }
+    } else {
+        free(ctx.bc.body);
+    }
+    return BNET_OK;
+}
+
 /* Performs a full hop up to (and including) headers. If the response is a
  * redirect that should be followed, returns BNET_OK with *out_redirect = 1
  * and redirect_url filled, closing the connection without reading the body.
@@ -1579,9 +2057,24 @@ static int http_exchange(const bnet_url_t* u, const char* url, bnet_request_t* r
                          const void* body, size_t body_len, bnet_cookiejar_t* jar,
                          uint64_t deadline, int follow, int redirects_left,
                          uint8_t** out_body, size_t* out_len,
-                         int* out_redirect, char* redirect_url, size_t redirect_cap) {
+                         int* out_redirect, char* redirect_url, size_t redirect_cap,
+                         http_cache_headers_t* out_cache_hdrs) {
     *out_redirect = 0;
+    if (out_cache_hdrs) memset(out_cache_hdrs, 0, sizeof(*out_cache_hdrs));
     req->error[0] = '\0';
+    /* Route the hop through the registered transport ops when the active
+     * backend is not the built-in legacy HTTP/1.1 client (e.g. curl multi).
+     * If no ops are registered for the selected backend, fall back to legacy
+     * so bnet_fetch stays usable before bcurl_transport_register(). */
+    int active_backend = bnet_transport_backend();
+    if (active_backend != BNET_BACKEND_LEGACY) {
+        const bnet_transport_ops_t* bops = bnet_transport_ops(active_backend);
+        if (bops && bops->fetch) {
+            return http_exchange_backend(bops, u, url, req, method, body, body_len, jar,
+                                         deadline, follow, redirects_left, out_body, out_len,
+                                         out_redirect, redirect_url, redirect_cap, out_cache_hdrs);
+        }
+    }
     bnet_proxy_t proxy;
     bnet_proxy_resolve(u->host, &proxy);
     char pool_key[420];
@@ -1652,9 +2145,12 @@ static int http_exchange(const bnet_url_t* u, const char* url, bnet_request_t* r
     if (!got_headers) return http_fail(req, last_rc, "connection failed");
 
     http_headers_t* h = &txn.hdr;
-    req->status = h->status;
-    bnet_copy_error(req->content_type, sizeof(req->content_type), h->content_type);
     txn.keep_alive = h->http11 ? (!h->conn_close) : (h->conn_keepalive && !h->conn_close);
+    int hprc = http_process_response_headers(u, url, req, h, out_cache_hdrs);
+    if (hprc != BNET_OK) {
+        stream_close(&txn.stream);
+        return hprc;
+    }
     int is_redirect = (h->status == 301 || h->status == 302 || h->status == 303 ||
                        h->status == 307 || h->status == 308);
     if (follow && is_redirect && h->has_location) {
@@ -1683,24 +2179,21 @@ static int http_exchange(const bnet_url_t* u, const char* url, bnet_request_t* r
     return BNET_OK;
 }
 
-int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t* out_len) {
-    if (out_body) *out_body = NULL;
-    if (out_len) *out_len = 0;
+/*
+ * Browser-layer fetch pipeline (B1/B3/B5): URL normalisation, HSTS upgrade,
+ * mixed-content policy, CORS same-origin precondition, HTTP cache lookup /
+ * conditional validation / 304 reuse, per-hop cookie/SameSite/Referer/Origin
+ * headers, redirects (max 20) with cookie+Referer+CORS handling, HSTS
+ * learning and cache storage. The transport layer (http_exchange) performs a
+ * single hop only.
+ */
+static int bnet_fetch_core(const char* url, bnet_request_t* req, uint8_t** out_body,
+                           size_t* out_len) {
     if (!req || !url || !url[0]) return BNET_ERR_INVALID;
-    req->error[0] = '\0';
-    req->final_url[0] = '\0';
-    req->content_type[0] = '\0';
-    req->status = 0;
-    req->content_length = -1;
-    req->received = 0;
-    req->cert_warning = 0;
-    req->cert_warning_text[0] = '\0';
-    req->redirect_count = 0;
-    req->reused_connection = 0;
-    if (req->method != BNET_METHOD_GET && req->method != BNET_METHOD_POST)
+    if (!http_method_valid(req->method))
         return http_fail(req, BNET_ERR_INVALID, "invalid HTTP method");
-    if (req->method == BNET_METHOD_POST && !req->body && req->body_len > 0)
-        return http_fail(req, BNET_ERR_INVALID, "POST body pointer is NULL");
+    if (http_method_has_body(req->method) && !req->body && req->body_len > 0)
+        return http_fail(req, BNET_ERR_INVALID, "request body pointer is NULL");
     int timeout = req->timeout_ms > 0 ? req->timeout_ms : BNET_DEFAULT_TIMEOUT_MS;
     uint64_t deadline = bnet_now_ms() + (uint64_t)timeout;
     int follow = req->follow_redirects ? 1 : 0;
@@ -1717,6 +2210,10 @@ int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t*
         return http_fail(req, BNET_ERR_INVALID, "URL too long");
     snprintf(current, sizeof(current), "%s", url);
     int redirects = 0;
+    int cache_allowed = !req->disable_cache && req->cache_mode != BNET_CACHE_MODE_NO_STORE &&
+                        req->cache_mode != BNET_CACHE_MODE_BYPASS;
+    bnet_cache_t* cache = cache_allowed ? bnet_cache_global() : NULL;
+
     for (;;) {
         if (bnet_is_canceled(req->is_canceled, req->cancel_user))
             return http_fail(req, BNET_ERR_ABORTED, "request canceled");
@@ -1735,26 +2232,183 @@ int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t*
                                            ? "unsupported URL scheme (only http/https)"
                                            : "invalid URL");
         }
-        char serialized[BNET_MAX_URL];
-        if (url_serialize(&u, serialized, sizeof(serialized)) != 0)
+        if (bnet_url_serialize(&u, current, sizeof(current)) != 0)
             return http_fail(req, BNET_ERR_INVALID, "URL too long");
-        snprintf(current, sizeof(current), "%s", serialized);
+
+        /* HSTS: upgrade http:// to https:// before any resource policy check. */
+        if (!u.https && u.port == 80 &&
+            bnet_hsts_should_upgrade(bnet_hsts_global(), u.host)) {
+            u.https = 1;
+            u.port = 443;
+            memcpy(u.scheme, "https", 6);
+            if (bnet_url_serialize(&u, current, sizeof(current)) != 0)
+                return http_fail(req, BNET_ERR_INVALID, "URL too long");
+            req->hsts_upgraded = 1;
+        }
+
+        /* Mixed content (subresources of an HTTPS document only; top-level
+         * navigations are never blocked): images/media are upgraded, active
+         * content (scripts, CSS, XHR/fetch, fonts, frames, workers, beacons)
+         * is blocked. */
+        if (req->initiator_url && req->initiator_url[0] && !req->is_navigation &&
+            req->resource_type != BNET_RT_DOCUMENT) {
+            char adjusted[BNET_MAX_URL];
+            int act = bnet_mixed_content_action(req->initiator_url, current,
+                                                req->resource_type, adjusted,
+                                                sizeof(adjusted));
+            if (act == BNET_MIXED_BLOCK) {
+                req->mixed_content_blocked = 1;
+                if (out_body) *out_body = NULL;
+                if (out_len) *out_len = 0;
+                return http_fail(req, BNET_ERR_BLOCKED,
+                                 "blocked insecure mixed-content subresource on HTTPS page");
+            }
+            if (act == BNET_MIXED_UPGRADE && adjusted[0] && strcmp(adjusted, current) != 0) {
+                if (bnet_url_parse(adjusted, &u) != BNET_OK)
+                    return http_fail(req, BNET_ERR_INVALID, "invalid upgraded URL");
+                snprintf(current, sizeof(current), "%s", adjusted);
+            }
+        }
+
+        /* CORS mode "same-origin": cross-origin requests never leave. */
+        if (req->cors_mode == BNET_CORS_MODE_SAME_ORIGIN) {
+            char origin[300];
+            origin[0] = '\0';
+            if (req->origin_override && req->origin_override[0])
+                snprintf(origin, sizeof(origin), "%s", req->origin_override);
+            else if (req->initiator_url)
+                (void)bnet_origin_serialize(req->initiator_url, origin, sizeof(origin));
+            if (origin[0]) {
+                int same = (!req->origin_override && req->initiator_url &&
+                            bnet_urls_same_origin(req->initiator_url, current));
+                if (!same) {
+                    req->cors_blocked = 1;
+                    if (out_body) *out_body = NULL;
+                    if (out_len) *out_len = 0;
+                    return http_fail(req, BNET_ERR_CORS,
+                                     "cross-origin request blocked (mode: same-origin)");
+                }
+            }
+        }
+
+        /* ---- HTTP cache lookup ---------------------------------------- */
+        bnet_cache_entry_t* cent = NULL;
+        int cache_usable = 0, cache_swr = 0;
+        int cache_ok = cache && method == BNET_METHOD_GET && req->stream == NULL;
+        int64_t lookup_now = bnet_time_sec();
+        if (cache_ok) {
+            if (req->cache_mode == BNET_CACHE_MODE_ONLY_IF_CACHED) {
+                cent = bnet_cache_lookup(cache, current, lookup_now, 2);
+                if (!cent) {
+                    if (out_body) *out_body = NULL;
+                    if (out_len) *out_len = 0;
+                    return http_fail(req, BNET_ERR_CACHE_MISS,
+                                     "resource not available in cache (only-if-cached)");
+                }
+                cache_usable = 1;
+            } else if (req->cache_mode != BNET_CACHE_MODE_RELOAD) {
+                cent = bnet_cache_lookup(cache, current, lookup_now, 1);
+                if (cent) {
+                    if (bnet_cache_entry_is_fresh(cent, lookup_now)) cache_usable = 1;
+                    else if (bnet_cache_entry_is_usable_stale(cent, lookup_now)) {
+                        cache_usable = 1;
+                        cache_swr = 1;
+                    }
+                    if (!cache_usable) {
+                        bnet_cache_entry_release(cent);
+                        cent = NULL;
+                    }
+                }
+                if (!cache_usable) {
+                    /* Keep any stale entry with validators for a conditional
+                     * request; without validators it is refetched normally. */
+                    cent = bnet_cache_lookup(cache, current, lookup_now, 2);
+                    if (cent && !bnet_cache_meta_has_validator(bnet_cache_entry_meta(cent))) {
+                        bnet_cache_entry_release(cent);
+                        cent = NULL;
+                    }
+                }
+            } else {
+                /* Normal reload: validate with the server even if fresh, except
+                 * for fresh immutable responses (Cache-Control: immutable). */
+                cent = bnet_cache_lookup(cache, current, lookup_now, 2);
+                if (cent) {
+                    const bnet_cache_meta_t* rm = bnet_cache_entry_meta(cent);
+                    if (rm->immutable && bnet_cache_entry_is_fresh(cent, lookup_now)) {
+                        cache_usable = 1;
+                    } else if (!bnet_cache_meta_has_validator(rm)) {
+                        bnet_cache_entry_release(cent);
+                        cent = NULL;
+                    }
+                }
+            }
+        }
+
+        if (cache_usable && cent) {
+            const bnet_cache_meta_t* m = bnet_cache_entry_meta(cent);
+            size_t blen = 0;
+            const uint8_t* bdy = bnet_cache_entry_body(cent, &blen);
+            uint8_t* copy = NULL;
+            if (out_body) {
+                if (blen > 0) {
+                    copy = (uint8_t*)malloc(blen);
+                    if (!copy) {
+                        bnet_cache_entry_release(cent);
+                        return http_fail(req, BNET_ERR_NOMEM, "out of memory copying cached body");
+                    }
+                    if (bdy) memcpy(copy, bdy, blen);
+                }
+                *out_body = copy;
+            }
+            if (out_len) *out_len = blen;
+            req->status = m->status;
+            bnet_copy_error(req->content_type, sizeof(req->content_type), m->content_type);
+            req->content_length = (int64_t)blen;
+            req->received = blen;
+            req->from_cache = 1;
+            req->cache_status = cache_swr ? BNET_CACHE_STATUS_STALE : BNET_CACHE_STATUS_HIT;
+            snprintf(req->final_url, sizeof(req->final_url), "%s", current);
+            req->redirect_count = redirects;
+            if (req->progress) req->progress(req->progress_user, blen, (int64_t)blen);
+            bnet_cache_entry_release(cent);
+            return BNET_OK;
+        }
+
+        req->if_none_match = NULL;
+        req->if_modified_since = NULL;
+        if (cent) {
+            const bnet_cache_meta_t* m = bnet_cache_entry_meta(cent);
+            if (m->etag[0]) req->if_none_match = m->etag;
+            if (m->last_modified[0]) req->if_modified_since = m->last_modified;
+        }
+
         int redirect = 0;
         char location[BNET_MAX_URL];
         location[0] = '\0';
+        http_cache_headers_t ch;
         int rc = http_exchange(&u, current, req, method, body, body_len, jar, deadline,
                                follow, max_redir - redirects, out_body, out_len,
-                               &redirect, location, sizeof(location));
+                               &redirect, location, sizeof(location), &ch);
+        req->if_none_match = NULL;
+        req->if_modified_since = NULL;
         if (rc != BNET_OK) {
+            if (cent) bnet_cache_entry_release(cent);
             if (out_body) *out_body = NULL;
             if (out_len) *out_len = 0;
             return rc;
         }
+        if (!cache_ok) req->cache_status = BNET_CACHE_STATUS_BYPASS;
+
         if (redirect) {
-            if (bnet_resolve_url(current, location, next, sizeof(next)) != BNET_OK)
+            if (cent) bnet_cache_entry_release(cent);
+            if (bnet_resolve_url(current, location, next, sizeof(next)) != BNET_OK) {
+                if (out_body) *out_body = NULL;
+                if (out_len) *out_len = 0;
                 return http_fail(req, BNET_ERR_INVALID, "invalid redirect Location");
+            }
             int st = req->status;
-            if (st == 303 || ((st == 301 || st == 302) && method == BNET_METHOD_POST)) {
+            if (st == 303 || ((st == 301 || st == 302) && method != BNET_METHOD_GET &&
+                              method != BNET_METHOD_HEAD)) {
                 method = BNET_METHOD_GET;
                 body = NULL;
                 body_len = 0;
@@ -1766,8 +2420,193 @@ int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t*
             if (out_len) *out_len = 0;
             continue;
         }
+
+        int64_t resp_now = bnet_time_sec();
+
+        /* 304 Not Modified: refresh metadata and serve the cached body. */
+        if (req->status == 304 && cent) {
+            const bnet_cache_meta_t* oldm = bnet_cache_entry_meta(cent);
+            bnet_cache_meta_t nm = *oldm;
+            bnet_cache_meta_refresh(&nm, ch.cache_control, ch.expires, ch.date, ch.etag,
+                                    ch.last_modified, resp_now);
+            (void)bnet_cache_update(cache, current, &nm, resp_now);
+            size_t blen = 0;
+            const uint8_t* bdy = bnet_cache_entry_body(cent, &blen);
+            uint8_t* copy = NULL;
+            if (out_body) {
+                if (blen > 0) {
+                    copy = (uint8_t*)malloc(blen);
+                    if (!copy) {
+                        bnet_cache_entry_release(cent);
+                        return http_fail(req, BNET_ERR_NOMEM, "out of memory copying cached body");
+                    }
+                    if (bdy) memcpy(copy, bdy, blen);
+                }
+                *out_body = copy;
+            }
+            if (out_len) *out_len = blen;
+            req->status = oldm->status;
+            bnet_copy_error(req->content_type, sizeof(req->content_type), oldm->content_type);
+            req->content_length = (int64_t)blen;
+            req->received = blen;
+            req->from_cache = 1;
+            req->cache_status = BNET_CACHE_STATUS_REVALIDATED;
+            snprintf(req->final_url, sizeof(req->final_url), "%s", current);
+            req->redirect_count = redirects;
+            if (req->progress) req->progress(req->progress_user, blen, (int64_t)blen);
+            bnet_cache_entry_release(cent);
+            return BNET_OK;
+        }
+
+        /* Cache the final network response (GET, buffered body, no stream). */
+        if (cache_ok && out_body && out_len) {
+            req->cache_status = BNET_CACHE_STATUS_MISS;
+            bnet_cache_meta_t meta;
+            if (bnet_cache_meta_from_response(&meta, req->status, ch.cache_control, ch.expires,
+                                              ch.date, ch.etag, ch.last_modified,
+                                              req->content_type, resp_now)) {
+                (void)bnet_cache_put(cache, current, &meta, *out_body, *out_len);
+            }
+        }
+        if (cent) bnet_cache_entry_release(cent);
         snprintf(req->final_url, sizeof(req->final_url), "%s", current);
         req->redirect_count = redirects;
         return BNET_OK;
     }
+}
+
+/* Sends a CORS preflight (OPTIONS) request and validates the response. */
+int bnet_cors_preflight_fetch(const char* url, const char* request_origin,
+                              const char* method, const char* requested_headers,
+                              int credentials, int timeout_ms,
+                              char* error, size_t error_cap) {
+    if (error && error_cap) error[0] = '\0';
+    if (!url || !request_origin || !method) return BNET_ERR_INVALID;
+    char headers[2048];
+    int n = bnet_cors_build_preflight_headers(request_origin, method, requested_headers,
+                                              headers, sizeof(headers));
+    if (n < 0) return BNET_ERR_INVALID;
+    bnet_request_t req;
+    bnet_request_init(&req);
+    req.method = BNET_METHOD_OPTIONS;
+    req.follow_redirects = 1;
+    req.max_redirects = BNET_DEFAULT_MAX_REDIRECTS;
+    req.timeout_ms = timeout_ms > 0 ? timeout_ms : BNET_DEFAULT_TIMEOUT_MS;
+    req.extra_headers = headers;
+    req.cache_mode = BNET_CACHE_MODE_BYPASS;
+    req.resource_type = BNET_RT_XHR;
+    req.credentials_mode = credentials ? BNET_CRED_INCLUDE : BNET_CRED_OMIT;
+    uint8_t* body = NULL;
+    size_t len = 0;
+    int rc = bnet_fetch(url, &req, &body, &len);
+    bnet_free(body);
+    if (rc != BNET_OK) {
+        if (error && error_cap)
+            snprintf(error, error_cap, "%s", req.error[0] ? req.error : bnet_strerror(rc));
+        return rc;
+    }
+    if (req.status < 200 || req.status > 299) {
+        if (error && error_cap)
+            snprintf(error, error_cap, "CORS preflight failed with HTTP %d", req.status);
+        return BNET_ERR_CORS;
+    }
+    int crc = bnet_cors_check_preflight(request_origin, credentials ? 1 : 0, method,
+                                        requested_headers, req.cors_allow_origin,
+                                        req.cors_allow_credentials, req.cors_allow_methods,
+                                        req.cors_allow_headers);
+    if (crc != BNET_OK) {
+        if (error && error_cap) snprintf(error, error_cap, "CORS preflight rejected by server");
+        return crc;
+    }
+    return BNET_OK;
+}
+
+int bnet_fetch(const char* url, bnet_request_t* req, uint8_t** out_body, size_t* out_len) {
+    if (out_body) *out_body = NULL;
+    if (out_len) *out_len = 0;
+    if (!req || !url || !url[0]) return BNET_ERR_INVALID;
+    req->error[0] = '\0';
+    req->final_url[0] = '\0';
+    req->content_type[0] = '\0';
+    req->status = 0;
+    req->content_length = -1;
+    req->received = 0;
+    req->cert_warning = 0;
+    req->cert_warning_text[0] = '\0';
+    req->redirect_count = 0;
+    req->reused_connection = 0;
+    req->from_cache = 0;
+    req->cache_status = BNET_CACHE_STATUS_NONE;
+    req->cors_blocked = 0;
+    req->mixed_content_blocked = 0;
+    req->hsts_upgraded = 0;
+    req->cors_allow_origin[0] = '\0';
+    req->cors_allow_credentials[0] = '\0';
+    req->cors_allow_methods[0] = '\0';
+    req->cors_allow_headers[0] = '\0';
+    req->response_referrer_policy[0] = '\0';
+    req->if_none_match = NULL;
+    req->if_modified_since = NULL;
+    if (!http_method_valid(req->method))
+        return http_fail(req, BNET_ERR_INVALID, "invalid HTTP method");
+    if (http_method_has_body(req->method) && !req->body && req->body_len > 0)
+        return http_fail(req, BNET_ERR_INVALID, "request body pointer is NULL");
+    if (req->priority < 0) req->priority = bnet_priority_for_resource(req->resource_type);
+
+    bnet_limiter_t* limiter = (bnet_limiter_t*)req->limiter;
+    if (limiter) {
+        int lrc = bnet_limiter_begin(limiter, req->priority);
+        if (lrc != 0) {
+            const char* msg = bnet_limiter_message(limiter);
+            return http_fail(req, BNET_ERR_LIMIT, msg && msg[0] ? msg : "per-tab network limit exceeded");
+        }
+    }
+
+    int rc = BNET_OK;
+    int dedup = 0;
+    char key[BNET_MAX_URL];
+    bnet_cache_t* cache = NULL;
+    key[0] = '\0';
+    if (!req->disable_cache && req->cache_mode != BNET_CACHE_MODE_NO_STORE &&
+        req->cache_mode != BNET_CACHE_MODE_BYPASS && req->method == BNET_METHOD_GET &&
+        req->stream == NULL) {
+        cache = bnet_cache_global();
+        if (cache) {
+            bnet_url_t u;
+            if (bnet_url_parse(url, &u) == BNET_OK &&
+                bnet_url_serialize(&u, key, sizeof(key)) == 0)
+                dedup = 1;
+        }
+    }
+    if (!dedup) {
+        rc = bnet_fetch_core(url, req, out_body, out_len);
+    } else {
+        /* Coalesce identical in-flight GETs: one owner performs the fetch;
+         * waiters re-check the cache after the owner publishes/leaves. */
+        uint64_t limit_ms = req->timeout_ms > 0 ? (uint64_t)req->timeout_ms
+                                                : (uint64_t)BNET_DEFAULT_TIMEOUT_MS;
+        uint64_t waited = 0;
+        for (;;) {
+            int role = bnet_cache_inflight_enter(cache, key);
+            if (role == 1) {
+                rc = bnet_fetch_core(url, req, out_body, out_len);
+                bnet_cache_inflight_leave(cache, key);
+                break;
+            }
+            if (role < 0) {
+                rc = bnet_fetch_core(url, req, out_body, out_len);
+                break;
+            }
+            if (waited >= limit_ms) {
+                rc = http_fail(req, BNET_ERR_TIMEOUT, "timed out waiting for in-flight request");
+                break;
+            }
+            uint64_t slice = 100;
+            if (slice > limit_ms - waited) slice = limit_ms - waited;
+            (void)bnet_cache_inflight_wait(cache, key, slice);
+            waited += slice;
+        }
+    }
+    if (limiter) bnet_limiter_end(limiter, rc == BNET_OK ? req->received : 0);
+    return rc;
 }

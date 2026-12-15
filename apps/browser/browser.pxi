@@ -2,16 +2,17 @@
 name           = browser
 title          = "Neko Browse"
 author         = "Pixel Neko OS"
-version        = "0.1.0"
+version        = "3.0.0"
 ring           = 3
 subsystem      = GUI
 flags          = SINGLE_INST | RESIZABLE
-stack_size     = 256K
-heap_init_size = 4M
-def_w          = 680
-def_h          = 430
+stack_size     = 1M
+heap_init_size = 16M
+heap_max       = 4G
+def_w          = 980
+def_h          = 660
 min_w          = 460
-min_h          = 220
+min_h          = 260
 
 [icon]
 row00 = ................

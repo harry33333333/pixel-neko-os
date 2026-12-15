@@ -1,0 +1,32 @@
+#!/bin/bash
+# Host tests for Phase A2/A3/A4/A6 kernel+SDK changes (no QEMU required).
+set -u
+export PATH="/c/msys64/usr/bin:$PATH"
+cd "$(dirname "$0")/.." || exit 1
+OUT="${TMPDIR:-/tmp}/neko-kernel-tests"
+mkdir -p "$OUT"
+RC=0
+
+echo "== test_kernel_abi =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -I. scripts/test_kernel_abi.c -o "$OUT/test_kernel_abi.exe" &&
+    "$OUT/test_kernel_abi.exe" || RC=1
+
+echo "== test_dns_parse =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinclude scripts/test_dns_parse.c \
+    net/dns_parse.c -o "$OUT/test_dns_parse.exe" &&
+    "$OUT/test_dns_parse.exe" || RC=1
+
+echo "== test_time_logic =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iscripts/host_stubs -Iinclude \
+    scripts/test_time_logic.c kernel/time/time.c -o "$OUT/test_time_logic.exe" &&
+    "$OUT/test_time_logic.exe" || RC=1
+
+echo "== test_mkpxe =="
+python3 scripts/test_mkpxe.py || RC=1
+
+echo "== test_vm_logic =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iscripts/host_stubs_vm -Iinclude \
+    scripts/test_vm_logic.c kernel/mm/vm.c -o "$OUT/test_vm_logic.exe" &&
+    "$OUT/test_vm_logic.exe" || RC=1
+
+exit $RC

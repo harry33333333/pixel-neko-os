@@ -1,0 +1,345 @@
+/* Image cache implementation. */
+#include "image_cache.h"
+#include "svg.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#include <ctype.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
+#include "stb_image.h"
+
+#include <webp/decode.h>
+
+enum { IMG_FAILED = 0, IMG_BITMAP = 1, IMG_SVG = 2 };
+
+struct neko_image {
+    char     *url;
+    int       kind;
+    int       width, height;   /* intrinsic CSS px */
+    uint32_t *pixels;          /* bitmap, straight 0xAARRGGBB, pxw x pxh */
+    int       pxw, pxh;
+    neko_svg *svg;
+    /* cached SVG raster */
+    uint32_t *raster;
+    int       rw, rh;
+};
+
+struct neko_image_cache {
+    neko_resource_fn load;
+    void *user;
+    neko_image **items;
+    size_t count, cap;
+};
+
+#define NEKO_ERR_STR ""
+
+static char *dupstr(const char *s)
+{
+    if(!s) s = "";
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if(p) memcpy(p, s, n);
+    return p;
+}
+
+static uint32_t word_from_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static uint32_t *convert_rgba(const uint8_t *rgba, int w, int h)
+{
+    uint32_t *out = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+    if(!out) return NULL;
+    for(size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++)
+        out[i] = word_from_rgba(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
+    return out;
+}
+
+static int looks_like_svg(const uint8_t *data, size_t len)
+{
+    size_t i = 0;
+    if(len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;
+    while(i < len && isspace((unsigned char)data[i])) i++;
+    if(i + 4 <= len && strncmp((const char *)data + i, "<svg", 4) == 0) return 1;
+    if(i + 5 <= len && strncmp((const char *)data + i, "<?xml", 5) == 0)
+    {
+        /* search for <svg within first 2 KiB */
+        size_t lim = len < 2048 ? len : 2048;
+        for(size_t k = i; k + 4 <= lim; k++)
+            if(strncmp((const char *)data + k, "<svg", 4) == 0) return 1;
+    }
+    return 0;
+}
+
+neko_image *neko_image_decode(const uint8_t *data, size_t len, const char *url)
+{
+    if(!data || len < 4) return NULL;
+    neko_image *img = (neko_image *)calloc(1, sizeof(*img));
+    if(!img) return NULL;
+    img->url = dupstr(url ? url : "");
+
+    if(looks_like_svg(data, len))
+    {
+        img->svg = neko_svg_load((const char *)data, len, 0, 0);
+        if(img->svg)
+        {
+            float w = 0, h = 0;
+            neko_svg_size(img->svg, &w, &h);
+            img->kind = IMG_SVG;
+            img->width = (int)ceilf(w);
+            img->height = (int)ceilf(h);
+            return img;
+        }
+    }
+
+    /* WebP (RIFF....WEBP) */
+    if(len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0)
+    {
+        int w = 0, h = 0;
+        uint8_t *rgba = WebPDecodeRGBA(data, len, &w, &h);
+        if(rgba && w > 0 && h > 0)
+        {
+            img->pixels = convert_rgba(rgba, w, h);
+            img->pxw = w; img->pxh = h; img->width = w; img->height = h;
+            WebPFree(rgba);
+            if(img->pixels) { img->kind = IMG_BITMAP; return img; }
+        }
+        else if(rgba) WebPFree(rgba);
+    }
+
+    /* PNG/JPEG/GIF via stb_image */
+    int w = 0, h = 0, comp = 0;
+    unsigned char *rgba = stbi_load_from_memory(data, (int)len, &w, &h, &comp, 4);
+    if(!rgba && w == 0 && len > 12)
+    {
+        /* stb_image fails for some WebP streams; try libwebp unconditionally */
+        int ww = 0, hh = 0;
+        uint8_t *wr = WebPDecodeRGBA(data, len, &ww, &hh);
+        if(wr && ww > 0 && hh > 0)
+        {
+            img->pixels = convert_rgba(wr, ww, hh);
+            img->pxw = ww; img->pxh = hh; img->width = ww; img->height = hh;
+            WebPFree(wr);
+            if(img->pixels) { img->kind = IMG_BITMAP; return img; }
+        }
+        else if(wr) WebPFree(wr);
+    }
+    if(rgba && w > 0 && h > 0)
+    {
+        img->pixels = convert_rgba(rgba, w, h);
+        img->pxw = w; img->pxh = h; img->width = w; img->height = h;
+        stbi_image_free(rgba);
+        if(img->pixels) { img->kind = IMG_BITMAP; return img; }
+    }
+    else if(rgba) stbi_image_free(rgba);
+
+    img->kind = IMG_FAILED;
+    return img;
+}
+
+neko_image_cache *neko_image_cache_create(neko_resource_fn load, void *user)
+{
+    neko_image_cache *c = (neko_image_cache *)calloc(1, sizeof(*c));
+    if(!c) return NULL;
+    c->load = load;
+    c->user = user;
+    return c;
+}
+
+void neko_image_destroy_decoded(neko_image *img)
+{
+    if(!img) return;
+    free(img->url);
+    free(img->pixels);
+    free(img->raster);
+    if(img->svg) neko_svg_destroy(img->svg);
+    free(img);
+}
+
+void neko_image_cache_clear(neko_image_cache *cache)
+{
+    if(!cache) return;
+    for(size_t i = 0; i < cache->count; i++) neko_image_destroy_decoded(cache->items[i]);
+    cache->count = 0;
+}
+
+void neko_image_cache_destroy(neko_image_cache *cache)
+{
+    if(!cache) return;
+    neko_image_cache_clear(cache);
+    free(cache->items);
+    free(cache);
+}
+
+neko_image *neko_image_cache_get(neko_image_cache *cache, const char *url, const char *referrer)
+{
+    if(!cache || !url || !*url) return NULL;
+    for(size_t i = 0; i < cache->count; i++)
+        if(strcmp(cache->items[i]->url, url) == 0) return cache->items[i];
+
+    neko_image *img = NULL;
+    if(cache->load)
+    {
+        neko_resource_response resp;
+        memset(&resp, 0, sizeof(resp));
+        if(cache->load(cache->user, NEKO_RES_IMAGE, url, referrer ? referrer : "", &resp) == 0 && resp.data && resp.len > 0)
+        {
+            img = neko_image_decode(resp.data, resp.len, url);
+        }
+        if(resp.release) resp.release(&resp);
+    }
+    if(!img)
+    {
+        img = (neko_image *)calloc(1, sizeof(*img));
+        if(!img) return NULL;
+        img->url = dupstr(url);
+        img->kind = IMG_FAILED;
+    }
+    if(cache->count == cache->cap)
+    {
+        size_t ncap = cache->cap ? cache->cap * 2 : 32;
+        neko_image **ni = (neko_image **)realloc(cache->items, ncap * sizeof(*ni));
+        if(!ni) { neko_image_destroy_decoded(img); return NULL; }
+        cache->items = ni; cache->cap = ncap;
+    }
+    cache->items[cache->count++] = img;
+    return img;
+}
+
+int neko_image_is_ok(const neko_image *img) { return img && img->kind != IMG_FAILED; }
+float neko_image_width(const neko_image *img) { return img ? (float)img->width : 0; }
+float neko_image_height(const neko_image *img) { return img ? (float)img->height : 0; }
+const char *neko_image_url(const neko_image *img) { return img && img->url ? img->url : ""; }
+int neko_image_is_svg(const neko_image *img) { return img && img->kind == IMG_SVG; }
+
+/* ------------------------------------------------------------------ */
+/* Blitting                                                            */
+/* ------------------------------------------------------------------ */
+
+static inline void blend_pixel_alpha(uint32_t *dst, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa)
+{
+    if(sa == 0) return;
+    if(sa >= 255) { *dst = 0xFF000000u | (sr << 16) | (sg << 8) | sb; return; }
+    uint32_t d = *dst;
+    uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+    uint32_t ia = 255 - sa;
+    dr = (sr * sa + dr * ia + 127) / 255;
+    dg = (sg * sa + dg * ia + 127) / 255;
+    db = (sb * sa + db * ia + 127) / 255;
+    *dst = 0xFF000000u | (dr << 16) | (dg << 8) | db;
+}
+
+/* Draw a straight-alpha bitmap into dest rect with bilinear filtering. */
+static void blit_bitmap(const uint32_t *src, int sw, int sh,
+                        uint32_t *pixels, int stride, int width, int height,
+                        float dx, float dy, float dw, float dh, float opacity,
+                        int cx0, int cy0, int cx1, int cy1)
+{
+    if(!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || opacity <= 0) return;
+    if(opacity > 1) opacity = 1;
+    int x0 = (int)floorf(dx), y0 = (int)floorf(dy);
+    int x1 = (int)ceilf(dx + dw), y1 = (int)ceilf(dy + dh);
+    if(x0 < cx0) x0 = cx0;
+    if(y0 < cy0) y0 = cy0;
+    if(x1 > cx1) x1 = cx1;
+    if(y1 > cy1) y1 = cy1;
+    if(x0 < 0) x0 = 0;
+    if(y0 < 0) y0 = 0;
+    if(x1 > width) x1 = width;
+    if(y1 > height) y1 = height;
+    if(x1 <= x0 || y1 <= y0) return;
+
+    float sx = (float)sw / dw, sy = (float)sh / dh;
+    for(int y = y0; y < y1; y++)
+    {
+        uint32_t *drow = pixels + (size_t)y * (size_t)stride;
+        float v = ((float)y + 0.5f - dy) * sy - 0.5f;
+        if(v < 0) v = 0;
+        if(v > (float)(sh - 1)) v = (float)(sh - 1);
+        int iy = (int)v, iy1 = iy + 1 < sh ? iy + 1 : iy;
+        float fy = v - (float)iy;
+        for(int x = x0; x < x1; x++)
+        {
+            float u = ((float)x + 0.5f - dx) * sx - 0.5f;
+            if(u < 0) u = 0;
+            if(u > (float)(sw - 1)) u = (float)(sw - 1);
+            int ix = (int)u, ix1 = ix + 1 < sw ? ix + 1 : ix;
+            float fx = u - (float)ix;
+            uint32_t p00 = src[(size_t)iy * sw + ix], p10 = src[(size_t)iy * sw + ix1];
+            uint32_t p01 = src[(size_t)iy1 * sw + ix], p11 = src[(size_t)iy1 * sw + ix1];
+            /* bilinear interpolation in premultiplied space */
+            float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+            float a00 = (float)(p00 >> 24) / 255.0f, a10 = (float)(p10 >> 24) / 255.0f;
+            float a01 = (float)(p01 >> 24) / 255.0f, a11 = (float)(p11 >> 24) / 255.0f;
+            float a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+            if(a <= 0) continue;
+            float r = ((p00 >> 16) & 0xFF) * a00 * w00 + ((p10 >> 16) & 0xFF) * a10 * w10 +
+                      ((p01 >> 16) & 0xFF) * a01 * w01 + ((p11 >> 16) & 0xFF) * a11 * w11;
+            float g = ((p00 >> 8) & 0xFF) * a00 * w00 + ((p10 >> 8) & 0xFF) * a10 * w10 +
+                      ((p01 >> 8) & 0xFF) * a01 * w01 + ((p11 >> 8) & 0xFF) * a11 * w11;
+            float b = (p00 & 0xFF) * a00 * w00 + (p10 & 0xFF) * a10 * w10 +
+                      (p01 & 0xFF) * a01 * w01 + (p11 & 0xFF) * a11 * w11;
+            float oa = a * opacity;
+            uint32_t ia = (uint32_t)((1.0f - oa) * 255.0f + 0.5f);
+            uint32_t d = drow[x];
+            uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+            uint32_t nr = (uint32_t)(r * opacity + 0.5f) + (dr * ia + 127) / 255;
+            uint32_t ng = (uint32_t)(g * opacity + 0.5f) + (dg * ia + 127) / 255;
+            uint32_t nb = (uint32_t)(b * opacity + 0.5f) + (db * ia + 127) / 255;
+            if(nr > 255) nr = 255;
+            if(ng > 255) ng = 255;
+            if(nb > 255) nb = 255;
+            drow[x] = 0xFF000000u | (nr << 16) | (ng << 8) | nb;
+        }
+    }
+}
+
+void neko_image_draw(neko_image *img, uint32_t *pixels, int stride, int width, int height,
+                     float dx, float dy, float dw, float dh, float opacity,
+                     int cx0, int cy0, int cx1, int cy1)
+{
+    if(!img || !pixels || img->kind == IMG_FAILED || dw <= 0 || dh <= 0) return;
+    if(img->kind == IMG_BITMAP)
+    {
+        blit_bitmap(img->pixels, img->pxw, img->pxh, pixels, stride, width, height,
+                    dx, dy, dw, dh, opacity, cx0, cy0, cx1, cy1);
+        return;
+    }
+    if(img->kind == IMG_SVG && img->svg)
+    {
+        int rw = (int)ceilf(dw), rh = (int)ceilf(dh);
+        if(rw < 1) rw = 1;
+        if(rh < 1) rh = 1;
+        if(rw > 4096) rw = 4096;
+        if(rh > 4096) rh = 4096;
+        if(!img->raster || img->rw != rw || img->rh != rh)
+        {
+            uint32_t *raster = NULL;
+            if(neko_svg_render(img->svg, rw, rh, 0xFF000000u, NULL, &raster) == 0 && raster)
+            {
+                free(img->raster);
+                img->raster = raster; img->rw = rw; img->rh = rh;
+            }
+        }
+        if(img->raster)
+        {
+            blit_bitmap(img->raster, img->rw, img->rh, pixels, stride, width, height,
+                        dx, dy, (float)img->rw, (float)img->rh, opacity, cx0, cy0, cx1, cy1);
+        }
+    }
+}
+
+void neko_argb_blit(const uint32_t *src, int sw, int sh, uint32_t *pixels, int stride,
+                    int width, int height, float dx, float dy, float dw, float dh,
+                    float opacity, int cx0, int cy0, int cx1, int cy1)
+{
+    if(!src || sw <= 0 || sh <= 0) return;
+    blit_bitmap(src, sw, sh, pixels, stride, width, height, dx, dy, dw, dh, opacity, cx0, cy0, cx1, cy1);
+}

@@ -1,0 +1,27 @@
+/* Base stylesheet shared by the reduced test pages. */
+@import url("theme.css");
+
+html, body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: "Microsoft YaHei", "Noto Sans SC", Arial, sans-serif;
+  font-size: 14px;
+  color: #222222;
+  background-color: #ffffff;
+}
+
+a {
+  color: #2440b3;
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+img {
+  border: 0;
+}

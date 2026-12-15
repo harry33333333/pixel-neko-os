@@ -14,6 +14,10 @@
 #define PXE_ABI_VERSION_1_0    0x0100u
 #define PXE_ARCH_X86_64        0x8664u
 
+/* Phase A2: heap_max_size semantics (backwards compatible: old images carry 0). */
+#define PXE_HEAP_MAX_DEFAULT   (1024u * 1024u * 1024u)
+#define PXE_HEAP_MAX_LIMIT     (4u * 1024u * 1024u * 1024u)
+
 /* Privilege ring (exec_ring) */
 #define PXE_RING_0             0u  /* Kernel-mode process (sysinfo.pxe, install.pxe, taskmgr.pxe) */
 #define PXE_RING_3             3u  /* User-mode isolated process (default) */
@@ -49,7 +53,8 @@ typedef struct __attribute__((packed)) {
     uint32_t checksum_crc32;   /* 0x30: Whole-file IEEE 802.3 CRC32 (bytes 0x30..0x33 zeroed) */
     char     app_name[32];     /* 0x34: Short application name */
     char     app_version[16];  /* 0x54: Version string */
-    uint8_t  reserved[28];     /* 0x64..0x7F: Reserved (0) */
+    uint8_t  reserved[20];     /* 0x64..0x77: Reserved (0) */
+    uint64_t heap_max_size;    /* 0x78: Max sbrk heap bytes; 0 = legacy default 1 GiB, max 4 GiB */
 } pxe_header_t;
 
 typedef struct __attribute__((packed)) {
@@ -66,4 +71,3 @@ _Static_assert(sizeof(pxe_resource_t) == 384, "pxe_resource_t must be 384 bytes"
 #endif
 
 #endif /* _PXE_FORMAT_H */
-

@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     outputs:
       version: ${{ steps.build.outputs.version }}
     steps:
@@ -34,36 +34,44 @@ jobs:
           # No Microsoft packages are needed by this workflow.
           sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -delete
           sudo apt-get update
-          sudo apt-get install -y gcc g++ nasm python3 xorriso qemu-system-x86 ffmpeg tcpdump
+          sudo apt-get install -y gcc g++ clang lld cmake ninja-build nasm python3 python3-pip xorriso qemu-system-x86 ffmpeg tcpdump
+          python3 -m pip install --user --break-system-packages "fonttools==4.59.0"
       - name: Verify NV43 driver logic
         run: |
           gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fno-pie -no-pie \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Isdk/ddk/include scripts/test_nv43.c -o "$RUNNER_TEMP/test-nv43"
           "$RUNNER_TEMP/test-nv43"
-      - name: Verify browser parsers
+      - name: Verify kernel A2-A6 host logic
         run: |
-          gcc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-builtin -fvisibility=hidden -no-pie \
-            -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Isdk/include -Iapps/browser scripts/test_browser.c \
-            apps/browser/web.c apps/browser/layout.c sdk/libpxe/str.c -o "$RUNNER_TEMP/test-browser"
-          "$RUNNER_TEMP/test-browser"
-      - name: Verify browser engine
+          bash scripts/test_kernel_a2a6.sh
+      - name: Verify licenses, fonts and WPT manifest
         run: |
-          gcc -std=gnu11 -O1 -g -Wall -Wextra -Iapps/browser -Iapps/browser/third_party/stb \
-            apps/browser/engine/test_engine.c \
-            apps/browser/engine/dom.c apps/browser/engine/style.c apps/browser/engine/font.c \
-            apps/browser/engine/img.c apps/browser/engine/forms.c apps/browser/engine/layout.c \
-            apps/browser/engine/paint.c apps/browser/engine/engine.c \
-            -o "$RUNNER_TEMP/test-engine"
-          "$RUNNER_TEMP/test-engine"
-          gcc -std=gnu11 -O1 -g -Wall -Wextra -Iapps/browser -Iapps/browser/third_party/stb \
-            apps/browser/js/test_js.c apps/browser/js/js_runtime.c apps/browser/js/js_dom.c \
-            apps/browser/engine/dom.c apps/browser/engine/style.c apps/browser/engine/font.c \
-            apps/browser/engine/img.c apps/browser/engine/forms.c apps/browser/engine/layout.c \
-            apps/browser/engine/paint.c apps/browser/engine/engine.c \
-            -o "$RUNNER_TEMP/test-js"
-          "$RUNNER_TEMP/test-js"
+          python3 scripts/license_scan.py
+          python3 scripts/subset_fonts.py --check --strict-hash
+          python3 scripts/wpt_run.py --list
+      - name: Verify browser UI shell
+        run: |
+          gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function \
+            -Iapps/browser/ui \
+            apps/browser/ui/test_ui.c \
+            apps/browser/ui/browser_shell.c apps/browser/ui/shell_input.c \
+            apps/browser/ui/shell_render.c apps/browser/ui/shell_queue.c \
+            apps/browser/ui/bsettings.c apps/browser/ui/shell_store.c \
+            apps/browser/ui/urlbar.c -o "$RUNNER_TEMP/test-ui"
+          "$RUNNER_TEMP/test-ui"
+      - name: Verify browser network services
+        run: |
+          make -C tests/browser run
+      - name: Verify renderer and tab thread
+        run: |
+          JOBS="$(nproc)" bash scripts/tests/run_renderer_selftest.sh
+      - name: Verify JavaScript platform
+        run: |
+          bash tests/browser/js/run_all.sh --clean
+      - name: Verify mimalloc allocator
+        run: |
+          make -C tests/mimalloc run
       - name: Verify AAC-LC playback adapter
         run: |
           set -euo pipefail
@@ -78,7 +86,7 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          make iso 2>&1 | tee make.log
+          make -j"$(nproc)" CC=clang CXX=clang++ LD=ld.lld AR=ar USER_CC=clang iso 2>&1 | tee make.log
           version=$(sed -nE 's/^#define OS_BUILD[[:space:]]+"([0-9]+[A-Z][0-9]+[a-z]?)"$/\1/p' include/version.h)
           test -n "$version"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then

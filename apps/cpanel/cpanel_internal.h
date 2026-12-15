@@ -18,7 +18,7 @@
 
 /* Fixed width of the legacy general/display panel inside the wider window */
 #define CPANEL_GENERAL_PANEL_W 360
-#define CPANEL_GENERAL_MIN_H   380
+#define CPANEL_GENERAL_MIN_H   440
 #define CPANEL_NET_MIN_H       360
 #define CPANEL_WIFI_MIN_H      360
 
@@ -125,6 +125,16 @@ typedef struct {
     int wp_modal;
     char wp_path[128];
     int wp_len;
+
+    /* Phase A4: timezone selector and SNTP configuration. */
+    int tz_index;
+    char ntp_servers[PXE_NTP_SERVER_MAX];
+    uint32_t ntp_interval_sec;
+    int ntp_enabled;
+    int ntp_loaded;
+    int ntp_modal;
+    cpanel_edit_t ntp_edit;
+
     char notice[128];
     int zh;
 

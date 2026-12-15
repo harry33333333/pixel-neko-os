@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "description": "Pass-rate baseline for the WPT pure-testharness subset. pass_rate may only increase; update with scripts/wpt_run.py --update-baseline after an actual run. null means no run has been recorded for that mode yet.",
+  "wpt_repo": "https://github.com/web-platform-tests/wpt",
+  "wpt_commit": "494eb53f1674159fe70f23bd63d29d443feca0e4",
+  "manifest": "tests/browser/wpt_manifest.txt",
+  "updated": "2026-12-15",
+  "modes": {
+    "testharness": {
+      "mode": "testharness",
+      "generated": null,
+      "wpt_commit": "494eb53f1674159fe70f23bd63d29d443feca0e4",
+      "selected": 0,
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "pass_rate": null,
+      "note": "Not run yet: no JS/testharness-capable headless host runner is wired up. The Phase C/D renderer_selftest is a static renderer only. Run scripts/wpt_run.py --runner <cmd> --update-baseline once a harness runner exists; pass_rate is the fraction of selected test files that pass and must only increase."
+    },
+    "static_render_smoke": {
+      "generated": "2026-12-15T13:12:16Z",
+      "wpt_commit": "494eb53f1674159fe70f23bd63d29d443feca0e4",
+      "selected": 830,
+      "passed": 830,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "pass_rate": 1.0,
+      "mode": "static_render_smoke",
+      "note": "Recorded 2026-12-15T13:12:16Z with the renderer_selftest host build (temporary copy sha256 1bccb374356daf4f…): 830/830 selected pure-testharness files loaded and rendered in 146.4s. This is a static render smoke baseline only, NOT a WPT testharness assertion pass rate; the testharness pass rate stays null until a JS-capable runner is wired in. With --renderer, pass_rate is the fraction of selected files that render successfully."
+    }
+  }
+}

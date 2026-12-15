@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>如何评价 Neko Browse v3 渲染器？ — 精简版知乎问题页</title>
+<style>
+  :root { --zh-blue: #0066ff; --zh-ink: #121212; --zh-gray: #8590a6; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: "Noto Sans SC", "PingFang SC", sans-serif; color: var(--zh-ink); background: #f6f6f6; }
+  .topbar { position: fixed; left: 0; top: 0; right: 0; height: 52px; background: #ffffff; border-bottom: 1px solid #ebebeb; z-index: 20; }
+  .topbar .inner { display: flex; align-items: center; height: 52px; padding: 0 20px; gap: 16px; }
+  .logo { color: var(--zh-blue); font-size: 20px; font-weight: 700; }
+  .topbar a { color: #444444; font-size: 14px; }
+  .topbar .spacer { flex: 1; }
+  .topbar .ask { padding: 6px 14px; border-radius: 16px; background: var(--zh-blue); color: #ffffff; font-size: 13px; }
+  .page { width: 700px; margin: 72px auto 40px auto; }
+  .question { padding: 20px 24px; background: #ffffff; border-radius: 8px; box-shadow: 0 1px 3px rgba(18,18,18,0.08); }
+  .question h1 { margin: 0 0 10px 0; font-size: 22px; line-height: 30px; }
+  .question .desc { font-size: 14px; line-height: 24px; color: #444444; }
+  .question .stats { margin-top: 12px; font-size: 13px; color: var(--zh-gray); }
+  .answer { margin-top: 12px; padding: 20px 24px; background: #ffffff; border-radius: 8px; box-shadow: 0 1px 3px rgba(18,18,18,0.08); }
+  .author { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .avatar { width: 38px; height: 38px; border-radius: 19px; background-image: url("assets/logo.png"); background-size: cover; background-position: center; }
+  .author .name { font-size: 15px; font-weight: 700; }
+  .author .bio { font-size: 12px; color: var(--zh-gray); }
+  .content p { margin: 0 0 14px 0; font-size: 15px; line-height: 27px; }
+  .content img { width: 100%; height: auto; border-radius: 8px; margin: 6px 0 14px 0; }
+  .content blockquote { margin: 0 0 14px 0; padding: 10px 14px; border-left: 3px solid var(--zh-blue); background: #f4f8ff; color: #444444; }
+  .content code { padding: 1px 5px; border-radius: 3px; background: #f1f2f3; font-family: monospace; font-size: 13px; }
+  .actions { display: flex; gap: 12px; margin-top: 8px; font-size: 13px; color: var(--zh-gray); }
+  .btn-up { padding: 5px 14px; border-radius: 16px; background: #eaf2ff; color: var(--zh-blue); font-weight: 700; }
+  .side-card { position: fixed; right: 24px; top: 84px; width: 230px; padding: 16px; background: #ffffff; border-radius: 8px;
+               box-shadow: 0 4px 16px rgba(0,0,0,0.12); z-index: 30; }
+  .side-card h3 { margin: 0 0 8px 0; font-size: 15px; }
+  .side-card p { margin: 6px 0 12px 0; font-size: 13px; line-height: 20px; color: #555555; }
+  .side-card .login { display: block; text-align: center; padding: 8px 0; border-radius: 4px; background: var(--zh-blue); color: #ffffff; }
+  .close { float: right; width: 20px; height: 20px; line-height: 20px; text-align: center; color: #999999; }
+  .icon { display: inline-block; width: 16px; height: 16px; vertical-align: -3px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="inner">
+      <span class="logo">Neko 知乎</span>
+      <a href="/">首页</a><a href="/explore">发现</a><a href="/waiting">等待回答</a>
+      <span class="spacer"></span>
+      <input type="text" placeholder="搜索问题、话题或人" style="width: 220px; height: 32px; border: 0; padding: 0 12px; border-radius: 16px; background: #f6f6f6; color: #8590a6; font-size: 13px;">
+      <a class="ask" href="/write">提问</a>
+    </div>
+  </div>
+  <div class="page">
+    <div class="question">
+      <h1>如何评价 Neko Browse v3 渲染器？</h1>
+      <div class="desc">Neko Browse v3 使用 Lexbor 作为 DOM 唯一真源，litehtml 负责样式与布局，plutovg 负责矢量绘制，stb_truetype 渲染中文字体。这个精简复现页用于验证 SSR 正文、图片与作者信息的可读性。</div>
+      <div class="stats">12 个回答 · 345 关注 · 1.2 万浏览</div>
+    </div>
+    <div class="answer">
+      <div class="author">
+        <div class="avatar"></div>
+        <div>
+          <div class="name">Neko 渲染组</div>
+          <div class="bio">浏览器内核 / 图形渲染</div>
+        </div>
+      </div>
+      <div class="content">
+        <p>这个页面对应真实知乎问题页里我们不登录也能看到的 <strong>SSR 正文</strong>：标题、作者、正文、配图、标签与操作栏。正文的中英文混排、行距与段落间距都应清晰可读。</p>
+        <blockquote>提示：登录引导浮层使用 position: fixed + 遮罩与 overflow: hidden 锁定 body 滚动；本页用右上角的固定卡片模拟它，不影响正文阅读。</blockquote>
+        <p>在排版方面，段落里的 <code>inline code</code> 使用等宽字体；图片缩放后保持圆角；链接如 <a href="/question/1">另一个问题</a> 使用主题蓝色。行内 SVG 图标 <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><use href="#zh-star" x="0" y="0" width="24" height="24"/></svg> 来自同一文档里的 symbol 定义。</p>
+        <img src="assets/cover.png" width="652" height="367" alt="cover">
+        <p>第二段正文继续验证多行中文断行、标点避头尾与图片下方间距。更多内容需要登录后查看，本复现页不包含评论区动态加载、点赞交互与视频播放。</p>
+      </div>
+      <div class="actions">
+        <span class="btn-up">▲ 赞同 1.2 万</span><span>▼</span><span>添加评论</span><span>收藏</span><span>喜欢</span>
+      </div>
+    </div>
+  </div>
+  <svg width="0" height="0" style="position:absolute"><symbol id="zh-star" viewBox="0 0 24 24"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.2 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8z"/></symbol></svg>
+  <div class="side-card">
+    <span class="close">×</span>
+    <h3>登录 Neko 知乎</h3>
+    <p>登录后可以查看评论、关注问题和更多回答。未登录时正文仍可直接阅读。</p>
+    <a class="login" href="/signin">立即登录</a>
+  </div>
+</body>
+</html>

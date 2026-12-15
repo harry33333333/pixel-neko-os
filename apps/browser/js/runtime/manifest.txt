@@ -1,0 +1,6 @@
+# Neko Browse v3 JS runtime shims - executed in this order at context creation.
+# Format: <name> <path relative to this manifest>
+base base.js
+intl intl.js
+# Provided by assets-dev (skipped automatically when the bundle is absent):
+fake-indexeddb ../../third_party/fake-indexeddb/dist/neko-fake-indexeddb.js

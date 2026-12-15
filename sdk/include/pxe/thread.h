@@ -32,6 +32,10 @@ int  pxe_thread_create_ex(pxe_thread_t* out_tid, void* (*start_fn)(void*), void*
                           size_t stack_size, void* tls_base);
 void pxe_thread_exit(int status) __attribute__((noreturn));
 int  pxe_thread_join(pxe_thread_t tid, int* out_status);
+/* Set/read the current thread's FS (TLS) base. Threads created with a
+ * tls_base already start with it; use pxe_thread_set_tls for the main thread. */
+int  pxe_thread_set_tls(void* base);
+void* pxe_thread_get_tls(void);
 
 /* Low-level Futex primitives */
 int  pxe_futex_wait(volatile uint32_t* addr, uint32_t expected, uint64_t timeout_ns);

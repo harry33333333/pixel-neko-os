@@ -81,6 +81,14 @@ int  net_socket_close(uint32_t owner, int fd);
 int  net_socket_poll(uint32_t owner, neko_pollfd_t* fds, int nfds);
 void net_socket_release_owner(uint32_t owner);
 int  net_socket_state(uint32_t owner, int fd, int* error_out);
+int  net_socket_setopt(uint32_t owner, int fd, int opt, int value);
+int  net_socket_getopt(uint32_t owner, int fd, int opt);
+
+/* Phase A3 eventfd-like waker handles (pollable with POLLIN). */
+int  net_waker_open(uint32_t owner, uint32_t flags);
+int  net_waker_write(uint32_t owner, int handle, uint64_t value);
+int  net_waker_read(uint32_t owner, int handle, uint64_t* out_value);
+int  net_waker_close(uint32_t owner, int handle);
 
 /* Drivers register during network boot; receive is called from poll context. */
 int  net_register_netif(netif_t* nif);

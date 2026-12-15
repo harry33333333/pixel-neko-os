@@ -1,4 +1,5 @@
 #include "pxe.h"
+#include "neko_time.h"
 #include "apic.h"
 #include "audio.h"
 #include "blkdev.h"
@@ -53,7 +54,7 @@ extern int g_desktop_pattern;
 #include "gfx_accel.h"
 #include "audio.h"
 
-char g_clipboard[4096] = {0};
+char g_clipboard[NEKO_CLIPBOARD_MAX] = {0};
 
 /* Ring 0 PXE high-half slot arena: [0xFFFFFFFFC0000000 .. 0xFFFFFFFFE0000000) */
 #define PXE_R0_ARENA_BASE  0xFFFFFFFFC0000000ULL
@@ -253,7 +254,7 @@ static uint8_t pxe_bcd_to_bin(uint8_t b) {
     return (uint8_t)(((b >> 4) * 10U) + (b & 0x0FU));
 }
 
-int pxe_kern_get_rtc(pxe_rtc_time_t* out) {
+int pxe_kern_get_rtc_raw(pxe_rtc_time_t* out) {
     if (!out) return -1;
     uint64_t irq_flags = spin_lock_irqsave(&g_cmos_rtc_lock);
 
@@ -296,6 +297,16 @@ int pxe_kern_get_rtc(pxe_rtc_time_t* out) {
     out->hour   = hr;
     out->minute = min;
     out->second = sec;
+    return 0;
+}
+
+/* Phase A4: exposed RTC view is the SNTP-corrected wall clock converted to the
+ * configured local timezone (default Asia/Shanghai, UTC+8). */
+int pxe_kern_get_rtc(pxe_rtc_time_t* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    time_get_local_fields(&out->year, &out->month, &out->day,
+                          &out->hour, &out->minute, &out->second);
     return 0;
 }
 
@@ -1773,7 +1784,12 @@ static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t*
     if (heap_start < 0x0000000010000000ULL) heap_start = 0x0000000010000000ULL;
     proc->heap_base  = heap_start;
     proc->heap_brk   = heap_start;
-    proc->heap_limit = 0x0000000050000000ULL;
+    /* Phase A2: heap_max from .pxi (0 in legacy images => 1 GiB default). */
+    uint64_t heap_max = hdr->heap_max_size ? (uint64_t)hdr->heap_max_size
+                                           : (uint64_t)PXE_HEAP_MAX_DEFAULT;
+    if (heap_max < 1024ULL * 1024ULL) heap_max = 1024ULL * 1024ULL;
+    if (heap_max > (uint64_t)PXE_HEAP_MAX_LIMIT) heap_max = (uint64_t)PXE_HEAP_MAX_LIMIT;
+    proc->heap_limit = heap_start + heap_max;
     if (hdr->heap_init_size > 0) {
         uint32_t init_heap = hdr->heap_init_size;
         if (init_heap > 8U * 1024U * 1024U) init_heap = 8U * 1024U * 1024U;

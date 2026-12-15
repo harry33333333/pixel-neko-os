@@ -14,11 +14,11 @@
 #define NET_S              1000000000ULL
 #define NET_BROADCAST_MAC  { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }
 
-#define NET_SOCK_MAX       64
+#define NET_SOCK_MAX       256
 #define TCP_RX_BUF_SIZE    (128u * 1024u)
 #define TCP_TX_BUF_SIZE    (64u * 1024u)
 #define UDP_RX_BUF_SIZE    (32u * 1024u)
-#define TCP_OOO_MAX        16
+#define TCP_OOO_MAX        64
 
 extern spinlock_t g_net_lock;
 extern uint32_t g_net_generation;
@@ -57,7 +57,13 @@ void net_dns_input(netif_t* nif, uint32_t src, uint32_t dst,
                    uint16_t sport, uint16_t dport,
                    const void* packet, size_t len);
 int  net_dns_query_start(const char* name);
+int  net_dns_query_start_auto(const char* name);
+int  net_dns_query_find_pending(const char* name);
 int  net_dns_query_status(int query_id, uint32_t* out_ip);
+int  net_dns_query_status_all(int query_id, uint32_t* out_ips, int max_ips,
+                              int* out_count, uint32_t* out_ttl);
+int  net_dns_cache_resolve(const char* name, uint32_t* out_ips, int max_ips,
+                           int* out_count, uint32_t* out_ttl);
 void net_dns_query_close(int query_id);
 int  net_dns_valid_name(const char* name, size_t len);
 
@@ -106,5 +112,8 @@ void net_config_get_proxy(uint32_t* type, char host[64], uint32_t* port,
                           char user[32], char pass[32], char bypass[128]);
 int  net_config_set_proxy(uint32_t type, const char* host, uint32_t port,
                           const char* user, const char* pass, const char* bypass);
+void net_config_get_ntp(int* enabled, char servers[NEKO_NTP_SERVER_MAX],
+                        uint32_t* interval_sec);
+int  net_config_set_ntp(int enabled, const char* servers, uint32_t interval_sec);
 
 #endif

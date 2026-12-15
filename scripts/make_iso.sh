@@ -115,13 +115,16 @@ cp boot/limine.conf iso_root/payload/boot/limine/limine.conf
 cp boot/limine/limine-bios.sys iso_root/payload/boot/limine/limine-bios.sys
 cp boot/limine/BOOTX64.EFI iso_root/payload/EFI/BOOT/BOOTX64.EFI
 cp boot/limine-installed.conf iso_root/payload/system/limine-installed.conf
+cp LICENSE iso_root/system/LICENSE.TXT
 cp LICENSE iso_root/payload/system/LICENSE.TXT
+cp THIRD_PARTY_LICENSES.md iso_root/system/THIRDPARTY.TXT
 cp THIRD_PARTY_LICENSES.md iso_root/payload/system/THIRDPARTY.TXT
+cp README.md iso_root/system/README.TXT
+cp README.md iso_root/payload/system/README.TXT
 for sysdir in iso_root/system iso_root/payload/system; do
     cp apps/vplayer/third_party/openh264/LICENSE "$sysdir/H264LIC.TXT"
     cp apps/vplayer/third_party/miniaac/LICENSE "$sysdir/MAACLIC.TXT"
 done
-cp README.md iso_root/payload/system/README.TXT
 if [ -f "system/FONT_CJK.FNT" ]; then
     cp system/FONT_CJK.FNT iso_root/system/FONT_CJK.FNT
     cp system/FONT_CJK.FNT iso_root/payload/system/FONT_CJK.FNT
@@ -138,11 +141,22 @@ if [ -f "system/CAROOTS.PEM" ]; then
     cp system/CAROOTS.PEM iso_root/system/CAROOTS.PEM
     cp system/CAROOTS.PEM iso_root/payload/system/CAROOTS.PEM
 fi
-if [ -d "system/fonts" ]; then
-    mkdir -p iso_root/system/fonts iso_root/payload/system/fonts
-    cp -r system/fonts/. iso_root/system/fonts/
-    cp -r system/fonts/. iso_root/payload/system/fonts/
+# Fonts and third-party license texts are required release assets: the
+# offline installer payload and the live system must both carry them.
+if [ ! -f "system/fonts/fonts.ini" ]; then
+    echo "Error: system/fonts/fonts.ini is missing! Run scripts/subset_fonts.py or restore the committed fonts." >&2
+    exit 1
 fi
+if [ ! -f "system/licenses/MANIFEST.tsv" ]; then
+    echo "Error: system/licenses/MANIFEST.tsv is missing! Restore system/licenses/ before building an ISO." >&2
+    exit 1
+fi
+mkdir -p iso_root/system/fonts iso_root/payload/system/fonts
+cp -r system/fonts/. iso_root/system/fonts/
+cp -r system/fonts/. iso_root/payload/system/fonts/
+mkdir -p iso_root/system/licenses iso_root/payload/system/licenses
+cp -r system/licenses/. iso_root/system/licenses/
+cp -r system/licenses/. iso_root/payload/system/licenses/
 if [ -d "system/firmware" ]; then
     mkdir -p iso_root/system/firmware iso_root/payload/system/firmware
     cp -r system/firmware/. iso_root/system/firmware/
@@ -161,6 +175,9 @@ BIOS Limine stage 2: boot/limine/limine-bios.sys
 Boot configuration: boot/limine.conf
 Legacy compatibility configuration: boot/limine/limine.conf
 Installed-system configuration: system/limine-installed.conf
+System fonts: system/fonts/ (Noto Sans SC Regular/Bold, Noto Sans Regular/Bold, Noto Sans Mono Regular, fonts.ini, OFL texts)
+Third-party licenses: system/licenses/ (MANIFEST.tsv index and full license texts)
+Notices: system/LICENSE.TXT, system/THIRDPARTY.TXT, system/README.TXT
 
 Loadable PDV drivers in PDEVICE/:
 - Display: vmwgfx.pdv, mach64.pdv, nvg7x.pdv

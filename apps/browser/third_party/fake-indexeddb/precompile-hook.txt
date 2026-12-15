@@ -1,0 +1,9 @@
+# Precompile hook fragment for the Neko Browse v3 JS runtime.
+#
+# apps/browser/js/tools/precompile_runtime.py reads
+# apps/browser/js/runtime/manifest.txt; each line is:
+#     <name> <relative-js-path>
+# Order is execution order.  The runtime owner (js-dev) copies the line below
+# into that manifest (path relative to apps/browser/js/runtime/).  This file
+# is only the hook contract; we do not edit the JS agent's manifest.
+fake-indexeddb ../../third_party/fake-indexeddb/dist/neko-fake-indexeddb.js

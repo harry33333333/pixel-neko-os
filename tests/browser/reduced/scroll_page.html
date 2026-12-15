@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko 滚动与固定定位自检</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { font-family: "Noto Sans SC", Arial, sans-serif; font-size: 14px; color: #222222; background: #ffffff; }
+  .fixedbar { position: fixed; left: 0; top: 0; right: 0; height: 44px; background: #1f2937; color: #ffffff; line-height: 44px; padding: 0 20px; font-weight: 700; }
+  .fixedbar .right { float: right; color: #93c5fd; font-weight: 400; }
+  .content { width: 640px; margin: 64px auto 0 auto; }
+  .content h1 { font-size: 20px; }
+  .block { margin-bottom: 16px; padding: 14px 16px; border-radius: 10px; background: #f4f7fb; border: 1px solid #dbe4f0; line-height: 22px; }
+  .innerscroll { height: 110px; overflow: auto; border: 1px solid #c8ccd4; border-radius: 8px; padding: 8px 10px; background: #ffffff; margin: 16px 0; }
+  .innerscroll p { margin: 0 0 8px 0; line-height: 20px; }
+  .wide { width: 1200px; height: 24px; background: #fde68a; border-radius: 4px; white-space: nowrap; }
+  .widewrap { width: 320px; height: 60px; overflow: auto; border: 1px solid #c8ccd4; border-radius: 6px; }
+  .dock { position: fixed; right: 18px; bottom: 18px; width: 150px; padding: 10px 12px; border-radius: 10px; background: #2970ff; color: #ffffff; box-shadow: 0 6px 16px rgba(0,0,0,0.25); }
+  .end { margin-top: 30px; padding: 16px; border-radius: 10px; background: #eaf7ee; border: 1px solid #b7e2c4; }
+</style>
+</head>
+<body>
+  <div class="fixedbar">固定顶栏 position: fixed <span class="right">滚动页面时保持可见</span></div>
+  <div class="content">
+    <h1>页面滚动、固定定位与内部滚动</h1>
+    <div class="block">第 1 段：这是一个用于验证页面滚动的高页面。调用 render_into(..., scroll_y) 或 scroll_to() 后，固定顶栏应保持在视口顶部，而正文随滚动上移。</div>
+    <div class="block">第 2 段：内部滚动容器使用 overflow: auto，并通过 litehtml 的 on_scroll 路由滚轮事件。页面本身滚动时，内部容器回到原位不动。</div>
+    <div class="innerscroll">
+      <p>内部滚动 1：这一段在容器内部。</p>
+      <p>内部滚动 2：继续向下。</p>
+      <p>内部滚动 3：更多内容。</p>
+      <p>内部滚动 4：再往下。</p>
+      <p>内部滚动 5：最后一行。</p>
+    </div>
+    <div class="widewrap"><div class="wide">横向溢出内容：横向滚动容器中的长条（1200px 宽）</div></div>
+    <div class="block">第 3 段：下面还有更多占位段落，使内容高度明显超过视口高度，便于测试滚动条、scroll_y 参数以及滚动后的命中测试。</div>
+    <div class="block">第 4 段：百度 / 必应 / 哔哩 / 知乎 的精简复现页都放在 tests/browser/reduced 下，由 renderer_selftest 逐一渲染并在 out/ 目录输出 PNG。</div>
+    <div class="block">第 5 段：固定定位元素在滚动时由 litehtml 的 render_fixed_only 重新定位，因此固定顶栏与右下角浮块不应随页面滚动消失。</div>
+    <div class="block">第 6 段：中文断行、标点禁则与英文单词换行均由 libunibreak 驱动 split_text 完成。</div>
+    <div class="block">第 7 段：页面继续向下延伸。</div>
+    <div class="block">第 8 段：页面继续向下延伸，用于保证内容高度 &gt; 1200px。</div>
+    <div class="block">第 9 段：页面继续向下延伸，用于保证内容高度 &gt; 1200px。</div>
+    <div class="block">第 10 段：页面继续向下延伸，用于保证内容高度 &gt; 1200px。</div>
+    <div class="end">页面底部：滚动到底部时应看到此区域，固定顶栏仍然可见。</div>
+  </div>
+  <div class="dock">右下角 fixed 浮块</div>
+</body>
+</html>

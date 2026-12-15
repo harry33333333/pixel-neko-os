@@ -15,6 +15,7 @@
 #include "ui_compat.h"
 #include "power.h"
 #include "pxe.h"
+#include "vm.h"
 #include "net.h"
 #include "gfx_accel.h"
 
@@ -596,6 +597,9 @@ void scheduler_reap_zombies(void) {
             reg = next_reg;
         }
         rp->regions = NULL;
+
+        /* Phase A2: release anonymous VM region metadata. */
+        process_vm_cleanup(rp);
 
         uint32_t freed_pid = rp->pid;
         kfree(rp);

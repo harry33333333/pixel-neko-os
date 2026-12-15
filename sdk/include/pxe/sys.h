@@ -62,16 +62,6 @@ int      pxe_get_ime_phrase_count(void);
 /* Cryptographic random bytes from the kernel CSPRNG (Phase 0). */
 int      pxe_getrandom(void* buf, size_t len);
 
-/* Full-duplex socket API (Phase 2). IPv4 addresses use 0xAABBCCDD. */
-int      pxe_sock_open(int type);
-int      pxe_sock_connect(int fd, uint32_t ip, uint16_t port);
-int      pxe_sock_connect_host(int fd, const char* host, uint16_t port);
-int      pxe_sock_send(int fd, const void* data, size_t len);
-int      pxe_sock_recv(int fd, void* data, size_t len);
-int      pxe_sock_shutdown(int fd, int how);
-int      pxe_sock_close(int fd);
-int      pxe_sock_poll(int fd, int events, int timeout_ms);
-
 typedef struct {
     int32_t  fd;
     int16_t  events;
@@ -83,6 +73,104 @@ typedef struct {
 #define PXE_POLLERR  0x0008
 #define PXE_POLLHUP  0x0010
 #define PXE_POLLNVAL 0x0020
+
+/* ===== Phase A4: time ===== */
+#define PXE_TIME_DEFAULT_TZ_OFFSET  480
+#define PXE_TIME_TZ_NAME_MAX        32
+
+typedef struct {
+    uint32_t size;
+    uint32_t synced;
+    int64_t  last_sync_unix_ms;
+    int64_t  last_offset_ms;
+    int64_t  utc_now_ms;
+    int32_t  tz_offset_min;
+    char     tz_name[PXE_TIME_TZ_NAME_MAX];
+    int32_t  sntp_enabled;
+    int32_t  sntp_interval_sec;
+    uint32_t sync_count;
+    uint32_t fail_count;
+    uint32_t next_sync_in_sec;
+    int32_t  reserved;
+    char     server[128];
+} pxe_time_status_t;
+
+/* ===== Phase A2: memory pressure query ===== */
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint64_t used_bytes;
+    uint64_t process_used_bytes;
+    uint32_t page_size;
+    uint32_t reserved;
+} pxe_meminfo_t;
+
+/* Full-duplex socket API (Phase 2). IPv4 addresses use 0xAABBCCDD. */
+int      pxe_sock_open(int type);
+int      pxe_sock_connect(int fd, uint32_t ip, uint16_t port);
+int      pxe_sock_connect_host(int fd, const char* host, uint16_t port);
+int      pxe_sock_send(int fd, const void* data, size_t len);
+int      pxe_sock_recv(int fd, void* data, size_t len);
+int      pxe_sock_shutdown(int fd, int how);
+int      pxe_sock_close(int fd);
+int      pxe_sock_poll(int fd, int events, int timeout_ms);
+/* Multi-fd poll: waits up to 256 fds (sockets and waker handles). timeout_ms < 0
+ * waits forever, 0 polls, >0 waits that many milliseconds. Returns the number
+ * of fds with revents, 0 on timeout, or a negative errno. Blocking wrapper. */
+int      pxe_sock_poll_multi(pxe_pollfd_t* fds, int nfds, int timeout_ms);
+/* Blocking multi-fd poll with an absolute monotonic-ns deadline
+ * (0 = wait forever, UINT64_MAX = poll immediately). Used by pthread/bsdsock. */
+int      pxe_sock_poll_multi_until(pxe_pollfd_t* fds, int nfds, uint64_t deadline_ns);
+
+/* Per-socket options (see PXE_SO_*). */
+#define PXE_SO_RCVBUF               0x1001
+#define PXE_SO_TCP_NODELAY          0x1002
+#define PXE_SO_KEEPALIVE            0x1003
+#define PXE_SO_KEEPALIVE_IDLE       0x1004
+#define PXE_SO_CONNECT_TIMEOUT      0x1005
+#define PXE_SO_REUSEADDR            0x1006
+#define PXE_SO_ERROR                0x1007
+#define PXE_SO_STATE                0x1008
+#define PXE_SO_KEEPALIVE_INTVL      0x1009
+#define PXE_SO_RCVBUF_MIN           4096u
+#define PXE_SO_RCVBUF_MAX           (256u * 1024u)
+#define PXE_SO_KEEPALIVE_IDLE_DEF   60u
+#define PXE_SO_KEEPALIVE_INTVL_DEF  10u
+#define PXE_SO_CONNECT_TIMEOUT_DEF  15000u
+
+#define PXE_TCP_CLOSED              0
+#define PXE_TCP_SYN_SENT            1
+#define PXE_TCP_ESTABLISHED         2
+#define PXE_TCP_FIN_WAIT_1          3
+#define PXE_TCP_FIN_WAIT_2          4
+#define PXE_TCP_CLOSE_WAIT          5
+#define PXE_TCP_LAST_ACK            6
+#define PXE_TCP_TIME_WAIT           7
+
+int      pxe_sock_setopt(int fd, int opt, int value);
+int      pxe_sock_getopt(int fd, int opt);
+/* Returns 0 if fd is a valid socket and stores its pending error (0 or a
+ * negative errno) in *out_error; -ENOENT when the fd is not a socket. */
+int      pxe_sock_get_error(int fd, int* out_error);
+
+/* eventfd-like cross-thread waker. Handles are pollable with PXE_POLLIN. */
+int      pxe_sock_waker_open(uint32_t flags);
+int      pxe_sock_waker_write(int handle, uint64_t value);
+int      pxe_sock_waker_read(int handle, uint64_t* out_value);
+int      pxe_sock_waker_close(int handle);
+
+/* Corrected UTC time (SNTP-adjusted; independent of the local timezone). */
+int64_t  pxe_get_unix_time_ms(void);
+int      pxe_time_get_tz_offset_min(void);
+int      pxe_time_set_tz_offset_min(int minutes);
+int      pxe_time_set_timezone(const char* name);
+int      pxe_time_get_timezone(char* buf, size_t cap);
+int      pxe_time_set_unix_ms(int64_t utc_ms);
+int      pxe_time_get_status(pxe_time_status_t* out);
+int      pxe_time_timezone_lookup(const char* name, int* out_offset_min);
+
+/* Physical memory pressure query. */
+int      pxe_sys_query_meminfo(pxe_meminfo_t* out);
 
 #define PXE_NET_CTRL_GET_IFACE      1
 #define PXE_NET_CTRL_GET_COUNT      2
@@ -103,6 +191,16 @@ typedef struct {
 #define PXE_NET_CTRL_PING           17
 #define PXE_NET_CTRL_WIFI_KNOWN     18
 #define PXE_NET_CTRL_WIFI_SET_PRIORITY 19
+#define PXE_NET_CTRL_RESOLVE_ALL    20
+#define PXE_NET_CTRL_NTP_GET        21
+#define PXE_NET_CTRL_NTP_SET        22
+#define PXE_NET_RESOLVE_MAX         8
+#define PXE_NTP_SERVER_MAX          192
+
+/* Resolve a hostname to up to 8 IPv4 addresses (uses RESOLVE_ALL; blocks up to
+ * timeout_ms). Returns the number of addresses (>=1) or a negative errno. */
+int      pxe_net_resolve_all(const char* host, uint32_t* out_ips, int max_ips,
+                             int timeout_ms);
 
 #define PXE_NET_IFACE_TYPE_ETHERNET 1
 #define PXE_NET_IFACE_TYPE_WIFI     2
@@ -176,6 +274,16 @@ typedef struct {
     char     proxy_pass[32];
     char     proxy_bypass[128];
     pxe_net_iface_t info;
+    /* ---- Phase A3/A4 appended fields (kernel accepts legacy shorter size) ---- */
+    char     host[256];
+    uint32_t resolve_count;
+    uint32_t resolve_ttl;
+    uint32_t resolve_ip[PXE_NET_RESOLVE_MAX];
+    uint32_t ntp_enabled;
+    uint32_t ntp_synced;
+    uint32_t ntp_last_sync;
+    uint32_t ntp_interval_sec;
+    char     ntp_servers[PXE_NTP_SERVER_MAX];
 } pxe_net_ctrl_t;
 
 void     pxe_net_ctrl_init(pxe_net_ctrl_t* req, uint32_t cmd);

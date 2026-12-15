@@ -19,6 +19,11 @@
 #include "vfs.h"
 #include "smp.h"
 #include "random.h"
+#include "vm.h"
+#include "pmm.h"
+#include "neko_time.h"
+#include "sntp.h"
+#include <stddef.h>
 
 static void syscall_pump_audio(thread_t* thread) {
     if (!audio_is_playing()) return;
@@ -29,6 +34,12 @@ static void syscall_pump_audio(thread_t* thread) {
     if (thread) {
         fpu_restore(thread->fpu_state);
     }
+}
+
+static bool syscall_settings_allowed(process_t* process) {
+    if (!process) return false;
+    return process->exec_ring != 3 ||
+           (process->pxe_flags & PXE_FLAG_SYS_SETTINGS) != 0;
 }
 
 static void syscall_configure_msrs(void) {
@@ -558,20 +569,26 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
             uint64_t cmd = frame->rdi;
             uint64_t user_req = frame->rsi;
             uint64_t size = frame->rdx;
-            if (!user_req || size < sizeof(neko_net_ctrl_t)) {
+            /* Backward compatibility: legacy callers pass the pre-A3 struct
+             * size (everything up to and including .info). */
+            const size_t legacy_size = offsetof(neko_net_ctrl_t, host);
+            if (!user_req || size < legacy_size) {
                 result = -NEKO_EINVAL;
                 break;
             }
+            size_t copy_size = size < sizeof(neko_net_ctrl_t)
+                ? (size_t)size : sizeof(neko_net_ctrl_t);
             neko_net_ctrl_t* req = (neko_net_ctrl_t*)kmalloc(sizeof(*req));
             if (!req) { result = -NEKO_ENOMEM; break; }
-            if (!process_copy_from_user(process, req, user_req, sizeof(*req))) {
+            memset(req, 0, sizeof(*req));
+            if (!process_copy_from_user(process, req, user_req, copy_size)) {
                 kfree(req);
                 result = -NEKO_EFAULT;
                 break;
             }
             req->cmd = (uint32_t)cmd;
             int rc = net_ctrl_dispatch(process->pid, req);
-            if (!process_copy_to_user(process, user_req, req, sizeof(*req))) {
+            if (!process_copy_to_user(process, user_req, req, copy_size)) {
                 kfree(req);
                 result = -NEKO_EFAULT;
                 break;
@@ -762,18 +779,18 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
             size_t max_len = (size_t)frame->rdx;
             if (!ubuf) { result = -NEKO_EINVAL; break; }
             if (is_set) {
-                char* kbuf = (char*)kmalloc(4096);
+                char* kbuf = (char*)kmalloc(NEKO_CLIPBOARD_MAX);
                 if (!kbuf) { result = -NEKO_ENOMEM; break; }
-                if (!copy_user_string(process, ubuf, kbuf, 4096)) {
+                if (!copy_user_string(process, ubuf, kbuf, NEKO_CLIPBOARD_MAX)) {
                     kfree(kbuf);
                     result = -NEKO_EFAULT;
                     break;
                 }
-                result = pxe_kern_clipboard_op(1, kbuf, 4096);
+                result = pxe_kern_clipboard_op(1, kbuf, NEKO_CLIPBOARD_MAX);
                 kfree(kbuf);
             } else {
                 if (max_len == 0) { result = 0; break; }
-                if (max_len > 4096U) max_len = 4096U;
+                if (max_len > NEKO_CLIPBOARD_MAX) max_len = NEKO_CLIPBOARD_MAX;
                 char* kbuf = (char*)kmalloc(max_len);
                 if (!kbuf) { result = -NEKO_ENOMEM; break; }
                 int rc = pxe_kern_clipboard_op(0, kbuf, max_len);
@@ -1134,6 +1151,214 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
         case NEKO_SYSCALL_FUTEX_WAKE:
             result = scheduler_futex_wake(process, frame->rdi, (int)frame->rsi);
             break;
+
+        case NEKO_SYSCALL_VM_MAP: {
+            uint64_t hint = frame->rdi;
+            uint64_t length = frame->rsi;
+            uint32_t prot = (uint32_t)frame->rdx;
+            uint64_t flags = frame->r10;
+            uint64_t addr = 0;
+            if (flags != 0 || length == 0) { result = -NEKO_EINVAL; break; }
+            int rc = process_vm_map(process, hint, length, prot, &addr);
+            result = rc < 0 ? (int64_t)rc : (int64_t)addr;
+            break;
+        }
+
+        case NEKO_SYSCALL_VM_UNMAP:
+            result = process_vm_unmap(process, frame->rdi, frame->rsi);
+            break;
+
+        case NEKO_SYSCALL_VM_PROTECT:
+            result = process_vm_protect(process, frame->rdi, frame->rsi,
+                                        (uint32_t)frame->rdx);
+            break;
+
+        case NEKO_SYSCALL_SOCK_POLL_MULTI: {
+            uint64_t user_fds = frame->rdi;
+            int nfds = (int)frame->rsi;
+            int64_t timeout_ms = (int64_t)frame->rdx;
+            if (nfds < 0 || nfds > NEKO_SOCK_POLL_MAX || (nfds && !user_fds)) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            if (nfds == 0) {
+                if (timeout_ms != 0) {
+                    uint64_t slice_ms = timeout_ms < 0 ? 5u :
+                        ((uint64_t)timeout_ms > 5ULL ? 5u : (uint64_t)timeout_ms);
+                    if (slice_ms == 0) slice_ms = 1;
+                    scheduler_block_current_ns(cpu_monotonic_ns() + slice_ms * 1000000ULL);
+                }
+                result = 0;
+                break;
+            }
+            neko_pollfd_t* fds = (neko_pollfd_t*)kmalloc((size_t)nfds * sizeof(neko_pollfd_t));
+            if (!fds) { result = -NEKO_ENOMEM; break; }
+            if (!process_copy_from_user(process, fds, user_fds,
+                                        (size_t)nfds * sizeof(neko_pollfd_t))) {
+                kfree(fds);
+                result = -NEKO_EFAULT;
+                break;
+            }
+            int ready = net_socket_poll(process->pid, fds, nfds);
+            if (ready > 0) {
+                if (!process_copy_to_user(process, user_fds, fds,
+                                          (size_t)nfds * sizeof(neko_pollfd_t))) {
+                    kfree(fds);
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+                kfree(fds);
+                result = ready;
+                break;
+            }
+            kfree(fds);
+            if (timeout_ms != 0) {
+                /* Raw syscall returns 0 after one short wait slice; the SDK
+                 * wrapper re-polls against its absolute deadline. */
+                uint64_t slice_ms = timeout_ms < 0 ? 5u :
+                    ((uint64_t)timeout_ms > 5ULL ? 5u : (uint64_t)timeout_ms);
+                if (slice_ms == 0) slice_ms = 1;
+                scheduler_block_current_ns(cpu_monotonic_ns() + slice_ms * 1000000ULL);
+            }
+            result = 0;
+            break;
+        }
+
+        case NEKO_SYSCALL_SOCK_WAKER: {
+            int op = (int)frame->rdi;
+            if (op == 0) {
+                result = net_waker_open(process->pid, (uint32_t)frame->rsi);
+            } else if (op == 1) {
+                result = net_waker_write(process->pid, (int)frame->rsi,
+                                         (uint64_t)frame->rdx);
+            } else if (op == 2) {
+                uint64_t value = 0;
+                int rc = net_waker_read(process->pid, (int)frame->rsi, &value);
+                if (rc == 0 && frame->rdx) {
+                    if (!process_copy_to_user(process, frame->rdx, &value, sizeof(value)))
+                        rc = -NEKO_EFAULT;
+                }
+                result = rc;
+            } else if (op == 3) {
+                result = net_waker_close(process->pid, (int)frame->rsi);
+            } else {
+                result = -NEKO_EINVAL;
+            }
+            break;
+        }
+
+        case NEKO_SYSCALL_TIME: {
+            int op = (int)frame->rdi;
+            switch (op) {
+                case NEKO_TIME_GET_UNIX_MS:
+                    result = (int64_t)time_get_unix_ms();
+                    break;
+                case NEKO_TIME_GET_TZ_OFFSET:
+                    result = time_get_tz_offset_min();
+                    break;
+                case NEKO_TIME_SET_TZ_OFFSET: {
+                    if (!syscall_settings_allowed(process)) { result = -NEKO_EPERM; break; }
+                    int minutes = (int)(int64_t)frame->rsi;
+                    result = time_set_tz_offset_min(minutes) == 0 ? 0 : -NEKO_EINVAL;
+                    break;
+                }
+                case NEKO_TIME_GET_TZ_NAME: {
+                    uint64_t dst = frame->rsi;
+                    size_t cap = (size_t)frame->rdx;
+                    if (!dst || cap == 0) { result = -NEKO_EINVAL; break; }
+                    const char* name = time_get_tz_name();
+                    size_t need = strlen(name) + 1;
+                    size_t copy = need > cap ? cap : need;
+                    if (!process_copy_to_user(process, dst, name, copy)) {
+                        result = -NEKO_EFAULT;
+                        break;
+                    }
+                    result = (int64_t)(copy - 1);
+                    break;
+                }
+                case NEKO_TIME_SET_TZ_NAME: {
+                    if (!syscall_settings_allowed(process)) { result = -NEKO_EPERM; break; }
+                    char kname[NEKO_TIME_TZ_NAME_MAX];
+                    if (!copy_user_string(process, frame->rsi, kname, sizeof(kname))) {
+                        result = -NEKO_EFAULT;
+                        break;
+                    }
+                    result = time_set_tz_name(kname) == 0 ? 0 : -NEKO_EINVAL;
+                    break;
+                }
+                case NEKO_TIME_GET_STATUS: {
+                    if (!frame->rsi) { result = -NEKO_EINVAL; break; }
+                    neko_time_status_t st;
+                    sntp_get_status(&st);
+                    if (!process_copy_to_user(process, frame->rsi, &st, sizeof(st)))
+                        result = -NEKO_EFAULT;
+                    else
+                        result = 0;
+                    break;
+                }
+                case NEKO_TIME_SET_UNIX_MS: {
+                    if (!syscall_settings_allowed(process)) { result = -NEKO_EPERM; break; }
+                    int64_t ms = (int64_t)frame->rsi;
+                    if (ms < 946684800000LL) { result = -NEKO_EINVAL; break; }
+                    time_set_utc_ms(ms);
+                    result = 0;
+                    break;
+                }
+                default:
+                    result = -NEKO_EINVAL;
+                    break;
+            }
+            break;
+        }
+
+        case NEKO_SYSCALL_SYS_QUERY: {
+            uint32_t qid = (uint32_t)frame->rdi;
+            uint64_t out_ptr = frame->rsi;
+            size_t out_size = (size_t)frame->rdx;
+            if (qid != NEKO_SYS_QUERY_MEMINFO) { result = -NEKO_EINVAL; break; }
+            if (!out_ptr || out_size < sizeof(neko_meminfo_t)) {
+                result = -NEKO_EINVAL;
+                break;
+            }
+            neko_meminfo_t mi;
+            memset(&mi, 0, sizeof(mi));
+            uint64_t total = pmm_get_total_page_count();
+            uint64_t free_pages = pmm_get_free_page_count();
+            mi.total_bytes = total * PAGE_SIZE;
+            mi.free_bytes = free_pages * PAGE_SIZE;
+            mi.used_bytes = (total > free_pages ? total - free_pages : 0) * PAGE_SIZE;
+            mi.process_used_bytes = process->mem_pages_used * PAGE_SIZE;
+            mi.page_size = PAGE_SIZE;
+            if (!process_copy_to_user(process, out_ptr, &mi, sizeof(mi)))
+                result = -NEKO_EFAULT;
+            else
+                result = 0;
+            break;
+        }
+
+        case NEKO_SYSCALL_SOCK_OPT: {
+            int fd = (int)frame->rdi;
+            int opt = (int)frame->rsi;
+            int value = (int)frame->rdx;
+            int is_set = (frame->r10 & 1) != 0;
+            result = is_set
+                ? net_socket_setopt(process->pid, fd, opt, value)
+                : net_socket_getopt(process->pid, fd, opt);
+            break;
+        }
+
+        case NEKO_SYSCALL_SET_FS_BASE: {
+            if (frame->rsi == 1) {
+                result = (int64_t)thread->fs_base;
+                break;
+            }
+            uint64_t base = frame->rdi;
+            if (base >= NEKO_USER_LIMIT) { result = -NEKO_EINVAL; break; }
+            thread->fs_base = base;
+            wrmsr(MSR_FS_BASE, base);
+            result = 0;
+            break;
+        }
 
         default:
             result = -NEKO_EINVAL;

@@ -34,6 +34,8 @@
 #include "pdv.h"
 #include "pxe.h"
 #include "net.h"
+#include "neko_time.h"
+#include "sntp.h"
 #include "p5_test.h"
 #include "splash.h"
 #include "ui_compat.h"
@@ -609,6 +611,16 @@ void kmain(void) {
     log_printf("[P5 ] Storage block devices=%d partitions=%d\n",
                blkdev_count(), g_partition_count);
     settings_init();
+    {
+        /* Phase A4: seed the kernel UTC clock from the CMOS RTC (UTC). */
+        pxe_rtc_time_t rtc;
+        memset(&rtc, 0, sizeof(rtc));
+        if (pxe_kern_get_rtc_raw(&rtc) == 0) {
+            time_init(rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second);
+        } else {
+            time_init(2026, 1, 1, 0, 0, 0);
+        }
+    }
     font_cjk_init();
     ime_init();
     log_disk_init();

@@ -8,10 +8,13 @@
 #include "cpu.h"
 #include "scheduler.h"
 #include "wifi.h"
+#include "sntp.h"
 
 #define NET_CFG_MAX_WIFI 16
 #define NET_CFG_MAX_PROFILES 8
 #define NET_CFG_BUF 8192
+#define NET_NTP_DEFAULT_SERVERS "ntp.aliyun.com,ntp.tencent.com,cn.pool.ntp.org"
+#define NET_NTP_DEFAULT_INTERVAL 21600u
 
 typedef struct {
     char     name[NET_NAME_LEN];
@@ -38,6 +41,9 @@ static char g_preferred[NET_NAME_LEN];
 static int g_wifi_enabled;
 static uint32_t g_proxy_type, g_proxy_port;
 static char g_proxy_host[64], g_proxy_user[32], g_proxy_pass[32], g_proxy_bypass[128];
+static int g_ntp_enabled;
+static uint32_t g_ntp_interval;
+static char g_ntp_servers[NEKO_NTP_SERVER_MAX];
 static int g_config_loaded = 0;
 
 static void cfg_copy(char* dst, size_t cap, const char* src) {
@@ -126,6 +132,9 @@ void net_config_init(void) {
     g_proxy_port = 0;
     g_proxy_host[0] = g_proxy_user[0] = g_proxy_pass[0] = 0;
     cfg_copy(g_proxy_bypass, sizeof(g_proxy_bypass), "localhost,127.0.0.1,192.168.*");
+    g_ntp_enabled = 1;
+    g_ntp_interval = NET_NTP_DEFAULT_INTERVAL;
+    cfg_copy(g_ntp_servers, sizeof(g_ntp_servers), NET_NTP_DEFAULT_SERVERS);
     g_config_loaded = 0;
 }
 
@@ -216,6 +225,22 @@ static int parse_ini_buffer(char* buf) {
             else if (name_eq(key, "username")) cfg_copy(g_proxy_user, sizeof(g_proxy_user), val);
             else if (name_eq(key, "password")) cfg_copy(g_proxy_pass, sizeof(g_proxy_pass), val);
             else if (name_eq(key, "bypass")) cfg_copy(g_proxy_bypass, sizeof(g_proxy_bypass), val);
+        } else if (name_eq(section, "ntp")) {
+            if (name_eq(key, "enabled")) {
+                g_ntp_enabled = parse_int(val, 1) != 0;
+            } else if (name_eq(key, "servers")) {
+                cfg_copy(g_ntp_servers, sizeof(g_ntp_servers), val);
+            } else if (name_eq(key, "interval_sec")) {
+                int v = parse_int(val, (int)NET_NTP_DEFAULT_INTERVAL);
+                if (v < 600) v = 600;
+                if (v > 7 * 24 * 3600) v = 7 * 24 * 3600;
+                g_ntp_interval = (uint32_t)v;
+            } else if (name_eq(key, "interval_hours")) {
+                int v = parse_int(val, 6);
+                if (v < 1) v = 1;
+                if (v > 168) v = 168;
+                g_ntp_interval = (uint32_t)v * 3600u;
+            }
         } else if (strncmp(section, "wifi.known.", 11) == 0) {
             int index = parse_int(section + 11, -1);
             if (index < 0 || index >= NET_CFG_MAX_WIFI) {
@@ -391,6 +416,9 @@ int net_config_save(void) {
     AP("\nhost="); AP(g_proxy_host); AP("\nport="); AN((int)g_proxy_port);
     AP("\nusername="); AP(g_proxy_user); AP("\npassword="); AP(g_proxy_pass);
     AP("\nbypass="); AP(g_proxy_bypass); AP("\n\n");
+    AP("[ntp]\nenabled="); AN(g_ntp_enabled ? 1 : 0);
+    AP("\nservers="); AP(g_ntp_servers);
+    AP("\ninterval_sec="); AN((int)g_ntp_interval); AP("\n\n");
     for (int i = 0; i < NET_CFG_MAX_WIFI; ++i) {
         cfg_wifi_t* w = &g_wifi[i];
         if (!w->used) continue;
@@ -446,7 +474,7 @@ void net_config_get_proxy(uint32_t* type, char host[64], uint32_t* port,
 }
 
 int net_config_set_proxy(uint32_t type, const char* host, uint32_t port,
-                         const char* user, const char* pass, const char* bypass) {
+                          const char* user, const char* pass, const char* bypass) {
     if (type > NEKO_NET_PROXY_SOCKS5) return -NEKO_EINVAL;
     if (type != NEKO_NET_PROXY_NONE && (!host || !host[0] || !port || port > 65535))
         return -NEKO_EINVAL;
@@ -456,6 +484,35 @@ int net_config_set_proxy(uint32_t type, const char* host, uint32_t port,
     cfg_copy(g_proxy_user, sizeof(g_proxy_user), user);
     cfg_copy(g_proxy_pass, sizeof(g_proxy_pass), pass);
     cfg_copy(g_proxy_bypass, sizeof(g_proxy_bypass), bypass);
+    return 0;
+}
+
+void net_config_get_ntp(int* enabled, char servers[NEKO_NTP_SERVER_MAX],
+                        uint32_t* interval_sec) {
+    if (enabled) *enabled = g_ntp_enabled;
+    if (servers) cfg_copy(servers, NEKO_NTP_SERVER_MAX, g_ntp_servers);
+    if (interval_sec) *interval_sec = g_ntp_interval;
+}
+
+int net_config_set_ntp(int enabled, const char* servers, uint32_t interval_sec) {
+    if (servers) {
+        if (strlen(servers) >= NEKO_NTP_SERVER_MAX) return -NEKO_EINVAL;
+        /* Basic validation: comma separated hostnames / IPv4 literals. */
+        for (const char* p = servers; *p; ++p) {
+            char ch = *p;
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' ||
+                  ch == ',' || ch == ' '))
+                return -NEKO_EINVAL;
+        }
+        cfg_copy(g_ntp_servers, sizeof(g_ntp_servers), servers);
+    }
+    if (interval_sec) {
+        if (interval_sec < 600u) interval_sec = 600u;
+        if (interval_sec > 7u * 24u * 3600u) interval_sec = 7u * 24u * 3600u;
+        g_ntp_interval = interval_sec;
+    }
+    if (enabled >= 0) g_ntp_enabled = enabled ? 1 : 0;
     return 0;
 }
 
@@ -673,6 +730,7 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
             }
             net_refresh_default_locked();
             spin_unlock_irqrestore(&g_net_lock, flags);
+            sntp_reload_config();
             return rc;
         }
         case NEKO_NET_CTRL_PING: {
@@ -761,6 +819,59 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
         }
         case NEKO_NET_CTRL_WIFI_SET_PRIORITY:
             return net_config_set_wifi_priority(req->ssid, (int)req->priority);
+        case NEKO_NET_CTRL_RESOLVE_ALL: {
+            if (!req->host[0]) return -NEKO_EINVAL;
+            req->resolve_count = 0;
+            req->resolve_ttl = 0;
+            memset(req->resolve_ip, 0, sizeof(req->resolve_ip));
+            uint32_t literal = parse_ipv4(req->host);
+            if (literal && net_is_unicast(literal)) {
+                req->resolve_count = 1;
+                req->resolve_ip[0] = literal;
+                return 0;
+            }
+            uint32_t ips[NEKO_NET_RESOLVE_MAX];
+            int count = 0;
+            uint32_t ttl = 0;
+            uint64_t flags = spin_lock_irqsave(&g_net_lock);
+            int hit = net_dns_cache_resolve(req->host, ips, NEKO_NET_RESOLVE_MAX,
+                                            &count, &ttl);
+            int start_rc = 0;
+            if (hit == 0) {
+                if (!net_dns_query_find_pending(req->host)) {
+                    start_rc = net_dns_query_start_auto(req->host);
+                }
+            }
+            spin_unlock_irqrestore(&g_net_lock, flags);
+            if (hit > 0) {
+                if (count > NEKO_NET_RESOLVE_MAX) count = NEKO_NET_RESOLVE_MAX;
+                req->resolve_count = (uint32_t)count;
+                req->resolve_ttl = ttl;
+                for (int i = 0; i < count; ++i) req->resolve_ip[i] = ips[i];
+                return 0;
+            }
+            if (hit < 0) return -NEKO_ENOENT;
+            if (start_rc < 0) return start_rc;
+            return -NEKO_EAGAIN;
+        }
+        case NEKO_NET_CTRL_NTP_GET: {
+            neko_time_status_t st;
+            sntp_get_status(&st);
+            req->ntp_enabled = (uint32_t)(st.sntp_enabled ? 1 : 0);
+            req->ntp_synced = st.synced;
+            req->ntp_last_sync = st.last_sync_unix_ms > 0
+                ? (uint32_t)((uint64_t)st.last_sync_unix_ms / 1000ULL) : 0;
+            req->ntp_interval_sec = (uint32_t)st.sntp_interval_sec;
+            net_config_get_ntp(NULL, req->ntp_servers, NULL);
+            return 0;
+        }
+        case NEKO_NET_CTRL_NTP_SET: {
+            int rc = net_config_set_ntp(req->ntp_enabled ? 1 : 0,
+                                        req->ntp_servers[0] ? req->ntp_servers : NULL,
+                                        req->ntp_interval_sec);
+            if (rc == 0) sntp_reload_config();
+            return rc;
+        }
         default:
             return -NEKO_EINVAL;
     }

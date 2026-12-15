@@ -1,11 +1,19 @@
-# Pixel Neko OS Native Application SDK (v1.0)
+# Pixel Neko OS Native Application SDK (v1.1)
 # Usage:
 #   APP_NAME  := myapp
 #   APP_SRCS  := main.c
+#   APP_CXX_SRCS := app.cpp
 #   APP_PXI   := myapp.pxi
 #   PXE_RING  := 3        # 3 (Userland, default) or 0 (Ring 0 Privileged)
+#   PXE_RUNTIME := classic | posix   # default classic (legacy freestanding shims)
+#   PXE_RTTI ?= 1         # posix C++ only: 1 = -frtti (default), 0 = -fno-rtti
+#   PXE_ALLOC ?= default  # posix runtime allocator: default (picolibc) or mimalloc
 #   SDK_DIR   := /path/to/pixel-neko-os/sdk
 #   include $(SDK_DIR)/pxe_app.mk
+#
+# PXE_RUNTIME=posix links the SDK libc (picolibc), libc++/libc++abi and the PXE
+# POSIX glue (pthread + BSD sockets).  It requires PXE_RING=3.  Classic apps
+# are unchanged: they keep crt0_r3, libpxe_r3.a, no libc and no POSIX headers.
 
 CC      ?= gcc
 CXX     ?= g++
@@ -17,15 +25,19 @@ PYTHON3 ?= python3
 SDK_DIR  := $(or $(SDK_DIR),$(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST)))))
 MKPXE    ?= $(SDK_DIR)/tools/mkpxe.py
 
-PXE_RING ?= 3
-APP_PXI  ?= $(APP_NAME).pxi
-OUT_DIR  ?= build
-OBJ_DIR  ?= $(OUT_DIR)/obj_$(APP_NAME)
+PXE_RING    ?= 3
+PXE_RUNTIME ?= classic
+APP_PXI     ?= $(APP_NAME).pxi
+OUT_DIR     ?= build
+OBJ_DIR     ?= $(OUT_DIR)/obj_$(APP_NAME)
 APP_CXX_SRCS ?=
 APP_ASM_SRCS ?=
 EXTRA_CFLAGS ?=
 EXTRA_CXXFLAGS ?=
 EXTRA_ASMFLAGS ?=
+PXE_RTTI ?= 1
+PXE_CXX_STD ?= gnu++20
+PXE_ALLOC ?= default
 
 PXE_COMMON_CFLAGS := -m64 -march=core2 -mno-red-zone \
                      -fno-asynchronous-unwind-tables \
@@ -53,6 +65,50 @@ PXE_LDFLAGS := -m elf_x86_64 -nostdlib -pie -Bsymbolic --no-dynamic-linker \
                --build-id=none -z max-page-size=0x1000 -z norelro -z noexecstack \
                -T $(SDK_DIR)/crt/pxe_pie.ld -e $(PXE_ENTRY)
 
+PXE_POSIX_LIBS := $(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a \
+                  $(SDK_DIR)/lib/libpxec.a
+
+ifeq ($(PXE_ALLOC),mimalloc)
+  ifneq ($(PXE_RUNTIME),posix)
+    $(error PXE_ALLOC=mimalloc requires PXE_RUNTIME=posix)
+  endif
+  PXE_POSIX_LIBS := $(SDK_DIR)/lib/libmimalloc_pxe.a $(PXE_POSIX_LIBS)
+else ifneq ($(PXE_ALLOC),default)
+  $(error PXE_ALLOC must be 'default' or 'mimalloc')
+endif
+
+ifeq ($(PXE_RUNTIME),posix)
+  ifeq ($(PXE_RING),0)
+    $(error PXE_RUNTIME=posix requires PXE_RING=3)
+  endif
+  # POSIX headers live under sdk/posix/include and are ONLY added in posix
+  # mode so classic apps keep their own compat/ headers.
+  PXE_POSIX_BASE_CFLAGS := $(filter-out -std=gnu11 -fno-builtin,$(PXE_R3_CFLAGS)) \
+                           -D_GNU_SOURCE \
+                           -I$(SDK_DIR)/posix/include -I$(SDK_DIR)/include \
+                           -isystem $(SDK_DIR)/libc/include
+  PXE_TARGET_CFLAGS := $(PXE_POSIX_BASE_CFLAGS) -std=gnu11
+  PXE_CRT0          := $(SDK_DIR)/crt/crt0_r3_posix.o
+  PXE_LIBS          := $(PXE_POSIX_LIBS)
+  PXE_LDFLAGS       += -u _user_strerror
+  # Pull picolibc's POSIX console objects so the weak stdin/stdout/stderr
+  # references left by tinystdio are resolved (mkpxe rejects unresolved dynamic
+  # symbols).  pxe_posix.o also carries strong anchors for these three objects,
+  # so custom link commands that do not use pxe_app.mk are covered as well.
+  PXE_LDFLAGS       += -u __posix_stdin -u __posix_stdout -u __posix_stderr
+  PXE_CXX_TARGET_FLAGS := -isystem $(SDK_DIR)/libcxx/include \
+                          -isystem $(SDK_DIR)/libcxx/llvm/libcxx/include \
+                          $(filter-out -std=gnu11 -ffreestanding,$(PXE_TARGET_CFLAGS)) \
+                          -std=$(PXE_CXX_STD) -fno-exceptions -nostdinc++ \
+                          $(if $(filter 0,$(PXE_RTTI)),-fno-rtti,-frtti)
+else ifeq ($(PXE_RUNTIME),classic)
+  PXE_LIBS          := $(PXE_LIB)
+  PXE_CXX_TARGET_FLAGS := $(filter-out -std=gnu11,$(PXE_TARGET_CFLAGS)) \
+                          -fno-exceptions -fno-rtti
+else
+  $(error PXE_RUNTIME must be 'classic' or 'posix')
+endif
+
 PXE_HEADERS := $(SDK_DIR)/include/pxe/abi.h \
                $(SDK_DIR)/include/pxe/audio.h \
                $(SDK_DIR)/include/pxe/format.h \
@@ -60,6 +116,7 @@ PXE_HEADERS := $(SDK_DIR)/include/pxe/abi.h \
                $(SDK_DIR)/include/pxe/gfx.h \
                $(SDK_DIR)/include/pxe/gui.h \
                $(SDK_DIR)/include/pxe/mem.h \
+               $(SDK_DIR)/include/pxe/mimalloc.h \
                $(SDK_DIR)/include/pxe/ring0.h \
                $(SDK_DIR)/include/pxe/str.h \
                $(SDK_DIR)/include/pxe/sys.h \
@@ -75,20 +132,54 @@ PXE_R0_OBJS := $(SDK_DIR)/lib/obj_r0/runtime_r0.o \
                $(SDK_DIR)/lib/obj_r0/str.o
 
 APP_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(APP_SRCS)) \
-            $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(APP_CXX_SRCS)) \
+            $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(filter %.cpp,$(APP_CXX_SRCS))) \
+            $(patsubst %.cc,$(OBJ_DIR)/%.o,$(filter %.cc,$(APP_CXX_SRCS))) \
             $(patsubst %.asm,$(OBJ_DIR)/%.o,$(APP_ASM_SRCS))
 
 APP_ELF := $(OBJ_DIR)/$(APP_NAME).elf
 APP_OUT ?= $(OUT_DIR)/$(APP_NAME).pxe
 
-.PHONY: all clean sdk_libs
+.PHONY: all clean sdk_libs sdk_posix_libs
 
 all: $(APP_OUT)
 
 sdk_libs: $(SDK_DIR)/crt/crt0_r3.o $(SDK_DIR)/crt/crt0_r0.o \
           $(SDK_DIR)/lib/libpxe_r3.a $(SDK_DIR)/lib/libpxe_r0.a
 
+# Build the POSIX runtime libraries on demand (only invoked for posix apps).
+sdk_posix_libs: $(SDK_DIR)/crt/crt0_r3_posix.o $(PXE_POSIX_LIBS)
+
+$(SDK_DIR)/lib/libpxec.a: $(SDK_DIR)/libc/build.sh \
+                          $(wildcard $(SDK_DIR)/libc/pxe/*.c $(SDK_DIR)/libc/pxe/*.h) \
+                          $(SDK_DIR)/libpxe/pthread.c $(SDK_DIR)/libpxe/bsdsock.c \
+                          $(SDK_DIR)/libpxe/runtime_r3.c $(SDK_DIR)/libpxe/thread.c \
+                          $(SDK_DIR)/libpxe/gfx.c $(SDK_DIR)/libpxe/str.c \
+                          $(SDK_DIR)/libc/picolibc/CMakeLists.txt
+	@mkdir -p $(SDK_DIR)/lib
+	CC="$(CC)" bash $(SDK_DIR)/libc/build.sh
+
+MIMALLOC_DIR := $(SDK_DIR)/../apps/browser/third_party/mimalloc
+MIMALLOC_SRCS := $(wildcard $(MIMALLOC_DIR)/src/*.c $(MIMALLOC_DIR)/src/*/*.c \
+                            $(MIMALLOC_DIR)/src/prim/pxe/prim.c \
+                            $(MIMALLOC_DIR)/include/*.h)
+$(SDK_DIR)/lib/libmimalloc_pxe.a: $(SDK_DIR)/libc/mimalloc/build.sh \
+                                  $(SDK_DIR)/libc/mimalloc/pxe_mimalloc.c \
+                                  $(SDK_DIR)/include/pxe/mimalloc.h $(MIMALLOC_SRCS)
+	@mkdir -p $(SDK_DIR)/lib
+	PXE_CC="$(CC)" AR="$(AR)" bash $(SDK_DIR)/libc/mimalloc/build.sh
+
+$(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a: $(SDK_DIR)/libcxx/build.sh \
+                          $(wildcard $(SDK_DIR)/libcxx/pxe/*.cpp) \
+                          $(SDK_DIR)/libcxx/include/__config_site \
+                          $(SDK_DIR)/libcxx/llvm/libcxx/LICENSE.TXT
+	@mkdir -p $(SDK_DIR)/lib
+	CXX="$(CXX)" bash $(SDK_DIR)/libcxx/build.sh
+
 $(SDK_DIR)/crt/crt0_r3.o: $(SDK_DIR)/crt/crt0_r3.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f elf64 -o $@ $<
+
+$(SDK_DIR)/crt/crt0_r3_posix.o: $(SDK_DIR)/crt/crt0_r3_posix.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 -o $@ $<
 
@@ -114,21 +205,36 @@ $(SDK_DIR)/lib/libpxe_r0.a: $(PXE_R0_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
-$(OBJ_DIR)/%.o: %.c $(PXE_HEADERS)
+$(OBJ_DIR)/%.o: %.c $(PXE_HEADERS) $(SDK_DIR)/pxe_app.mk
 	@mkdir -p $(dir $@)
 	$(CC) $(PXE_TARGET_CFLAGS) $(EXTRA_CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/%.o: %.cpp $(PXE_HEADERS)
+$(OBJ_DIR)/%.o: %.cpp $(PXE_HEADERS) $(SDK_DIR)/pxe_app.mk
 	@mkdir -p $(dir $@)
-	$(CXX) $(filter-out -std=gnu11,$(PXE_TARGET_CFLAGS)) -fno-exceptions -fno-rtti $(EXTRA_CXXFLAGS) -c $< -o $@
+	$(CXX) $(PXE_CXX_TARGET_FLAGS) $(EXTRA_CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/%.o: %.cc $(PXE_HEADERS) $(SDK_DIR)/pxe_app.mk
+	@mkdir -p $(dir $@)
+	$(CXX) $(PXE_CXX_TARGET_FLAGS) $(EXTRA_CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/%.o: %.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 $(EXTRA_ASMFLAGS) -o $@ $<
 
-$(APP_ELF): $(PXE_CRT0) $(APP_OBJS) $(PXE_LIB) $(SDK_DIR)/crt/pxe_pie.ld
+ifeq ($(PXE_RUNTIME),posix)
+APP_LINK_RSP := $(OBJ_DIR)/$(APP_NAME).link.rsp
+$(APP_LINK_RSP): $(APP_OBJS) $(PXE_LIBS) $(SDK_DIR)/crt/pxe_pie.ld $(SDK_DIR)/pxe_app.mk
+	@mkdir -p $(dir $@)
+	$(file >$@,$(PXE_CRT0) $(APP_OBJS) $(PXE_LIBS))
+	@if uname -s 2>/dev/null | grep -q '^MSYS'; then sed -i -E 's#(^| )/([A-Za-z])/#\1\2:/#g' $@; fi
+$(APP_ELF): $(APP_LINK_RSP) $(APP_OBJS) $(PXE_CRT0) $(PXE_LIBS) $(SDK_DIR)/crt/pxe_pie.ld $(SDK_DIR)/pxe_app.mk
+	@mkdir -p $(dir $@)
+	$(LD) $(PXE_LDFLAGS) -o $@ @$(APP_LINK_RSP)
+else
+$(APP_ELF): $(PXE_CRT0) $(APP_OBJS) $(PXE_LIB) $(SDK_DIR)/crt/pxe_pie.ld $(SDK_DIR)/pxe_app.mk
 	@mkdir -p $(dir $@)
 	$(LD) $(PXE_LDFLAGS) -o $@ $(PXE_CRT0) $(APP_OBJS) $(PXE_LIB)
+endif
 
 $(APP_OUT): $(APP_PXI) $(APP_ELF) $(MKPXE)
 	@mkdir -p $(dir $@)

@@ -1,0 +1,432 @@
+#include "render_block_context.h"
+
+#include "document.h"
+#include "pixel_type.h"
+#include "types.h"
+#include <algorithm>
+
+namespace
+{
+    bool moves_with_cell_content(const litehtml::render_item& el)
+    {
+        return el.src_el()->css().get_display() != litehtml::display_none &&
+               !litehtml::is_one_of(el.src_el()->css().get_position(), litehtml::element_position_absolute,
+                                    litehtml::element_position_fixed);
+    }
+} // namespace
+
+litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /*x*/, pixel_t /*y*/, bool second_pass,
+                                                                       const containing_block_context& self_size,
+                                                                       formatting_context*             fmt_ctx)
+{
+    std::shared_ptr<render_item> last_margin_el;
+
+    const auto child_size = content_box_for_children(self_size);
+
+    pixel_t ret_width   = 0_px;
+    pixel_t child_top   = 0_px;
+    pixel_t last_margin = 0_px;
+    bool    is_first    = true;
+    for(const auto& el : m_children)
+    {
+        // we don't need to process absolute and fixed positioned element on the second pass
+        if(second_pass)
+        {
+            auto el_position = el->src_el()->css().get_position();
+            if((el_position == element_position_absolute || el_position == element_position_fixed))
+            {
+                continue;
+            }
+        }
+
+        if(el->src_el()->css().get_float() != float_none)
+        {
+            auto rw   = place_float(el, child_top, child_size, fmt_ctx);
+            ret_width = std::max(ret_width, rw);
+        } else if(el->src_el()->css().get_display() != display_none)
+        {
+            if(el->src_el()->css().get_position() == element_position_absolute ||
+               el->src_el()->css().get_position() == element_position_fixed)
+            {
+                el->render(0_px, child_top, child_size, fmt_ctx);
+            } else
+            {
+                child_top           = fmt_ctx->get_cleared_top(el, child_top);
+                pixel_t child_left  = 0_px;
+                pixel_t child_width = child_size.render_width;
+                pixel_t top_margin  = m_margins.top;
+
+                el->calc_outlines(self_size.width);
+
+                // Collapse top margin
+                if(is_first && collapse_top_margin())
+                {
+                    if(el->get_margins().top > 0_px)
+                    {
+                        child_top -= el->get_margins().top;
+                        if(el->get_margins().top > get_margins().top)
+                        {
+                            top_margin = el->get_margins().top;
+                        }
+                    }
+                } else
+                {
+                    if(el->get_margins().top > 0_px)
+                    {
+                        if(last_margin > el->get_margins().top)
+                        {
+                            child_top -= el->get_margins().top;
+                        } else
+                        {
+                            child_top -= last_margin;
+                        }
+                    }
+                }
+
+                pixel_t rw = 0_px;
+
+                // Check if we need to move block to the next line
+                if(el->src_el()->is_replaced() || el->src_el()->is_block_formatting_context() ||
+                   el->src_el()->css().get_display() == display_table)
+                {
+                    pixel_t el_width = el->get_intrinsic_min_size().width;
+                    if(!el->css().get_width().is_predefined())
+                    {
+                        el_width =
+                            el->css().get_width().calc_percent(child_size.render_width) + el->render_offset_width();
+                    }
+
+                    formatting_context::el_position el_pos;
+                    el_pos.el_pos.x        = child_left;
+                    el_pos.el_pos.y        = child_top;
+                    el_pos.el_pos.width    = el_width;
+                    el_pos.el_pos.height   = el->get_intrinsic_min_size().height;
+                    el_pos.container_width = child_size.render_width;
+                    el_pos.el_margins      = el->get_margins();
+                    auto new_pos           = fmt_ctx->place_to_left(el_pos);
+                    if(new_pos.found)
+                    {
+                        child_top   = new_pos.top;
+                        el->pos().x = new_pos.left + el->content_offset_left();
+                        el->pos().y = child_top + el->content_offset_top();
+                        //  Rollback top margin collapse if the block was moved to the new line
+                        if(is_first && new_pos.new_line && collapse_top_margin())
+                        {
+                            top_margin = m_margins.top;
+                        }
+                    }
+                    rw  = el->render(new_pos.left, new_pos.top, child_size.new_width(new_pos.width), fmt_ctx);
+                    rw += child_size.render_width.value - new_pos.width;
+                } else
+                {
+                    rw = el->render(child_left, child_top, child_size.new_width(child_width), fmt_ctx);
+                }
+
+                pixel_t auto_margin = el->calc_auto_margins(child_width);
+                if(auto_margin != 0_px)
+                {
+                    el->pos().x += auto_margin;
+                }
+                ret_width       = std::max(ret_width, rw);
+                m_margins.top   = top_margin;
+                child_top      += el->height();
+                last_margin     = el->get_margins().bottom;
+                last_margin_el  = el;
+                is_first        = false;
+
+                if(el->src_el()->css().get_position() == element_position_relative)
+                {
+                    el->apply_relative_shift(child_size);
+                }
+            }
+        }
+    }
+
+    m_pos.width = self_size.render_width;
+    if(self_size.height.type != containing_block_context::cbc_value_type_auto && self_size.height.value > 0_px &&
+       (self_size.size_mode & containing_block_context::size_mode_measure_height) == 0)
+    {
+        m_pos.height = self_size.height;
+    } else
+    {
+        m_pos.height = child_top;
+        if(collapse_bottom_margin())
+        {
+            m_pos.height -= last_margin;
+            // A definite-height parent needs the natural height without collapsing its final margins.
+            if((self_size.size_mode & containing_block_context::size_mode_measure_height) == 0 ||
+               self_size.height.type == containing_block_context::cbc_value_type_auto)
+            {
+                m_margins.bottom = std::max(m_margins.bottom, last_margin);
+                if(last_margin_el)
+                {
+                    last_margin_el->get_margins().bottom = 0_px;
+                }
+            }
+        }
+    }
+
+    return ret_width;
+}
+
+namespace
+{
+    // A box whose own contents take part in the normal flow of its parent.
+    bool in_flow(const litehtml::render_item& item)
+    {
+        const auto& style = item.css();
+        return style.get_display() != litehtml::display_none && style.get_float() == litehtml::float_none &&
+               !litehtml::is_one_of(style.get_position(), litehtml::element_position_absolute,
+                                    litehtml::element_position_fixed);
+    }
+} // namespace
+
+litehtml::pixel_t litehtml::render_item_block_context::get_first_baseline()
+{
+    ensure_layout();
+    for(const auto& item : m_children)
+    {
+        if(in_flow(*item) && item->has_in_flow_line_boxes())
+        {
+            return content_offset_top() + item->top() + item->get_first_baseline();
+        }
+    }
+    return height() - margin_bottom();
+}
+
+litehtml::pixel_t litehtml::render_item_block_context::get_last_baseline()
+{
+    ensure_layout();
+    for(auto item = m_children.rbegin(); item != m_children.rend(); ++item)
+    {
+        if(in_flow(*(*item)) && (*item)->has_in_flow_line_boxes())
+        {
+            return content_offset_top() + (*item)->top() + (*item)->get_last_baseline();
+        }
+    }
+    return height() - margin_bottom();
+}
+
+bool litehtml::render_item_block_context::has_in_flow_line_boxes() const
+{
+    return std::any_of(m_children.begin(), m_children.end(), [](const std::shared_ptr<render_item>& item) {
+        return in_flow(*item) && item->has_in_flow_line_boxes();
+    });
+}
+
+void litehtml::render_item_block_context::calc_intrinsic_size()
+{
+    pixel_t float_width_min = 0_px;
+    pixel_t float_width_max = 0_px;
+    bool    has_float       = false;
+    for(const auto& el : m_children)
+    {
+        // Skip absolute and fixed positioned elements, they don't affect the intrinsic size of the block formatting
+        // context
+        if(is_one_of(el->css().get_position(), element_position_absolute, element_position_fixed))
+        {
+            continue;
+        }
+
+        if(el->css().get_float() == float_left || (el->css().get_float() == float_right && has_float))
+        {
+            float_width_min += el->get_intrinsic_min_size().width;
+            float_width_max += el->get_intrinsic_max_size().width;
+            has_float        = true;
+            continue;
+        }
+
+        if(has_float && (el->src_el()->is_replaced() || el->src_el()->is_block_formatting_context() ||
+                         el->src_el()->css().get_display() == display_table))
+        {
+            // CSS 2.1 9.5: a table or a block-level replaced element that doesn't fit next to the floats is
+            // cleared below them, so it only adds its own width to the minimum width. The max-content width
+            // keeps it next to the floats.
+            if(el->src_el()->is_replaced() || el->src_el()->css().get_display() == display_table)
+            {
+                float_width_min = std::max(float_width_min, el->get_intrinsic_min_size().width);
+            } else
+            {
+                float_width_min += el->get_intrinsic_min_size().width;
+            }
+            float_width_max += el->get_intrinsic_max_size().width;
+            if(has_float)
+            {
+                m_intrinsic_min_size.width = std::max(m_intrinsic_min_size.width, float_width_min);
+                m_intrinsic_max_size.width = std::max(m_intrinsic_max_size.width, float_width_max);
+                float_width_min            = 0_px;
+                float_width_max            = 0_px;
+                has_float                  = false;
+            }
+        } else
+        {
+            if(has_float)
+            {
+                m_intrinsic_min_size.width = std::max(m_intrinsic_min_size.width, float_width_min);
+                m_intrinsic_max_size.width = std::max(m_intrinsic_max_size.width, float_width_max);
+                float_width_min            = 0_px;
+                float_width_max            = 0_px;
+                has_float                  = false;
+            }
+
+            m_intrinsic_min_size.width   = std::max(m_intrinsic_min_size.width, el->get_intrinsic_min_size().width);
+            m_intrinsic_min_size.height += el->get_intrinsic_min_size().height;
+            m_intrinsic_max_size.width   = std::max(m_intrinsic_max_size.width, el->get_intrinsic_max_size().width);
+            m_intrinsic_max_size.height += el->get_intrinsic_max_size().height;
+        }
+    }
+    if(has_float)
+    {
+        m_intrinsic_min_size.width = std::max(m_intrinsic_min_size.width, float_width_min);
+        m_intrinsic_max_size.width = std::max(m_intrinsic_max_size.width, float_width_max);
+    }
+    m_intrinsic_min_size.width  += content_offset_width();
+    m_intrinsic_max_size.width  += content_offset_width();
+    m_intrinsic_min_size.height += content_offset_height();
+    m_intrinsic_max_size.height += content_offset_height();
+}
+
+void litehtml::render_item_block_context::apply_vertical_align(vertical_align va, pixel_t baseline_shift)
+{
+    pixel_t add = 0_px;
+
+    if(baseline_shift >= 0_px)
+    {
+        // Move the content so that its first baseline lands on the baseline of the row the cell
+        // belongs to (CSS 2.1 17.5.3).
+        add = baseline_shift;
+    } else
+    {
+        if(va != va_middle && va != va_bottom)
+        {
+            return;
+        }
+
+        // The children may already be shifted by an earlier call: the table can be rendered
+        // again while the cell's laid out children are kept (layout cache), with another cell
+        // height. Their current top is where the content starts now (0 when not shifted); move
+        // them from there to where this cell height puts them, which may be up.
+        pixel_t content_top    = 0_px;
+        pixel_t content_bottom = 0_px;
+        bool    has_content    = false;
+        for(const auto& el : m_children)
+        {
+            if(moves_with_cell_content(*el))
+            {
+                content_top    = has_content ? std::min(content_top, el->top()) : el->top();
+                content_bottom = has_content ? std::max(content_bottom, el->bottom()) : el->bottom();
+                has_content    = true;
+            }
+        }
+        const pixel_t content_height = content_bottom - content_top;
+        // Nothing measurable: children restored from the layout cache can report an empty box
+        // here; shifting them by half the cell height would leave them there
+        if(!has_content || content_height <= 0_px)
+        {
+            return;
+        }
+
+        pixel_t target = 0_px;
+        if(m_pos.height > content_height)
+        {
+            target = m_pos.height - content_height;
+            if(va == va_middle)
+            {
+                target = target / 2;
+            }
+        }
+        add = target - content_top;
+    }
+
+    if(add == 0_px)
+    {
+        return;
+    }
+
+    for(const auto& el : m_children)
+    {
+        if(moves_with_cell_content(*el))
+        {
+            el->pos().y += add;
+        }
+    }
+}
+
+void litehtml::render_item_block_context::fragment_atoms(pixel_t x, pixel_t y, std::vector<fragment_atom>& atoms) const
+{
+    const size_t count = atoms.size();
+    for(const auto& el : m_children)
+    {
+        if(!el->is_fragment_flow_box())
+        {
+            continue;
+        }
+        el->fragment_atoms(x + el->pos().x, y + el->pos().y, atoms);
+    }
+    if(atoms.size() == count)
+    {
+        // Without in-flow content the box itself is the unbreakable atom.
+        push_self_fragment_atom(y, atoms);
+    }
+}
+
+bool litehtml::render_item_block_context::first_fragment_shift(const fragment_shifts& shifts,
+                                                               fragment_shift&        shift) const
+{
+    // A box without in-flow content is an atom of its own.
+    if(render_item::first_fragment_shift(shifts, shift))
+    {
+        return true;
+    }
+    for(const auto& el : m_children)
+    {
+        if(el->first_fragment_shift(shifts, shift))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool litehtml::render_item_block_context::last_fragment_shift(const fragment_shifts& shifts,
+                                                              fragment_shift&        shift) const
+{
+    if(render_item::last_fragment_shift(shifts, shift))
+    {
+        return true;
+    }
+    for(auto el = m_children.rbegin(); el != m_children.rend(); ++el)
+    {
+        if((*el)->last_fragment_shift(shifts, shift))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void litehtml::render_item_block_context::apply_fragment_shifts(const fragment_shifts& shifts,
+                                                                const fragment_shift&  parent_shift)
+{
+    fragment_shift own_shift = parent_shift;
+    first_fragment_shift(shifts, own_shift);
+    m_pos.x += own_shift.dx - parent_shift.dx;
+    m_pos.y += own_shift.dy - parent_shift.dy;
+    for(auto& el : m_children)
+    {
+        el->apply_fragment_shifts(shifts, own_shift);
+    }
+}
+
+void litehtml::render_item_block_context::clip_to_first_column(const fragment_shifts& shifts, pixel_t x, pixel_t y,
+                                                               pixel_t column_bottom)
+{
+    for(const auto& el : m_children)
+    {
+        if(el->is_fragment_flow_box())
+        {
+            el->clip_to_first_column(shifts, x + el->pos().x, y + el->pos().y, column_bottom);
+        }
+    }
+    render_item::clip_to_first_column(shifts, x, y, column_bottom);
+}

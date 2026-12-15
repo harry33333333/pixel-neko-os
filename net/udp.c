@@ -1,6 +1,7 @@
 #include "net_internal.h"
 #include "string.h"
 #include "cpu.h"
+#include "sntp.h"
 
 struct __attribute__((packed)) udp_header {
     uint16_t src, dst, length, checksum;
@@ -48,5 +49,6 @@ void net_udp_input(netif_t* nif, uint32_t src, uint32_t dst,
     uint16_t sport = net_ntohs(h->src), dport = net_ntohs(h->dst);
     if (sport == 67 && dport == 68) net_dhcp_input(nif, src, data, size);
     if (sport == 53) net_dns_input(nif, src, dst, sport, dport, data, size);
+    sntp_on_udp(nif, src, sport, dport, data, size);
     (void)net_socket_udp_deliver(nif, src, sport, dport, data, size);
 }

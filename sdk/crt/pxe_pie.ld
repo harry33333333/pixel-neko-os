@@ -53,11 +53,35 @@ SECTIONS
         *(.data.rel.ro .data.rel.ro.*)
     } :data
 
+    .preinit_array : ALIGN(8) {
+        __preinit_array_start = .;
+        KEEP(*(.preinit_array))
+        __preinit_array_end = .;
+    } :data
+
     .init_array : ALIGN(8) {
         __init_array_start = .;
-        KEEP(*(SORT(.init_array.*)))
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
         KEEP(*(.init_array))
         __init_array_end = .;
+    } :data
+
+    /* picolibc atexit/__cxa_atexit handlers are parked in .fini_array_onexit
+     * (see newlib/libc/stdlib/pico-exitprocs.c); __libc_fini_array walks this
+     * section backwards at exit(). */
+    .fini_array : ALIGN(8) {
+        __fini_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
+        KEEP(*(.fini_array*))
+        __fini_array_end = .;
+    } :data
+
+    /* libc++ operator new/delete override detection (__lcxx_override). */
+    .lcxx_override : ALIGN(8) {
+        __start___lcxx_override = .;
+        KEEP(*(__lcxx_override))
+        __stop___lcxx_override = .;
     } :data
 
     .dynamic : { *(.dynamic) } :data :dynamic

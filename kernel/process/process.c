@@ -14,10 +14,11 @@
 #include "vfs.h"
 #include "wm.h"
 #include "pxe.h"
+#include "vm.h"
 #include "desktop.h"
 
 #define USER_HEAP_DEFAULT_BASE  0x0000000010000000ULL
-#define USER_HEAP_DEFAULT_LIMIT 0x0000000200000000ULL
+#define USER_HEAP_DEFAULT_LIMIT 0x0000000050000000ULL /* heap_base + 1 GiB */
 #define TASK_ID_MAX             4096U
 #define TASK_ID_WORDS           (TASK_ID_MAX / 64U)
 #define AP_IDLE_TID_BASE        0x80000000ULL
@@ -581,7 +582,10 @@ phys_addr_t process_user_phys(process_t* process, uint64_t virt) {
 
 bool process_user_range_ok(process_t* process, uint64_t ptr,
                            size_t size, bool write) {
-    return process && process->pml4 &&
+    if (!process || !process->pml4) return false;
+    /* Phase A2: materialize lazy VM pages covering this range first. */
+    (void)process_vm_prefault_range(process, ptr, size, write);
+    return
            vmm_user_range_ok(process->pml4, ptr, size, write);
 }
 

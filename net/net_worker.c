@@ -6,6 +6,7 @@
 #include "cpu.h"
 #include "log.h"
 #include "string.h"
+#include "sntp.h"
 
 static volatile int g_worker_started = 0;
 static volatile uint64_t g_worker_steps = 0;
@@ -24,6 +25,7 @@ void net_worker_step(void) {
     net_socket_tick(now);
     net_dhcp_tick_all(now);
     net_dns_tick_all(now);
+    sntp_tick(now);
     net_refresh_default_locked();
     spin_unlock_irqrestore(&g_net_lock, flags);
     /* TCP DNS fallback uses the socket API, which acquires g_net_lock itself. */

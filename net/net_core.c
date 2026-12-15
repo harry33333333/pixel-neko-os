@@ -4,6 +4,7 @@
 #include "log.h"
 #include "string.h"
 #include "cpu.h"
+#include "sntp.h"
 #include "random.h"
 #include "scheduler.h"
 #include "wifi.h"
@@ -383,6 +384,9 @@ void net_boot_start(void) {
     }
     net_select_default_locked();
     spin_unlock_irqrestore(&g_net_lock, flags);
+    /* Phase A4: SNTP client starts alongside DHCP; the worker tick only
+     * transmits once the interface has a bound address. */
+    sntp_init();
 }
 
 void net_init(void) {

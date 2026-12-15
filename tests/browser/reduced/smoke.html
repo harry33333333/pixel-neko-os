@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko Browse renderer smoke test</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { font-family: "Noto Sans SC", Arial, sans-serif; color: #222; background: #ffffff; }
+  .header { background: #2b6cb0; color: white; padding: 18px 24px; font-size: 22px; font-weight: 700; }
+  .box { margin: 20px 24px; padding: 16px; border: 2px solid #333; border-radius: 10px; background: #f4f7fb; }
+  .accent { color: #c53030; font-weight: 700; }
+  .gradient { margin: 20px 24px; height: 70px; background: linear-gradient(90deg, #1e3a8a, #38bdf8); border-radius: 8px; }
+</style>
+</head>
+<body>
+  <div class="header">Neko Browse 渲染自检 — 你好，世界</div>
+  <div class="box">
+    <p>中文段落：这是一段用于验证 <span class="accent">Noto Sans SC</span> 字体与基本 CSS 排版的文字。English text follows: The quick brown fox jumps over the lazy dog.</p>
+  </div>
+  <div class="gradient"></div>
+</body>
+</html>

@@ -59,6 +59,21 @@ typedef struct net_socket {
     tcp_ooo_seg_t ooo[TCP_OOO_MAX];
     int      ooo_count;
     uint64_t last_rx_ns;
+
+    /* Phase A3 socket options / TCP tuning */
+    uint8_t  tcp_nodelay;
+    uint8_t  keepalive;
+    uint8_t  reuseaddr;
+    uint8_t  in_recovery;         /* NewReno fast recovery */
+    uint8_t  keepalive_probes;
+    uint32_t keepalive_idle_sec;
+    uint32_t keepalive_intvl_sec;
+    uint32_t connect_timeout_ms;
+    uint64_t connect_started_ns;
+    uint64_t connect_deadline_ns;
+    uint64_t last_keepalive_ns;
+    uint32_t recover_seq;         /* snd_nxt at the time loss was detected */
+    uint32_t ss_thresh_saved;
 } net_socket_t;
 
 extern net_socket_t g_sockets[NET_SOCK_MAX];

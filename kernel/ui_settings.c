@@ -9,10 +9,13 @@
 #include "mouse.h"
 #include "string.h"
 #include "vfs.h"
+#include "neko_time.h"
 
 #define PSE_MAGIC 0x31455350u /* "PSE1" */
-#define PSE_VERSION 1u
+#define PSE_VERSION 2u
+#define PSE_VERSION_V1 1u
 #define PSE_WALLPAPER_PATH_MAX 256
+#define PSE_TZ_NAME_MAX 24
 #define PSE_CLOCK_HIDE_DATE     0x01u
 #define PSE_CLOCK_HIDE_SECONDS  0x02u
 #define PSE_VOLUME_VALID        0x04u
@@ -34,8 +37,32 @@ typedef struct {
     uint8_t wallpaper_active;
     uint8_t reserved[3];
     char wallpaper_path[PSE_WALLPAPER_PATH_MAX];
+    /* v2: timezone (appended before checksum) */
+    int16_t tz_offset_min;
+    uint8_t tz_valid;
+    uint8_t reserved2;
+    int8_t  reserved3[2];
+    char tz_name[PSE_TZ_NAME_MAX];
     uint32_t checksum;
 } __attribute__((packed)) pse_config_t;
+
+/* v1 layout (version 1, size 284) kept for backward compatible reads. */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t sequence;
+    uint16_t width;
+    uint16_t height;
+    uint8_t bpp;
+    uint8_t mouse_speed;
+    uint8_t pattern;
+    uint8_t wallpaper_mode;
+    uint8_t wallpaper_active;
+    uint8_t reserved[3];
+    char wallpaper_path[PSE_WALLPAPER_PATH_MAX];
+    uint32_t checksum;
+} __attribute__((packed)) pse_config_v1_t;
 
 extern volatile struct limine_kernel_file_request kernel_file_request;
 extern int screen_w;
@@ -188,16 +215,47 @@ static bool text_has_terminator(const char* text, size_t capacity) {
     return false;
 }
 
+static bool pse_common_valid(uint32_t magic, uint16_t version, uint16_t size,
+                             uint16_t expected_version, uint16_t expected_size,
+                             uint32_t sequence, uint8_t mouse_speed,
+                             uint8_t pattern, uint8_t wallpaper_mode,
+                             uint8_t wallpaper_active, const char* wallpaper_path,
+                             size_t path_size) {
+    if (magic != PSE_MAGIC || version != expected_version ||
+        size != expected_size ||
+        sequence == 0 ||
+        mouse_speed < 1 || mouse_speed > 5 ||
+        pattern > 5 || wallpaper_mode > WP_MODE_CENTER ||
+        wallpaper_active > 1 ||
+        !text_has_terminator(wallpaper_path, path_size)) {
+        return false;
+    }
+    return true;
+}
+
+static bool pse_valid_v1(const pse_config_v1_t* config) {
+    if (!config ||
+        !pse_common_valid(config->magic, config->version, config->size,
+                          PSE_VERSION_V1, sizeof(*config), config->sequence,
+                          config->mouse_speed, config->pattern,
+                          config->wallpaper_mode, config->wallpaper_active,
+                          config->wallpaper_path, sizeof(config->wallpaper_path))) {
+        return false;
+    }
+    uint32_t expected = pse_crc32(
+        (const uint8_t*)config, sizeof(*config) - sizeof(config->checksum));
+    return expected == config->checksum;
+}
+
 static bool pse_valid(const pse_config_t* config) {
-    if (!config || config->magic != PSE_MAGIC ||
-        config->version != PSE_VERSION ||
-        config->size != sizeof(*config) ||
-        config->sequence == 0 ||
-        config->mouse_speed < 1 || config->mouse_speed > 5 ||
-        config->pattern > 5 || config->wallpaper_mode > WP_MODE_CENTER ||
-        config->wallpaper_active > 1 ||
-        !text_has_terminator(config->wallpaper_path,
-                             sizeof(config->wallpaper_path))) {
+    if (!config ||
+        !pse_common_valid(config->magic, config->version, config->size,
+                          PSE_VERSION, sizeof(*config), config->sequence,
+                          config->mouse_speed, config->pattern,
+                          config->wallpaper_mode, config->wallpaper_active,
+                          config->wallpaper_path, sizeof(config->wallpaper_path)) ||
+        config->tz_valid > 1 ||
+        !text_has_terminator(config->tz_name, sizeof(config->tz_name))) {
         return false;
     }
     uint32_t expected = pse_crc32(
@@ -211,9 +269,35 @@ static bool read_slot(int slot, pse_config_t* config) {
     memset(&buffer, 0, sizeof(buffer));
     int read = vfs_read_file(g_config_path[slot], (unsigned char*)&buffer,
                              sizeof(buffer));
-    if (read != (int)sizeof(buffer) || !pse_valid(&buffer)) return false;
-    *config = buffer;
-    return true;
+    if (read == (int)sizeof(pse_config_t) && pse_valid(&buffer)) {
+        *config = buffer;
+        return true;
+    }
+    if (read == (int)sizeof(pse_config_v1_t)) {
+        pse_config_v1_t v1;
+        memcpy(&v1, &buffer, sizeof(v1));
+        if (!pse_valid_v1(&v1)) return false;
+        memset(config, 0, sizeof(*config));
+        config->magic = v1.magic;
+        config->version = PSE_VERSION;
+        config->size = sizeof(*config);
+        config->sequence = v1.sequence;
+        config->width = v1.width;
+        config->height = v1.height;
+        config->bpp = v1.bpp;
+        config->mouse_speed = v1.mouse_speed;
+        config->pattern = v1.pattern;
+        config->wallpaper_mode = v1.wallpaper_mode;
+        config->wallpaper_active = v1.wallpaper_active;
+        memcpy(config->reserved, v1.reserved, sizeof(config->reserved));
+        memcpy(config->wallpaper_path, v1.wallpaper_path, sizeof(config->wallpaper_path));
+        config->tz_offset_min = 0;
+        config->tz_valid = 0;
+        config->tz_name[0] = '\0';
+        config->checksum = 0;
+        return true;
+    }
+    return false;
 }
 
 static bool pse_resolution_known(int width, int height, int bpp) {
@@ -475,6 +559,7 @@ void settings_init(void) {
     g_clock_show_date = true;
     g_clock_show_seconds = true;
     g_lang_zh = true;
+    time_set_timezone_ex(480, "Asia/Shanghai");
 
     if (g_boot_mode != SETTINGS_BOOT_LOCAL) {
         log_printf("[SETTINGS] persistent config disabled in %s mode\n",
@@ -501,6 +586,9 @@ void settings_init(void) {
     }
     if (sel >= 0) {
         g_lang_zh = (records[sel].reserved[0] & PSE_FLAG_LANG_EN) == 0;
+        if (records[sel].tz_valid) {
+            time_set_timezone_ex(records[sel].tz_offset_min, records[sel].tz_name);
+        }
     }
 }
 
@@ -552,6 +640,12 @@ bool settings_load(void) {
         (records[selected].reserved[0] & PSE_CLOCK_HIDE_SECONDS) == 0;
     g_lang_zh =
         (records[selected].reserved[0] & PSE_FLAG_LANG_EN) == 0;
+    if (records[selected].tz_valid) {
+        time_set_timezone_ex(records[selected].tz_offset_min,
+                             records[selected].tz_name);
+    } else {
+        time_set_timezone_ex(480, "Asia/Shanghai");
+    }
     if (records[selected].reserved[0] & PSE_VOLUME_VALID) {
         int vol = (int)records[selected].reserved[1];
         if (vol < 0) vol = 0;
@@ -672,6 +766,16 @@ bool settings_save(void) {
     config.reserved[1] = (uint8_t)audio_get_master_volume();
     config.reserved[2] = (uint8_t)((g_saved_refresh_hz >= 24 && g_saved_refresh_hz <= 255)
                                        ? g_saved_refresh_hz : 60);
+    {
+        int tz = time_get_tz_offset_min();
+        if (tz < -12 * 60 || tz > 14 * 60) tz = 480;
+        config.tz_offset_min = (int16_t)tz;
+        config.tz_valid = 1;
+        config.reserved2 = 0;
+        config.reserved3[0] = 0;
+        config.reserved3[1] = 0;
+        copy_text(config.tz_name, sizeof(config.tz_name), time_get_tz_name());
+    }
     copy_text(config.wallpaper_path, sizeof(config.wallpaper_path),
               g_wallpaper_path);
     config.checksum = pse_crc32(

@@ -25,3 +25,5 @@ apps/browser/engine/*.o
 apps/browser/net/*.o
 apps/browser/compat/*.o
 *.pyc
+.build-tmp/
+/tests/browser/js/.build/

@@ -1,0 +1,61 @@
+--- a/sdk/pxe_app.mk
++++ b/sdk/pxe_app.mk
+@@ -7,6 +7,7 @@
+ #   PXE_RING  := 3        # 3 (Userland, default) or 0 (Ring 0 Privileged)
+ #   PXE_RUNTIME := classic | posix   # default classic (legacy freestanding shims)
+ #   PXE_RTTI ?= 1         # posix C++ only: 1 = -frtti (default), 0 = -fno-rtti
++#   PXE_ALLOC ?= default  # posix runtime allocator: default (picolibc nano-malloc) or mimalloc
+ #   SDK_DIR   := /path/to/pixel-neko-os/sdk
+ #   include $(SDK_DIR)/pxe_app.mk
+ #
+@@ -36,6 +37,7 @@
+ EXTRA_ASMFLAGS ?=
+ PXE_RTTI ?= 1
+ PXE_CXX_STD ?= gnu++20
++PXE_ALLOC ?= default
+ 
+ PXE_COMMON_CFLAGS := -m64 -march=core2 -mno-red-zone \
+                      -fno-asynchronous-unwind-tables \
+@@ -65,6 +67,17 @@
+ 
+ PXE_POSIX_LIBS := $(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a \
+                   $(SDK_DIR)/lib/libpxec.a
++
++ifeq ($(PXE_ALLOC),mimalloc)
++  ifneq ($(PXE_RUNTIME),posix)
++    $(error PXE_ALLOC=mimalloc requires PXE_RUNTIME=posix)
++  endif
++  # mimalloc must be scanned before libcxx/libcxxabi/libpxec so malloc/free and
++  # the weak libc++abi operator new/delete resolve to mimalloc's strong symbols.
++  PXE_POSIX_LIBS := $(SDK_DIR)/lib/libmimalloc_pxe.a $(PXE_POSIX_LIBS)
++else ifneq ($(PXE_ALLOC),default)
++  $(error PXE_ALLOC must be 'default' or 'mimalloc')
++endif
+ 
+ ifeq ($(PXE_RUNTIME),posix)
+   ifeq ($(PXE_RING),0)
+@@ -105,6 +118,7 @@
+                $(SDK_DIR)/include/pxe/gfx.h \
+                $(SDK_DIR)/include/pxe/gui.h \
+                $(SDK_DIR)/include/pxe/mem.h \
++               $(SDK_DIR)/include/pxe/mimalloc.h \
+                $(SDK_DIR)/include/pxe/ring0.h \
+                $(SDK_DIR)/include/pxe/str.h \
+                $(SDK_DIR)/include/pxe/sys.h \
+@@ -146,6 +160,16 @@
+ 	@mkdir -p $(SDK_DIR)/lib
+ 	CC="$(CC)" bash $(SDK_DIR)/libc/build.sh
+ 
++MIMALLOC_DIR := $(SDK_DIR)/../apps/browser/third_party/mimalloc
++MIMALLOC_SRCS := $(wildcard $(MIMALLOC_DIR)/src/*.c $(MIMALLOC_DIR)/src/*/*.c \
++                            $(MIMALLOC_DIR)/src/prim/pxe/prim.c \
++                            $(MIMALLOC_DIR)/include/*.h)
++$(SDK_DIR)/lib/libmimalloc_pxe.a: $(SDK_DIR)/libc/mimalloc/build.sh \
++                                  $(SDK_DIR)/libc/mimalloc/pxe_mimalloc.c \
++                                  $(SDK_DIR)/include/pxe/mimalloc.h $(MIMALLOC_SRCS)
++	@mkdir -p $(SDK_DIR)/lib
++	PXE_CC="$(CC)" AR="$(AR)" bash $(SDK_DIR)/libc/mimalloc/build.sh
++
+ $(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a: $(SDK_DIR)/libcxx/build.sh \
+                           $(wildcard $(SDK_DIR)/libcxx/pxe/*.cpp) \
+                           $(SDK_DIR)/libcxx/include/__config_site \

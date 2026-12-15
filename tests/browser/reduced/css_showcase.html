@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Neko CSS 能力自检</title>
+<style>
+  :root { --brand: #2970ff; --soft: #eef4ff; --gap: 14px; --radius: 10px; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif; font-size: 14px; color: #1f2329; background: #ffffff; padding: 20px 24px; }
+  h1 { font-size: 20px; margin: 0 0 14px 0; }
+  h2 { font-size: 15px; margin: 20px 0 10px 0; color: #333333; border-left: 4px solid var(--brand); padding-left: 8px; }
+  .card { border: 1px solid #e3e5e7; border-radius: var(--radius); padding: 14px; background: #ffffff; }
+  .flex-row { display: flex; gap: var(--gap); align-items: stretch; }
+  .flex-row .card { flex: 1; }
+  .order-demo { display: flex; gap: 8px; }
+  .order-demo div { padding: 6px 12px; background: var(--soft); border-radius: 6px; }
+  .order-demo .a { order: 3; } .order-demo .b { order: 1; } .order-demo .c { order: 2; }
+  .varbox { width: calc(100% - 40px); max-width: clamp(200px, 40vw, 520px); min-height: 46px;
+            padding: 10px 14px; background: var(--soft); border-radius: 8px;
+            color: var(--brand); font-weight: 700; font-size: max(14px, 1.1vw); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: var(--gap); }
+  .tile { padding: 12px; border-radius: 8px; background: #f6f8fb; border: 1px solid #e3e5e7; }
+  .tile b { display: block; margin-bottom: 6px; color: #1f2329; }
+  .span2 { grid-column: span 2; background: #eaf2ff; }
+  .radius-box { display: flex; gap: 16px; align-items: center; }
+  .ellipse { width: 140px; height: 70px; border-radius: 70px / 35px; background: var(--brand); color: #ffffff; text-align: center; line-height: 70px; }
+  .corners { width: 110px; height: 70px; background: #ffd666; border-radius: 24px 4px 24px 4px; }
+  .shadow-box { width: 150px; height: 64px; border-radius: 12px; background: #ffffff; box-shadow: 0 8px 18px rgba(0,0,0,0.22); text-align: center; line-height: 64px; }
+  .transforms { display: flex; gap: 22px; align-items: center; }
+  .t-rot { width: 72px; height: 42px; background: #fb7299; border-radius: 8px; color: #ffffff; text-align: center; line-height: 42px; transform: rotate(-12deg); }
+  .t-scale { width: 72px; height: 42px; background: #18a058; border-radius: 8px; color: #ffffff; text-align: center; line-height: 42px; transform: translate(8px, 4px) scale(1.15); }
+  .t-skew { width: 72px; height: 42px; background: #722ed1; border-radius: 8px; color: #ffffff; text-align: center; line-height: 42px; transform: skewX(-10deg); }
+  .opacity-wrap { display: flex; gap: 10px; }
+  .opacity-wrap div { width: 70px; height: 36px; border-radius: 6px; background: #2970ff; color: #ffffff; text-align: center; line-height: 36px; }
+  .op-70 { opacity: 0.7; } .op-40 { opacity: 0.4; } .op-15 { opacity: 0.15; }
+  .multi-bg { height: 110px; border-radius: 10px; border: 1px solid #e3e5e7;
+              background-image: url("assets/icon-ok.svg"), url("assets/bg-pattern.svg");
+              background-repeat: no-repeat, repeat;
+              background-size: 64px 64px, 64px 64px;
+              background-position: 18px 50%, 0 0;
+              background-color: #ffffff; }
+  .sprite-row { display: flex; gap: 12px; align-items: center; }
+  .sprite-big { width: 64px; height: 64px; background-image: url("assets/sprite.png"); background-repeat: no-repeat; background-size: 128px 64px; }
+  .sprite-big.p1 { background-position: 0 0; } .sprite-big.p2 { background-position: -64px 0; }
+  .obj-fit { display: flex; gap: var(--gap); }
+  .obj-fit .box { width: 140px; height: 90px; border: 1px solid #d0d5dd; background: #f6f8fb; border-radius: 6px; overflow: hidden; }
+  .obj-fit img { width: 100%; height: 100%; }
+  .fit-cover { object-fit: cover; }
+  .fit-contain { object-fit: contain; }
+  .fit-none { object-fit: none; object-position: left top; }
+  .aspect { width: 160px; aspect-ratio: 16 / 9; background: #eaf2ff; border-radius: 8px; text-align: center; line-height: 90px; color: var(--brand); }
+  .ellipsis { width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #fff7e6; padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; }
+  .clamp { width: 300px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+           text-overflow: ellipsis; line-height: 22px; background: #f0f9f4; padding: 6px 10px; border-radius: 6px; }
+  .innerscroll { width: 320px; height: 86px; overflow: auto; border: 1px solid #d0d5dd; border-radius: 8px; padding: 8px 10px; background: #fafbfc; }
+  .innerscroll p { margin: 0 0 8px 0; line-height: 20px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid #d0d5dd; padding: 6px 10px; text-align: left; font-size: 13px; }
+  th { background: #f2f6fb; }
+  .float-row { overflow: hidden; }
+  .float-row .left { float: left; width: 120px; height: 60px; background: #eaf2ff; border-radius: 8px; text-align: center; line-height: 60px; margin-right: 14px; }
+  .inline-flex { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 16px; background: #fff0f4; color: #fb7299; }
+  .inline-flex .dot { width: 8px; height: 8px; border-radius: 4px; background: #fb7299; }
+  ul.markers { margin: 0; padding-left: 22px; line-height: 24px; }
+  ul.markers li { margin-bottom: 2px; }
+  ol.markers { margin: 8px 0 0 0; padding-left: 22px; line-height: 24px; }
+  .svgbox { display: flex; gap: 16px; align-items: center; color: #fb7299; }
+  .svgbox svg { width: 40px; height: 40px; }
+  .supports { padding: 8px 12px; border-radius: 6px; background: #f6f8fb; }
+  @supports (display: grid) { .supports { border-left: 4px solid #18a058; } }
+  @media (max-width: 720px) { .media-note { color: #c00; font-weight: 700; } }
+  .media-note { color: #555555; }
+  .is-where p { margin: 4px 0; }
+  .is-where p:is(.hot, .new) { color: #c00; }
+  .is-where p:where(.muted) { color: #999999; }
+  .is-where p:not(.hot):nth-of-type(2) { background: #fff7e6; }
+  .is-where p:nth-of-type(3) { font-weight: 700; }
+  .is-where p:has(> b) { background: #eef4ff; }
+  .hover-demo { display: inline-block; padding: 8px 14px; border-radius: 8px; background: #eef4ff; color: var(--brand); }
+  .hover-demo:hover { background: #2970ff; color: #ffffff; }
+  .pointer-none { pointer-events: none; opacity: 0.6; }
+</style>
+</head>
+<body>
+  <h1>Neko CSS 能力自检 — var / calc / flex / grid / 背景 / 变换 / 表格</h1>
+
+  <h2>Flex 布局、order、inline-flex 与自定义属性</h2>
+  <div class="flex-row">
+    <div class="card"><b>卡片一</b><p>flex: 1，间距来自 var(--gap)。</p></div>
+    <div class="card" style="align-self: flex-start"><b>卡片二</b><p>align-self: flex-start。</p></div>
+    <div class="card"><b>卡片三</b><p>使用 calc() 计算的自适应宽度。</p></div>
+  </div>
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px">
+    <div class="order-demo"><div class="a">A(order 3)</div><div class="b">B(order 1)</div><div class="c">C(order 2)</div></div>
+    <span class="inline-flex"><span class="dot"></span>inline-flex 标签</span>
+  </div>
+  <div class="varbox" style="margin-top:12px">var() + calc() + clamp() 组合的宽度与颜色</div>
+
+  <h2>CSS Grid（auto-fill / minmax / span）</h2>
+  <div class="grid">
+    <div class="tile"><b>网格项 1</b>auto-fill 自适应列宽</div>
+    <div class="tile"><b>网格项 2</b>gap 14px</div>
+    <div class="tile span2"><b>网格项 3 · span 2</b>跨两列，背景不同</div>
+    <div class="tile"><b>网格项 4</b>最小列宽 150px</div>
+    <div class="tile"><b>网格项 5</b>zh-CN 混排</div>
+    <div class="tile"><b>网格项 6</b>Grid item</div>
+  </div>
+
+  <h2>圆角、椭圆圆角、阴影、变换与透明度</h2>
+  <div class="radius-box">
+    <div class="ellipse">椭圆圆角</div>
+    <div class="corners"></div>
+    <div class="shadow-box">box-shadow</div>
+  </div>
+  <div class="transforms" style="margin-top:14px">
+    <div class="t-rot">rotate</div>
+    <div class="t-scale">translate+scale</div>
+    <div class="t-skew">skew</div>
+  </div>
+  <div class="opacity-wrap" style="margin-top:14px">
+    <div class="op-70">0.7</div><div class="op-40">0.4</div><div class="op-15">0.15</div>
+  </div>
+
+  <h2>多层背景、Sprite 与 background-size</h2>
+  <div style="display:flex; gap:16px; align-items:center">
+    <div class="multi-bg" style="flex:1"></div>
+    <div class="sprite-row">
+      <div class="sprite-big p1"></div>
+      <div class="sprite-big p2"></div>
+    </div>
+  </div>
+
+  <h2>object-fit / aspect-ratio / 多行省略</h2>
+  <div class="obj-fit">
+    <div class="box"><img class="fit-cover" src="assets/cover.png" alt="cover"></div>
+    <div class="box"><img class="fit-contain" src="assets/cover.png" alt="contain"></div>
+    <div class="box"><img class="fit-none" src="assets/cover.png" alt="none"></div>
+    <div class="aspect">16 / 9</div>
+  </div>
+  <div style="margin-top:12px">
+    <div class="ellipsis">单行省略号：这是一段很长很长的中文标题，用来验证 text-overflow: ellipsis 与 white-space: nowrap 的配合。</div>
+    <div class="clamp">两行省略号：这是一段比较长的中文摘要，用来验证 -webkit-box、-webkit-box-orient: vertical 与 -webkit-line-clamp: 2 的组合。它应该被截断为两行并在末尾显示省略号，如果实现支持的话；不支持时整段文字会被显示或裁切。</div>
+  </div>
+
+  <h2>内部滚动容器（overflow:auto）、表格、浮动与列表</h2>
+  <div style="display:flex; gap:16px; align-items:flex-start">
+    <div class="innerscroll">
+      <p>内部滚动容器第一行：不滚动页面，只滚动自身。</p>
+      <p>第二行：验证 litehtml 的 scroll_values 与滚轮路由。</p>
+      <p>第三行：内容超出高度后应出现滚动能力。</p>
+      <p>第四行：继续向下滚动查看剩余内容。</p>
+      <p>第五行：Neko Browse 内部滚动测试。</p>
+    </div>
+    <div style="flex:1">
+      <table>
+        <thead><tr><th>站点</th><th>重点</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr><td>百度</td><td>搜索框 / Sprite</td><td>通过</td></tr>
+          <tr><td>Bing</td><td>背景图 cover</td><td>通过</td></tr>
+          <tr><td>bilibili</td><td>Grid / WebP</td><td>通过</td></tr>
+          <tr><td>知乎</td><td>SSR 正文</td><td>通过</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="float-row" style="margin-top:14px">
+    <div class="left">float:left</div>
+    <p style="margin:0; line-height:22px">浮动元素右侧的文本：float 与常规流混排，验证 2010 年代早期站点常见的布局写法。Baidu 结果页与不少中文站点仍然使用 float / inline-block 混排，因此 litehtml 的浮动布局必须保持可用。</p>
+  </div>
+  <ul class="markers"><li>无序列表 disc 标记</li><li>第二项：中文标点，断行正常。</li></ul>
+  <ol class="markers"><li>有序列表第一项</li><li>有序列表第二项</li><li>有序列表第三项</li></ol>
+
+  <h2>内联 SVG（use / currentColor）与选择器/媒体查询</h2>
+  <div class="svgbox">
+    <svg viewBox="0 0 48 48" fill="currentColor">
+      <symbol id="star" viewBox="0 0 24 24"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.2 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8z"/></symbol>
+      <symbol id="heart" viewBox="0 0 24 24"><path d="M12 21s-7.5-4.6-9.6-9.2C.8 8.2 3.1 4.5 6.8 4.5c2.1 0 3.7 1.1 5.2 2.9 1.5-1.8 3.1-2.9 5.2-2.9 3.7 0 6 3.7 4.4 7.3C19.5 16.4 12 21 12 21z"/></symbol>
+      <use href="#star" x="0" y="0" width="24" height="24"/>
+      <use href="#heart" x="24" y="0" width="24" height="24"/>
+    </svg>
+    <span>内联 SVG 使用 currentColor 继承粉色</span>
+  </div>
+  <div class="is-where" style="margin-top:10px">
+    <p class="hot">:is(.hot, .new) 标红</p>
+    <p class="muted">:where(.muted) 灰色</p>
+    <p>p:not(.hot):nth-of-type(2) 背景（应作用于本行）</p>
+    <p>nth-of-type(3) 加粗 <b>含 b 子元素</b></p>
+  </div>
+  <div class="supports" style="margin-top:10px">@supports (display: grid) 块左侧应有绿色边线</div>
+  <div class="media-note" style="margin-top:6px">@media (max-width: 720px) 下本行变红加粗；当前视口 980px 应为灰色。</div>
+  <div class="hover-demo" style="margin-top:8px">:hover 演示（静态渲染为浅蓝）</div>
+  <div class="pointer-none" style="margin-top:8px">pointer-events: none 元素（半透明仅作展示）</div>
+</body>
+</html>

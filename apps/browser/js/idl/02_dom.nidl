@@ -1,0 +1,217 @@
+// Neko NIDL - DOM nodes, shadows, collections, inline styles.
+
+interface Node : EventTarget {
+  const unsigned short ELEMENT_NODE = 1;
+  const unsigned short ATTRIBUTE_NODE = 2;
+  const unsigned short TEXT_NODE = 3;
+  const unsigned short CDATA_SECTION_NODE = 4;
+  const unsigned short PROCESSING_INSTRUCTION_NODE = 7;
+  const unsigned short COMMENT_NODE = 8;
+  const unsigned short DOCUMENT_NODE = 9;
+  const unsigned short DOCUMENT_TYPE_NODE = 10;
+  const unsigned short DOCUMENT_FRAGMENT_NODE = 11;
+  const unsigned short DOCUMENT_POSITION_DISCONNECTED = 1;
+  const unsigned short DOCUMENT_POSITION_PRECEDING = 2;
+  const unsigned short DOCUMENT_POSITION_FOLLOWING = 4;
+  const unsigned short DOCUMENT_POSITION_CONTAINS = 8;
+  const unsigned short DOCUMENT_POSITION_CONTAINED_BY = 16;
+  const unsigned short DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
+
+  readonly attribute unsigned short nodeType;
+  readonly attribute DOMString nodeName;
+  attribute DOMString? nodeValue;
+  attribute DOMString? textContent;
+  readonly attribute Node? parentNode;
+  readonly attribute Element? parentElement;
+  readonly attribute NodeList childNodes;
+  readonly attribute Node? firstChild;
+  readonly attribute Node? lastChild;
+  readonly attribute Node? previousSibling;
+  readonly attribute Node? nextSibling;
+  readonly attribute Document? ownerDocument;
+  readonly attribute boolean isConnected;
+  readonly attribute HTMLCollection children;
+  readonly attribute Element? firstElementChild;
+  readonly attribute Element? lastElementChild;
+  readonly attribute Element? previousElementSibling;
+  readonly attribute Element? nextElementSibling;
+  readonly attribute unsigned long childElementCount;
+
+  Node appendChild(Node child);
+  Node insertBefore(Node node, Node? child);
+  Node removeChild(Node child);
+  Node replaceChild(Node node, Node child);
+  Node cloneNode(optional boolean deep = false);
+  boolean contains(Node? other);
+  unsigned short compareDocumentPosition(Node other);
+  Node getRootNode(optional any options = {});
+  boolean hasChildNodes();
+  undefined normalize();
+  boolean isEqualNode(Node? otherNode);
+  boolean isSameNode(Node? otherNode);
+  DOMString? lookupNamespaceURI(DOMString? prefix);
+  DOMString? lookupPrefix(DOMString? namespace);
+  boolean isDefaultNamespace(DOMString? namespace);
+};
+
+interface CharacterData : Node {
+  attribute DOMString data;
+  readonly attribute unsigned long length;
+  DOMString substringData(unsigned long offset, unsigned long count);
+  undefined appendData(DOMString data);
+  undefined insertData(unsigned long offset, DOMString data);
+  undefined deleteData(unsigned long offset, unsigned long count);
+  undefined replaceData(unsigned long offset, unsigned long count, DOMString data);
+  undefined remove();
+  undefined before(any... nodes);
+  undefined after(any... nodes);
+  undefined replaceWith(any... nodes);
+};
+
+interface Text : CharacterData {
+  constructor(optional DOMString data = "");
+  readonly attribute DOMString wholeText;
+  Text splitText(unsigned long offset);
+};
+
+interface Comment : CharacterData {
+  constructor(optional DOMString data = "");
+};
+
+interface DocumentType : Node {
+  readonly attribute DOMString name;
+  readonly attribute DOMString publicId;
+  readonly attribute DOMString systemId;
+  undefined remove();
+};
+
+interface DocumentFragment : Node {
+  constructor();
+  undefined append(any... nodes);
+  undefined prepend(any... nodes);
+  undefined replaceChildren(any... nodes);
+  Element? getElementById(DOMString elementId);
+  Element? querySelector(DOMString selectors);
+  NodeList querySelectorAll(DOMString selectors);
+};
+
+interface ShadowRoot : DocumentFragment {
+  readonly attribute DOMString mode;
+  readonly attribute Element host;
+  readonly attribute boolean delegatesFocus;
+  attribute DOMString innerHTML;
+};
+
+interface Element : Node {
+  readonly attribute DOMString tagName;
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  attribute DOMString id;
+  attribute DOMString className;
+  readonly attribute DOMTokenList classList;
+  readonly attribute NamedNodeMap attributes;
+  attribute DOMString innerHTML;
+  attribute DOMString outerHTML;
+  readonly attribute CSSStyleDeclaration style;
+  readonly attribute any dataset;
+  attribute DOMString slot;
+  readonly attribute ShadowRoot? shadowRoot;
+  readonly attribute long clientTop;
+  readonly attribute long clientLeft;
+  readonly attribute long clientWidth;
+  readonly attribute long clientHeight;
+  attribute long scrollTop;
+  attribute long scrollLeft;
+  readonly attribute long scrollWidth;
+  readonly attribute long scrollHeight;
+
+  DOMString? getAttribute(DOMString name);
+  undefined setAttribute(DOMString name, DOMString value);
+  undefined removeAttribute(DOMString name);
+  boolean hasAttribute(DOMString name);
+  sequence<DOMString> getAttributeNames();
+  boolean toggleAttribute(DOMString name, optional boolean force);
+  DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
+  undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, DOMString value);
+  undefined removeAttributeNS(DOMString? namespace, DOMString localName);
+  boolean hasAttributeNS(DOMString? namespace, DOMString localName);
+  Attr? getAttributeNode(DOMString name);
+  Attr? setAttributeNode(Attr attr);
+  Attr? removeAttributeNode(Attr attr);
+  boolean matches(DOMString selectors);
+  Element? closest(DOMString selectors);
+  HTMLCollection getElementsByTagName(DOMString tagName);
+  HTMLCollection getElementsByClassName(DOMString classNames);
+  Element? querySelector(DOMString selectors);
+  NodeList querySelectorAll(DOMString selectors);
+  undefined insertAdjacentHTML(DOMString position, DOMString text);
+  Element? insertAdjacentElement(DOMString position, Element element);
+  undefined insertAdjacentText(DOMString position, DOMString text);
+  ShadowRoot attachShadow(any init);
+  any getBoundingClientRect();
+  any getClientRects();
+  undefined scrollIntoView(optional any arg = {});
+  undefined scrollTo(optional any x = 0, optional any y = 0);
+  undefined scrollBy(optional any x = 0, optional any y = 0);
+  undefined scroll(optional any x = 0, optional any y = 0);
+  undefined remove();
+  undefined before(any... nodes);
+  undefined after(any... nodes);
+  undefined replaceWith(any... nodes);
+};
+
+interface Attr : Node {
+  constructor(optional DOMString name = "", optional DOMString value = "");
+  readonly attribute DOMString name;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString? namespaceURI;
+  attribute DOMString value;
+  readonly attribute Element? ownerElement;
+  readonly attribute boolean specified;
+};
+
+interface NodeList {
+  readonly attribute unsigned long length;
+  Node? item(unsigned long index);
+};
+
+interface HTMLCollection {
+  readonly attribute unsigned long length;
+  Element? item(unsigned long index);
+  Element? namedItem(DOMString name);
+};
+
+interface DOMTokenList {
+  readonly attribute unsigned long length;
+  attribute DOMString value;
+  DOMString? item(unsigned long index);
+  boolean contains(DOMString token);
+  undefined add(any tokens);
+  undefined remove(any tokens);
+  boolean toggle(DOMString token, optional boolean force);
+  boolean replace(DOMString token, DOMString newToken);
+  boolean supports(DOMString token);
+};
+
+interface NamedNodeMap {
+  readonly attribute unsigned long length;
+  Attr? item(unsigned long index);
+  Attr? getNamedItem(DOMString name);
+  Attr? setNamedItem(Attr attr);
+  Attr? removeNamedItem(DOMString name);
+  Attr? getNamedItemNS(DOMString? namespace, DOMString localName);
+  Attr? setNamedItemNS(Attr attr);
+  Attr? removeNamedItemNS(DOMString? namespace, DOMString localName);
+};
+
+interface CSSStyleDeclaration {
+  attribute DOMString cssText;
+  readonly attribute unsigned long length;
+  DOMString item(unsigned long index);
+  DOMString getPropertyValue(DOMString property);
+  DOMString getPropertyPriority(DOMString property);
+  undefined setProperty(DOMString property, DOMString value, optional DOMString priority = "");
+  DOMString removeProperty(DOMString property);
+};
