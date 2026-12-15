@@ -1,0 +1,8 @@
+读取，next_browser_plan.md开始任务。在beta分支下运行
+修改完成后验证代码正确性（本地不要进行Qemu等拟真验证），然后推送github触发github上的Action的测试与iso构建，自动发布到预发布中。
+对于这个plan的最后的四个问题：
+中文字体：是否同意按现有先例使用 Noto Sans SC（SIL OFL 1.1）：同意
+默认 User-Agent：是否同意默认使用“Chromium 兼容 + NekoBrowse/3.0”标记的 UA，并允许用户在设置里改回纯 NekoBrowse UA：同意
+SDK 运行时：是否同意在 SDK 层引入 picolibc + LLVM libc++（以 PXE_RUNTIME=posix 方式可选启用，不影响现有应用）？这是采用任何成熟 C++ 布局引擎的前提：同意
+v2 自研引擎去留：v3 验收后直接删除（推荐）。如果内存不足直接关闭部分标签页或者直接关闭游览器等等。
+进行开始工作，不要偷懒，完整实现任务。
