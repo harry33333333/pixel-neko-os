@@ -60,7 +60,10 @@ static int plat_load_resource(void *user, uint32_t tab_id, int type, const char 
                               neko_resource_response *out)
 {
     (void)user; (void)tab_id; (void)type; (void)referrer;
-    if(!url || strncmp(url, "file://", 7) != 0) return -1;
+    if(!url || strncmp(url, "file://", 7) != 0) {
+        fprintf(stderr, "tabhost: reject url=%s\n", url ? url : "(null)");
+        return -1;
+    }
     const char *p = url + 7;
     char path[1024];
     size_t j = 0;
@@ -72,6 +75,7 @@ static int plat_load_resource(void *user, uint32_t tab_id, int type, const char 
         fprintf(stderr, "tabhost: load failed url=%s path=%s\n", url, path);
         return -1;
     }
+    fprintf(stderr, "tabhost: load ok url=%s len=%zu\n", url, len);
     memset(out, 0, sizeof(*out));
     out->data = data; out->len = len;
     snprintf(out->final_url, sizeof(out->final_url), "%s", url);
