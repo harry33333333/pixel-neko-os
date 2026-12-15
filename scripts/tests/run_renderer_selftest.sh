@@ -90,6 +90,7 @@ if [ -x "$EXE3" ]; then
     echo "ok    tab_thread host smoke: $(grep TAB_THREAD_SMOKE "$OUT/tab_thread.log")" | tee -a "$LOG"
   else
     echo "FAIL  tab_thread host smoke (see $OUT/tab_thread.log)" | tee -a "$LOG"
+    tail -20 "$OUT/tab_thread.log" | tee -a "$LOG" || true
     FAIL=$((FAIL + 1))
   fi
 fi
