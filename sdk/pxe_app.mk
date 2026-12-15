@@ -145,6 +145,13 @@ APP_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(APP_SRCS)) \
             $(patsubst %.cc,$(OBJ_DIR)/%.o,$(filter %.cc,$(APP_CXX_SRCS))) \
             $(patsubst %.asm,$(OBJ_DIR)/%.o,$(APP_ASM_SRCS))
 
+ifeq ($(PXE_RUNTIME),posix)
+# libc/build.sh reinstalls sdk/libc/include; wait for it before compiling any
+# application/engine source so parallel clean builds never see a half-installed
+# header tree.
+$(APP_OBJS): | $(SDK_DIR)/lib/libpxec.a
+endif
+
 APP_ELF := $(OBJ_DIR)/$(APP_NAME).elf
 APP_OUT ?= $(OUT_DIR)/$(APP_NAME).pxe
 
@@ -173,14 +180,16 @@ MIMALLOC_SRCS := $(wildcard $(MIMALLOC_DIR)/src/*.c $(MIMALLOC_DIR)/src/*/*.c \
                             $(MIMALLOC_DIR)/include/*.h)
 $(SDK_DIR)/lib/libmimalloc_pxe.a: $(SDK_DIR)/libc/mimalloc/build.sh \
                                   $(SDK_DIR)/libc/mimalloc/pxe_mimalloc.c \
-                                  $(SDK_DIR)/include/pxe/mimalloc.h $(MIMALLOC_SRCS)
+                                  $(SDK_DIR)/include/pxe/mimalloc.h $(MIMALLOC_SRCS) \
+                                  $(SDK_DIR)/lib/libpxec.a
 	@mkdir -p $(SDK_DIR)/lib
 	PXE_CC="$(CC)" AR="$(AR)" bash $(SDK_DIR)/libc/mimalloc/build.sh
 
-$(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a: $(SDK_DIR)/libcxx/build.sh \
+$(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a &: $(SDK_DIR)/libcxx/build.sh \
                           $(wildcard $(SDK_DIR)/libcxx/pxe/*.cpp) \
                           $(SDK_DIR)/libcxx/include/__config_site \
-                          $(SDK_DIR)/libcxx/llvm/libcxx/LICENSE.TXT
+                          $(SDK_DIR)/libcxx/llvm/libcxx/LICENSE.TXT \
+                          $(SDK_DIR)/lib/libpxec.a
 	@mkdir -p $(SDK_DIR)/lib
 	CXX="$(CXX)" bash $(SDK_DIR)/libcxx/build.sh
 
