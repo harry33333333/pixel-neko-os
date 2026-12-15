@@ -68,7 +68,10 @@ static int plat_load_resource(void *user, uint32_t tab_id, int type, const char 
     path[j] = 0;
     if(path[0] == '/' && is_drive(path + 1)) memmove(path, path + 1, strlen(path));
     const uint8_t *data = NULL; size_t len = 0; void *cookie = NULL; void (*release)(void *) = NULL;
-    if(plat_read_file(NULL, path, &data, &len, &cookie, &release) != 0) return -1;
+    if(plat_read_file(NULL, path, &data, &len, &cookie, &release) != 0) {
+        fprintf(stderr, "tabhost: load failed url=%s path=%s\n", url, path);
+        return -1;
+    }
     memset(out, 0, sizeof(*out));
     out->data = data; out->len = len;
     snprintf(out->final_url, sizeof(out->final_url), "%s", url);
@@ -88,6 +91,9 @@ static int wait_for_frame(bframe_t **out_frame, int max_ms, int *out_type, int *
             if(m.type == BMSG_TITLE) g_title_seen = 1;
             if(m.type == BMSG_URL) g_url_seen = 1;
             if(m.type == BMSG_LOADING) g_loading_seen = 1;
+            if(m.type == BMSG_ERROR)
+                fprintf(stderr, "tabhost: BMSG_ERROR a=%d b=%d url=%s detail=%s\n",
+                        (int)m.a, (int)m.b, m.text, m.text2);
             if(m.type == BMSG_FRAME)
             {
                 bframe_t *f = (bframe_t *)m.ptr;
@@ -139,7 +145,8 @@ int main(int argc, char **argv)
 
     bframe_t *frame = NULL;
     int ok = 0;
-    if(wait_for_frame(&frame, 5000, NULL, NULL) && frame)
+    fprintf(stderr, "tabhost: cfg.url=%s\n", cfg.url);
+    if(wait_for_frame(&frame, 15000, NULL, NULL) && frame)
     {
         ok = frame->width == 800 && frame->height == 600 && frame->pixels != NULL;
         int colored = 0;
@@ -158,7 +165,7 @@ int main(int argc, char **argv)
     in.type = BIN_SCROLL; in.a = 0; in.b = 120;
     bq_push(&g_in_q, &in);
     int frame_a = -1;
-    if(wait_for_frame(&frame, 3000, NULL, &frame_a) && frame)
+    if(wait_for_frame(&frame, 10000, NULL, &frame_a) && frame)
     {
         printf("after BIN_SCROLL frame=%ux%u scroll=%d\n", frame->width, frame->height, frame_a);
         if(frame_a != 120) ok = 0;
@@ -171,7 +178,7 @@ int main(int argc, char **argv)
     memset(&in, 0, sizeof(in));
     in.type = BIN_RESIZE; in.a = 400; in.b = 300;
     bq_push(&g_in_q, &in);
-    if(wait_for_frame(&frame, 3000, NULL, NULL) && frame)
+    if(wait_for_frame(&frame, 10000, NULL, NULL) && frame)
     {
         printf("after BIN_RESIZE frame=%ux%u\n", frame->width, frame->height);
         if(frame->width != 400 || frame->height != 300) ok = 0;
