@@ -86,7 +86,7 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          make -j"$(nproc)" CC=clang CXX=clang++ LD=ld.lld AR=ar USER_CC=clang iso 2>&1 | tee make.log
+          make -j"$(nproc)" CC=clang CXX=clang++ AR=ar USER_CC=clang iso 2>&1 | tee make.log
           version=$(sed -nE 's/^#define OS_BUILD[[:space:]]+"([0-9]+[A-Z][0-9]+[a-z]?)"$/\1/p' include/version.h)
           test -n "$version"
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then

@@ -87,6 +87,12 @@ ifeq ($(PXE_RUNTIME),posix)
                            -D_GNU_SOURCE \
                            -I$(SDK_DIR)/posix/include -I$(SDK_DIR)/include \
                            -isystem $(SDK_DIR)/libc/include
+  # Keep native Linux/macOS clang from falling back to host /usr/include
+  # (the PXE runtime has its own picolibc/libc++ headers).  -ffreestanding is
+  # deliberately not used for C++ apps because clang mangles main with it.
+  ifneq (,$(findstring clang,$(notdir $(CC))))
+    PXE_POSIX_BASE_CFLAGS += --target=x86_64-unknown-elf
+  endif
   PXE_TARGET_CFLAGS := $(PXE_POSIX_BASE_CFLAGS) -std=gnu11
   PXE_CRT0          := $(SDK_DIR)/crt/crt0_r3_posix.o
   PXE_LIBS          := $(PXE_POSIX_LIBS)
@@ -101,6 +107,9 @@ ifeq ($(PXE_RUNTIME),posix)
                           $(filter-out -std=gnu11 -ffreestanding,$(PXE_TARGET_CFLAGS)) \
                           -std=$(PXE_CXX_STD) -fno-exceptions -nostdinc++ \
                           $(if $(filter 0,$(PXE_RTTI)),-fno-rtti,-frtti)
+  ifneq (,$(findstring clang,$(notdir $(CXX))))
+    PXE_CXX_TARGET_FLAGS += --target=x86_64-unknown-elf
+  endif
 else ifeq ($(PXE_RUNTIME),classic)
   PXE_LIBS          := $(PXE_LIB)
   PXE_CXX_TARGET_FLAGS := $(filter-out -std=gnu11,$(PXE_TARGET_CFLAGS)) \
