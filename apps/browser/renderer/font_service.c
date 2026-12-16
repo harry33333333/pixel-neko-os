@@ -262,6 +262,39 @@ static int parse_unicode_range(const char *s, neko_unicode_range *out, int max)
     return count;
 }
 
+static uint16_t sfnt_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t sfnt_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Validate SFNT header and table directory bounds before calling stb_truetype
+ * (stbtt_InitFont has no buffer-length check and crashes if offset < 0). */
+static int sfnt_validate(const uint8_t *data, size_t len, int offset)
+{
+    if(!data || offset < 0 || len < 12) return 0;
+    size_t off = (size_t)offset;
+    if(off > len || len - off < 12) return 0;
+    uint16_t num_tables = sfnt_be16(data + off + 4);
+    if(num_tables == 0 || num_tables > 512) return 0;
+    size_t dir_bytes = (size_t)num_tables * 16u;
+    if(dir_bytes > len - off - 12) return 0;
+    const uint8_t *rec = data + off + 12;
+    for(uint16_t i = 0; i < num_tables; i++, rec += 16)
+    {
+        uint32_t toff = sfnt_be32(rec + 8);
+        uint32_t tlen = sfnt_be32(rec + 12);
+        if((uint64_t)toff > (uint64_t)len || (uint64_t)tlen > (uint64_t)len - (uint64_t)toff)
+            return 0;
+    }
+    return 1;
+}
+
 static int register_face_data(neko_font_service *fs, const char *family, int weight, int italic,
                               const uint8_t *data, size_t len, const char *unicode_range)
 {
@@ -274,21 +307,30 @@ static int register_face_data(neko_font_service *fs, const char *family, int wei
     if(len >= 4 && copy[0] == 'w' && copy[1] == 'O' && copy[2] == 'F' && copy[3] == '2')
     {
         uint8_t *ttf = NULL; size_t ttf_len = 0;
-        if(neko_woff2_decode(copy, len, &ttf, &ttf_len) == 0 && ttf)
+        if(neko_woff2_decode(copy, len, &ttf, &ttf_len) == 0 && ttf && ttf_len >= 12)
         {
             free(copy);
             copy = ttf; len = ttf_len;
         }
         else
         {
+            free(ttf);
             free(copy);
             return -1;
         }
     }
-    /* WOFF1 unsupported here (returns failure on stbtt_InitFont) */
+    /* WOFF1 / EOT / non-SFNT data: stbtt_GetFontOffsetForIndex returns -1,
+     * which must be rejected before calling stbtt_InitFont. */
+    if(len < 12) { free(copy); return -1; }
+    int font_offset = stbtt_GetFontOffsetForIndex(copy, 0);
+    if(!sfnt_validate(copy, len, font_offset))
+    {
+        free(copy);
+        return -1;
+    }
     neko_face *face = (neko_face *)calloc(1, sizeof(*face));
     if(!face) { free(copy); return -1; }
-    if(!stbtt_InitFont(&face->info, copy, stbtt_GetFontOffsetForIndex(copy, 0)))
+    if(!stbtt_InitFont(&face->info, copy, font_offset))
     {
         free(copy); free(face);
         return -1;

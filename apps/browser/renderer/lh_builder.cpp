@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <variant>
 
 #include <litehtml/el_text.h>
 #include <litehtml/el_space.h>
@@ -529,6 +530,27 @@ void neko_lh_destroy(neko_renderer *r)
 bool neko_lh_build(neko_renderer *r)
 {
     if(!r) return false;
+    lxb_dom_node_t *prev_focus_node = nullptr;
+    bool had_focus_text = false;
+    litehtml::text_control_data saved_td;
+    if(r->lh_doc)
+    {
+        auto prev_el = r->lh_doc->get_focused_element();
+        if(prev_el)
+        {
+            auto it = r->lh_to_node.find(prev_el.get());
+            if(it != r->lh_to_node.end() && it->second)
+            {
+                prev_focus_node = it->second;
+                litehtml::control_data cd = prev_el->get_control_data();
+                if(std::holds_alternative<litehtml::text_control_data>(cd))
+                {
+                    saved_td = std::get<litehtml::text_control_data>(cd);
+                    had_focus_text = true;
+                }
+            }
+        }
+    }
     neko_lh_destroy(r);
     if(!r->doc) { r->needs_rebuild = false; return false; }
     lxb_dom_document_t *dom = neko_doc_dom(r->doc);
@@ -570,6 +592,34 @@ bool neko_lh_build(neko_renderer *r)
     r->needs_paint = true;
     r->has_document = true;
     r->build_count++;
+
+    // Preserve focus and text-editing caret across in-place DOM rebuilds
+    // (e.g. JS mutating attributes/dropdowns while the user is typing).
+    if(prev_focus_node)
+    {
+        auto fit = r->node_to_lh.find(prev_focus_node);
+        if(fit != r->node_to_lh.end() && fit->second)
+        {
+            litehtml::element::ptr sp = fit->second->shared_from_this();
+            auto noop_redraw = [](const litehtml::position &) {};
+            if(r->lh_doc->set_focus(sp, false, noop_redraw) && had_focus_text)
+            {
+                litehtml::control_data cur_cd = sp->get_control_data();
+                if(std::holds_alternative<litehtml::text_control_data>(cur_cd))
+                {
+                    auto cur_td = std::get<litehtml::text_control_data>(cur_cd);
+                    if(cur_td.text == saved_td.text)
+                    {
+                        cur_td.caret = std::min(saved_td.caret, cur_td.text.size());
+                        cur_td.selection_start = std::min(saved_td.selection_start, cur_td.text.size());
+                        cur_td.selection_end = std::min(saved_td.selection_end, cur_td.text.size());
+                        litehtml::control_data nd = cur_td;
+                        r->lh_doc->update_focused(nd, noop_redraw);
+                    }
+                }
+            }
+        }
+    }
 
     // Title: Lexbor DOM is the source of truth.
     char title[512];

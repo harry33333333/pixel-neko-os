@@ -1181,7 +1181,9 @@ static void handle_frame(bshell_t* s, bshell_tab_t* tab, bmsg_t* m) {
     release_frame(tab);
     tab->frame = frame;
     tab->frame_seq = frame->seq;
-    tab->scroll_y = m->a;
+    if (!(s->sb_dragging && tab->id == s->sb_tab_id)) {
+        tab->scroll_y = m->a;
+    }
     tab->content_height = m->b;
     tab->scroll_x = m->c;
     tab->content_width = m->d;

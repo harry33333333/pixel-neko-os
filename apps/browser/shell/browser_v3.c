@@ -542,7 +542,9 @@ static void handle_event(const pxe_event_t* ev) {
             bshell_mouse_move(&g_shell, ev->x, ev->y, ev->buttons);
             break;
         case PXE_EV_MOUSE_WHEEL: {
-            int delta = ev->arg0 > 0 ? 1 : (ev->arg0 < 0 ? -1 : 0);
+            int delta = ev->arg0;
+            if (delta > 6) delta = 6;
+            if (delta < -6) delta = -6;
             bshell_mouse_wheel(&g_shell, ev->x, ev->y, delta, ev->modifiers);
             break;
         }

@@ -887,12 +887,12 @@ void bshell_mouse_down(bshell_t* s, int x, int y, int button, uint32_t mods) {
         }
     }
     if (y >= s->height - BSHELL_STATUS_H) return;
-    if (!sh_point_in_content(s, x, y)) return;
+    if (y < bshell_content_y(s)) return;
     int cw = bshell_content_w(s);
-    if (x >= cw) {
+    if (x >= cw && x < s->width) {
         int ty, th, maxs, vh;
         bsui_scrollbar_thumb(s, tab, &ty, &th, &maxs, &vh);
-        if (maxs > 0 && y >= bshell_content_y(s)) {
+        if (maxs > 0) {
             if (y >= ty && y < ty + th) {
                 s->sb_dragging = 1;
                 s->sb_drag_start_y = y;
@@ -906,6 +906,7 @@ void bshell_mouse_down(bshell_t* s, int x, int y, int button, uint32_t mods) {
         }
         return;
     }
+    if (!sh_point_in_content(s, x, y)) return;
     if (tab->page == BPAGE_NONE) {
         bsui_cancel_edits(s);
         int px = x - bshell_content_x(s);
@@ -936,7 +937,8 @@ void bshell_mouse_move(bshell_t* s, int x, int y, uint32_t buttons) {
     if (!s) return;
     bshell_tab_t* tab = bshell_active_tab(s);
     if (!tab) return;
-    if (s->sb_dragging && (buttons & 1u)) {
+    if (s->sb_dragging) {
+        if (!(buttons & 1u)) { s->sb_dragging = 0; return; }
         if (tab->id != s->sb_tab_id) { s->sb_dragging = 0; return; }
         int ty, th, maxs, vh;
         bsui_scrollbar_thumb(s, tab, &ty, &th, &maxs, &vh);
@@ -985,7 +987,9 @@ void bshell_mouse_wheel(bshell_t* s, int x, int y, int delta, uint32_t mods) {
     if (!s) return;
     bshell_tab_t* tab = bshell_active_tab(s);
     if (!tab) return;
-    if (!sh_point_in_content(s, x, y)) return;
+    if (x < bshell_content_x(s) || x >= s->width ||
+        y < bshell_content_y(s) || y >= bshell_content_y(s) + bshell_content_h(s))
+        return;
     if (delta == 0) return;
     if (mods & BSHELL_MOD_CTRL) {
         int step = delta > 0 ? BZOOM_STEP : -BZOOM_STEP;
@@ -998,7 +1002,8 @@ void bshell_mouse_wheel(bshell_t* s, int x, int y, int delta, uint32_t mods) {
         in.type = BIN_MOUSE_WHEEL;
         in.x = x - bshell_content_x(s);
         in.y = y - bshell_content_y(s);
-        in.a = delta;
+        /* Convert wheel notches into CSS pixels (matching native page speed). */
+        in.a = delta * 48;
         in.modifiers = mods;
         (void)bshell_send_input(s, tab, &in);
     } else {

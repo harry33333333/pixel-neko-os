@@ -855,6 +855,14 @@ static void tab_post_frame_update_time(tab_thread_t *t)
     t->last_work_ms = tab_now_ms();
 }
 
+static int tab_ipc_button_to_renderer(int mask)
+{
+    if(mask & (int)BIPC_BTN_LEFT) return 0;
+    if(mask & (int)BIPC_BTN_MIDDLE) return 1;
+    if(mask & (int)BIPC_BTN_RIGHT) return 2;
+    return -1;
+}
+
 static void tab_handle_input(tab_thread_t *t, binput_t *in)
 {
     if(!t || !in) return;
@@ -927,8 +935,9 @@ static void tab_handle_input(tab_thread_t *t, binput_t *in)
         break;
     }
     case BIN_MOUSE_DOWN:
-        neko_renderer_mouse_down(t->r, in->x, in->y, (int)in->a, (int)in->modifiers);
     {
+        int btn = tab_ipc_button_to_renderer((int)in->a);
+        if(btn >= 0) neko_renderer_mouse_down(t->r, in->x, in->y, btn, (int)in->modifiers);
         struct lxb_dom_node *hn = neko_renderer_hover_node(t->r);
         if(hn)
         {
@@ -939,7 +948,8 @@ static void tab_handle_input(tab_thread_t *t, binput_t *in)
     }
     case BIN_MOUSE_UP:
     {
-        neko_renderer_mouse_up(t->r, in->x, in->y, (int)in->a, (int)in->modifiers);
+        int btn = tab_ipc_button_to_renderer((int)in->a);
+        if(btn >= 0) neko_renderer_mouse_up(t->r, in->x, in->y, btn, (int)in->modifiers);
         struct lxb_dom_node *hn = neko_renderer_hover_node(t->r);
         if(hn)
         {

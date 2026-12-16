@@ -190,6 +190,13 @@ void desktop_notify_path_changed(const char* path) {
         lower_ascii(path[0]) != lower_ascii(g_desktop_path[0])) {
         return;
     }
+    /* Ignore writes to the internal layout metadata file itself. */
+    const char* base = strrchr(path, '\\');
+    const char* slash = strrchr(path, '/');
+    if (slash && (!base || slash > base)) base = slash;
+    if (base && text_equal_ci(base + 1, DESKTOP_LAYOUT_NAME)) {
+        return;
+    }
 
     const char* cursor = path;
     while (*cursor) {
@@ -599,7 +606,26 @@ static void load_layout(void) {
     kfree(text);
 }
 
+static void sync_layout_from_items(void) {
+    g_layout_count = 0;
+    for (int index = 0; index < g_item_count && g_layout_count < DESKTOP_MAX_ITEMS;
+         index++) {
+        desktop_layout_entry_t* entry = &g_layout[g_layout_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->used = true;
+        entry->anchored_right = g_items[index].anchored_right;
+        entry->right_offset = g_items[index].anchored_right
+            ? (g_items[index].right_offset > 0 ? g_items[index].right_offset
+                                               : DESKTOP_RIGHT_MARGIN)
+            : 0;
+        entry->x = g_items[index].anchored_right ? 0 : g_items[index].x;
+        entry->y = g_items[index].y;
+        copy_text(entry->name, sizeof(entry->name), g_items[index].name);
+    }
+}
+
 static void save_layout(void) {
+    sync_layout_from_items();
     if (!g_mutable || !g_desktop_dir[0]) return;
     char* text = (char*)kmalloc(DESKTOP_LAYOUT_MAX);
     if (!text) return;

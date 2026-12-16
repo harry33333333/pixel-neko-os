@@ -921,8 +921,10 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
             if(!weight_s.empty()) parse_font_weight(weight_s, weight);
             int italic = (lower_copy(style_s).find("italic") != std::string::npos ||
                           lower_copy(style_s).find("oblique") != std::string::npos) ? 1 : 0;
-            // collect url() candidates
-            std::vector<std::string> urls;
+            // collect url() candidates, preferring supported formats (woff2/ttf/otf)
+            // and skipping unsupported formats (eot/woff1/svg) to avoid wasted fetches.
+            struct font_cand { std::string url; int prio; };
+            std::vector<font_cand> cands;
             size_t sp = 0;
             while(true)
             {
@@ -936,11 +938,66 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
                 // strip #fragment
                 size_t hash = inside.find('#');
                 if(hash != std::string::npos) inside = inside.substr(0, hash);
-                if(!inside.empty()) urls.push_back(inside);
+
+                // Inspect optional format(...) immediately following url(...) before ','
+                size_t next_comma = src.find(',', close + 1);
+                std::string tail = lower_copy(src.substr(close + 1,
+                    next_comma == std::string::npos ? std::string::npos : next_comma - (close + 1)));
+                std::string lurl = lower_copy(inside);
+                size_t qpos = lurl.find('?');
+                std::string path_only = (qpos == std::string::npos) ? lurl : lurl.substr(0, qpos);
+
+                int prio = 2; // unknown / extensionless fallback
+                bool skip = false;
+                if(tail.find("embedded-opentype") != std::string::npos ||
+                   tail.find("format(\"svg") != std::string::npos ||
+                   tail.find("format('svg") != std::string::npos ||
+                   tail.find("format(svg") != std::string::npos)
+                {
+                    skip = true;
+                }
+                else if(tail.find("woff2") != std::string::npos)
+                {
+                    prio = 0;
+                }
+                else if(tail.find("truetype") != std::string::npos ||
+                        tail.find("opentype") != std::string::npos)
+                {
+                    prio = 1;
+                }
+                else if(tail.find("woff") != std::string::npos)
+                {
+                    // WOFF1 is unsupported by stb_truetype
+                    skip = true;
+                }
+                else if(lurl.compare(0, 5, "data:") == 0)
+                {
+                    if(lurl.find("woff2") != std::string::npos) prio = 0;
+                    else if(lurl.find("ttf") != std::string::npos || lurl.find("otf") != std::string::npos ||
+                            lurl.find("truetype") != std::string::npos || lurl.find("opentype") != std::string::npos)
+                        prio = 1;
+                    else if(lurl.find("font-woff") != std::string::npos || lurl.find("font/woff") != std::string::npos)
+                        skip = true;
+                }
+                else
+                {
+                    auto ends_with = [&](const char *ext) {
+                        size_t el = strlen(ext);
+                        return path_only.size() >= el &&
+                               path_only.compare(path_only.size() - el, el, ext) == 0;
+                    };
+                    if(ends_with(".woff2")) prio = 0;
+                    else if(ends_with(".ttf") || ends_with(".otf") || ends_with(".ttc")) prio = 1;
+                    else if(ends_with(".eot") || ends_with(".woff") || ends_with(".svg")) skip = true;
+                }
+                if(!inside.empty() && !skip) cands.push_back({ inside, prio });
                 sp = close + 1;
             }
-            for(const auto &raw_url : urls)
+            std::stable_sort(cands.begin(), cands.end(),
+                             [](const font_cand &a, const font_cand &b) { return a.prio < b.prio; });
+            for(const auto &cand : cands)
             {
+                const std::string &raw_url = cand.url;
                 std::string data;
                 bool ok = false;
                 if(raw_url.compare(0, 5, "data:") == 0)

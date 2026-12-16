@@ -15,8 +15,8 @@
 #define PXE_ARCH_X86_64        0x8664u
 
 /* Phase A2: heap_max_size semantics (backwards compatible: old images carry 0). */
-#define PXE_HEAP_MAX_DEFAULT   (1024u * 1024u * 1024u)
-#define PXE_HEAP_MAX_LIMIT     (4u * 1024u * 1024u * 1024u)
+#define PXE_HEAP_MAX_DEFAULT   (1024ULL * 1024ULL * 1024ULL)
+#define PXE_HEAP_MAX_LIMIT     (4ULL * 1024ULL * 1024ULL * 1024ULL)
 
 /* Privilege ring (exec_ring) */
 #define PXE_RING_0             0u  /* Kernel-mode process (sysinfo.pxe, install.pxe, taskmgr.pxe) */
@@ -68,6 +68,8 @@ typedef struct __attribute__((packed)) {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(pxe_header_t) == 128, "pxe_header_t must be 128 bytes");
 _Static_assert(sizeof(pxe_resource_t) == 384, "pxe_resource_t must be 384 bytes");
+_Static_assert(PXE_HEAP_MAX_DEFAULT == (1024ULL * 1024ULL * 1024ULL), "PXE_HEAP_MAX_DEFAULT must be 1 GiB");
+_Static_assert(PXE_HEAP_MAX_LIMIT == (4ULL * 1024ULL * 1024ULL * 1024ULL), "PXE_HEAP_MAX_LIMIT must be 4 GiB");
 #endif
 
 #endif /* _PXE_FORMAT_H */

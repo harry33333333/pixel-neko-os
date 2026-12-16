@@ -3915,10 +3915,10 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 nww = dw->client_w + 2;
                 nwh = dw->shaded ? 20 : (dw->client_h + 20);
             }
-            if (nwx < 0) nwx = 0;
-            if (nwy < 20) nwy = 20;
             if (nwx + nww > screen_w) nwx = screen_w - nww;
             if (nwy + nwh > screen_h) nwy = screen_h - nwh;
+            if (nwx < 0) nwx = 0;
+            if (nwy < 20) nwy = 20;
 
             drag_bx = nwx;
             drag_by = nwy;

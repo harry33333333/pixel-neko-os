@@ -178,6 +178,105 @@ void neko_image_cache_destroy(neko_image_cache *cache)
     free(cache);
 }
 
+static int img_hexval(char c)
+{
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static uint8_t *img_decode_data_uri(const char *url, size_t *out_len)
+{
+    if(!url || !out_len) return NULL;
+    *out_len = 0;
+    if(strncmp(url, "data:", 5) != 0 && strncmp(url, "DATA:", 5) != 0)
+    {
+        if((url[0] != 'd' && url[0] != 'D') || (url[1] != 'a' && url[1] != 'A') ||
+           (url[2] != 't' && url[2] != 'T') || (url[3] != 'a' && url[3] != 'A') || url[4] != ':')
+            return NULL;
+    }
+    const char *comma = strchr(url + 5, ',');
+    if(!comma) return NULL;
+
+    int is_b64 = 0;
+    for(const char *p = url + 5; p + 7 <= comma; p++)
+    {
+        if(p[0] == ';' &&
+           (p[1] == 'b' || p[1] == 'B') && (p[2] == 'a' || p[2] == 'A') &&
+           (p[3] == 's' || p[3] == 'S') && (p[4] == 'e' || p[4] == 'E') &&
+           p[5] == '6' && p[6] == '4')
+        {
+            is_b64 = 1;
+            break;
+        }
+    }
+
+    const char *payload = comma + 1;
+    size_t plen = strlen(payload);
+    if(plen == 0) return NULL;
+
+    if(is_b64)
+    {
+        static const int8_t T[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63, 52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        };
+        size_t cap = (plen / 4) * 3 + 4;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if(!buf) return NULL;
+        int val = 0, valb = -8;
+        size_t n = 0;
+        for(size_t i = 0; i < plen; i++)
+        {
+            unsigned char c = (unsigned char)payload[i];
+            if(c == '=') break;
+            if(c == '%' && i + 2 < plen)
+            {
+                int h1 = img_hexval(payload[i + 1]), h2 = img_hexval(payload[i + 2]);
+                if(h1 >= 0 && h2 >= 0) { c = (unsigned char)((h1 << 4) | h2); i += 2; }
+            }
+            if(c == '=') break;
+            int d = T[c];
+            if(d == -1) continue;
+            val = (val << 6) + d;
+            valb += 6;
+            if(valb >= 0) { if(n < cap) buf[n++] = (uint8_t)((val >> valb) & 0xFF); valb -= 8; }
+        }
+        if(n == 0) { free(buf); return NULL; }
+        *out_len = n;
+        return buf;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(plen + 1);
+    if(!buf) return NULL;
+    size_t n = 0;
+    for(size_t i = 0; i < plen; i++)
+    {
+        if(payload[i] == '%' && i + 2 < plen)
+        {
+            int h1 = img_hexval(payload[i + 1]), h2 = img_hexval(payload[i + 2]);
+            if(h1 >= 0 && h2 >= 0)
+            {
+                buf[n++] = (uint8_t)((h1 << 4) | h2);
+                i += 2;
+                continue;
+            }
+        }
+        buf[n++] = (uint8_t)payload[i];
+    }
+    buf[n] = 0;
+    if(n == 0) { free(buf); return NULL; }
+    *out_len = n;
+    return buf;
+}
+
 neko_image *neko_image_cache_get(neko_image_cache *cache, const char *url, const char *referrer)
 {
     if(!cache || !url || !*url) return NULL;
@@ -185,7 +284,16 @@ neko_image *neko_image_cache_get(neko_image_cache *cache, const char *url, const
         if(strcmp(cache->items[i]->url, url) == 0) return cache->items[i];
 
     neko_image *img = NULL;
-    if(cache->load)
+    if((url[0] == 'd' || url[0] == 'D') && (url[1] == 'a' || url[1] == 'A') &&
+       (url[2] == 't' || url[2] == 'T') && (url[3] == 'a' || url[3] == 'A') && url[4] == ':')
+    {
+        size_t dlen = 0;
+        uint8_t *decoded = img_decode_data_uri(url, &dlen);
+        if(decoded && dlen > 0)
+            img = neko_image_decode(decoded, dlen, url);
+        free(decoded);
+    }
+    else if(cache->load)
     {
         neko_resource_response resp;
         memset(&resp, 0, sizeof(resp));
