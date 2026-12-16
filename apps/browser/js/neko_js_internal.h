@@ -511,6 +511,9 @@ struct neko_js {
     lxb_dom_node_t **executed_scripts;
     int executed_count;
     int executed_cap;
+    lxb_dom_node_t **pending_scripts;
+    int pending_script_count;
+    int pending_script_pos;
     int writing_document;
 
     /* event loop */

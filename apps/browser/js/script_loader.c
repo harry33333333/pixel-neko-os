@@ -49,6 +49,10 @@ void neko_script_reset(neko_js_t *js)
     js->executed_scripts = NULL;
     js->executed_count = 0;
     js->executed_cap = 0;
+    free(js->pending_scripts);
+    js->pending_scripts = NULL;
+    js->pending_script_count = 0;
+    js->pending_script_pos = 0;
     js->write_cursor = NULL;
     js->current_script = NULL;
 }
@@ -170,6 +174,12 @@ int neko_script_run_element(neko_js_t *js, lxb_dom_node_t *script)
         return 0;
     }
     ctx = js->ctx;
+    /* We support ES modules, so skip legacy <script nomodule> fallback bundles. */
+    if (lxb_dom_element_has_attribute(lxb_dom_interface_element(script),
+                                      (const lxb_char_t *)"nomodule", 8)) {
+        neko_script_mark_executed(js, script);
+        return 0;
+    }
     type = neko_dom_attr(script, "type", &tl);
     if (!neko_script_type_is_js(type, tl, &is_module)) {
         neko_script_mark_executed(js, script);
@@ -279,6 +289,55 @@ int neko_script_run_all(neko_js_t *js)
 int neko_js_run_document_scripts(neko_js_t *js)
 {
     return neko_script_run_all(js);
+}
+
+int neko_js_begin_document_scripts(neko_js_t *js)
+{
+    int cap = 0;
+    if (!js || !js->doc || !js->scripts_enabled)
+        return 0;
+    free(js->pending_scripts);
+    js->pending_scripts = NULL;
+    js->pending_script_count = 0;
+    js->pending_script_pos = 0;
+    neko_script_collect(lxb_dom_interface_node(js->doc), &js->pending_scripts,
+                        &js->pending_script_count, &cap);
+    return js->pending_script_count;
+}
+
+int neko_js_step_document_scripts(neko_js_t *js)
+{
+    if (!js || !js->scripts_enabled || !js->pending_scripts)
+        return 0;
+    while (js->pending_script_pos < js->pending_script_count) {
+        lxb_dom_node_t *sc = js->pending_scripts[js->pending_script_pos++];
+        if (!sc || neko_script_is_executed(js, sc))
+            continue;
+        int r = neko_script_run_element(js, sc);
+        if (js->pending_script_pos >= js->pending_script_count) {
+            free(js->pending_scripts);
+            js->pending_scripts = NULL;
+            js->pending_script_count = 0;
+            js->pending_script_pos = 0;
+            return r < 0 ? -1 : 0;
+        }
+        return r < 0 ? -1 : 1;
+    }
+    free(js->pending_scripts);
+    js->pending_scripts = NULL;
+    js->pending_script_count = 0;
+    js->pending_script_pos = 0;
+    return 0;
+}
+
+void neko_js_cancel_document_scripts(neko_js_t *js)
+{
+    if (!js)
+        return;
+    free(js->pending_scripts);
+    js->pending_scripts = NULL;
+    js->pending_script_count = 0;
+    js->pending_script_pos = 0;
 }
 
 int neko_js_execute_script_element(neko_js_t *js, struct lxb_dom_node *script)

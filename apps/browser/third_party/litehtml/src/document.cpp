@@ -1391,6 +1391,64 @@ namespace litehtml
                 break;
             }
         }
+        if(!focus_el && over_el && !word_at(x, y, over_el))
+        {
+            // Modern search boxes (e.g. Baidu's #chat-input-main) wrap a borderless
+            // <textarea>/<input> inside a larger `cursor: text` container and rely on
+            // JS click handlers to focus it. If the user clicks empty space inside such
+            // a container (not on a link or button), focus its editable control.
+            bool in_interactive = false;
+            for(auto el = over_el; el; el = el->parent())
+            {
+                if(is_one_of(el->tag(), _a_, _button_, _label_, _select_))
+                {
+                    in_interactive = true;
+                    break;
+                }
+            }
+            if(!in_interactive)
+            {
+                element::ptr text_box;
+                int          depth = 0;
+                for(auto el = over_el; el && depth < 5; el = el->parent(), ++depth)
+                {
+                    if(el->css().get_cursor() == "text")
+                    {
+                        text_box = el;
+                        break;
+                    }
+                }
+                if(text_box)
+                {
+                    std::vector<element::ptr> stack;
+                    stack.push_back(text_box);
+                    int visited = 0;
+                    while(!stack.empty() && visited < 64 && !focus_el)
+                    {
+                        auto cur = stack.back();
+                        stack.pop_back();
+                        ++visited;
+                        if(!cur || cur->css().get_display() == display_none)
+                        {
+                            continue;
+                        }
+                        const auto ct = cur->get_control_type();
+                        if((ct == control_type::textarea || ct == control_type::text || ct == control_type::search ||
+                            ct == control_type::password || ct == control_type::number) &&
+                           is_focusable(cur))
+                        {
+                            focus_el = cur;
+                            break;
+                        }
+                        const auto& kids = cur->children();
+                        for(auto it = kids.rbegin(); it != kids.rend(); ++it)
+                        {
+                            stack.push_back(*it);
+                        }
+                    }
+                }
+            }
+        }
         if(change_focus(focus_el, false))
         {
             state_was_changed = true;

@@ -58,6 +58,7 @@ struct neko_renderer {
     bool document_loaded = false;
     bool autofocus_done = false;
     int ready_state = 0;
+    int remote_font_fetches = 0;
 
     /* Phase C document layer */
     neko_doc *doc = nullptr;

@@ -86,20 +86,22 @@ static void tcp_send_ack(net_socket_t* s) {
 }
 
 static void tcp_ring_write(net_socket_t* s, const uint8_t* data, size_t len) {
+    if (!len) return;
     size_t tail = (s->rx_head + s->rx_len) % s->rx_cap;
-    for (size_t i = 0; i < len; ++i) {
-        s->rx_buf[tail] = data[i];
-        tail = (tail + 1) % s->rx_cap;
-    }
+    size_t first = s->rx_cap - tail;
+    if (first > len) first = len;
+    memcpy(s->rx_buf + tail, data, first);
+    if (len > first) memcpy(s->rx_buf, data + first, len - first);
     s->rx_len += len;
 }
 
 static void tcp_ring_tx_append(net_socket_t* s, const uint8_t* data, size_t len) {
+    if (!len) return;
     size_t tail = (s->tx_head + s->tx_len) % s->tx_cap;
-    for (size_t i = 0; i < len; ++i) {
-        s->tx_buf[tail] = data[i];
-        tail = (tail + 1) % s->tx_cap;
-    }
+    size_t first = s->tx_cap - tail;
+    if (first > len) first = len;
+    memcpy(s->tx_buf + tail, data, first);
+    if (len > first) memcpy(s->tx_buf, data + first, len - first);
     s->tx_len += len;
 }
 
@@ -123,7 +125,7 @@ void net_tcp_socket_init(net_socket_t* s) {
     s->rx_head = s->rx_len = 0;
     s->tx_head = s->tx_len = 0;
     s->snd_wnd = 0;
-    s->cwnd = 2 * s->our_mss;
+    s->cwnd = 10u * s->our_mss;
     s->ssthresh = 65535;
     s->rto = 1000;
     s->dupacks = 0;
@@ -515,7 +517,8 @@ void net_tcp_input(netif_t* nif, uint32_t src, uint32_t dst,
             s->last_keepalive_ns = now;
             s->keepalive_probes = 0;
             s->dupacks = 0;
-            s->cwnd = (uint32_t)s->peer_mss * 2;
+            s->cwnd = (uint32_t)s->peer_mss * 10u;
+            if (s->cwnd > 65535u) s->cwnd = 65535u;
             s->ssthresh = 65535;
             s->last_rx_ns = now;
             tcp_send_ack(s);

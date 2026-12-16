@@ -349,7 +349,9 @@ static void neko_node_finalizer(JSRuntime *rt, neko_node_wrap_t *w)
         if (c->wrap == w) {
             if (w->node && w->node->user == c)
                 w->node->user = NULL;
+            c->wrap = NULL;
             w->cache = NULL;
+            free(c);
         }
         /* if cache->wrap != w the cache belongs to a newer wrapper: leave it */
     }

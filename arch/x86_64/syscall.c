@@ -557,7 +557,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
                 break;
             }
             if (ready == 0 && timeout_ms > 0) {
-                if (timeout_ms > 100) timeout_ms = 100;
+                if (timeout_ms > 2) timeout_ms = 2;
                 scheduler_block_current_ns(cpu_monotonic_ns() +
                                            timeout_ms * 1000000ULL);
             }
@@ -1215,9 +1215,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
             if (timeout_ms != 0) {
                 /* Raw syscall returns 0 after one short wait slice; the SDK
                  * wrapper re-polls against its absolute deadline. */
-                uint64_t slice_ms = timeout_ms < 0 ? 5u :
-                    ((uint64_t)timeout_ms > 5ULL ? 5u : (uint64_t)timeout_ms);
-                if (slice_ms == 0) slice_ms = 1;
+                uint64_t slice_ms = 1u;
                 scheduler_block_current_ns(cpu_monotonic_ns() + slice_ms * 1000000ULL);
             }
             result = 0;

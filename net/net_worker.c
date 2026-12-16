@@ -40,9 +40,17 @@ void net_poll(void) {
 
 static void net_worker_entry(int argc, char** argv, void* api) {
     (void)argc; (void)argv; (void)api;
+    int burst = 0;
     for (;;) {
+        uint32_t gen_before = g_net_generation;
         net_worker_step();
-        uint64_t wake = cpu_monotonic_ns() + 2ULL * NET_MS;
+        if (g_net_generation != gen_before && burst < 8) {
+            burst++;
+            scheduler_yield_kernel();
+            continue;
+        }
+        burst = 0;
+        uint64_t wake = cpu_monotonic_ns() + 1ULL * NET_MS;
         scheduler_block_current_ns(wake);
     }
 }

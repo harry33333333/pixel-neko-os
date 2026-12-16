@@ -863,7 +863,7 @@ static void neko_document_reset_realm(neko_js_t *js)
     neko_fetch_clear(js);
     neko_history_reset(js);
     neko_web_clear(js);
-    js->current_script = NULL;
+    neko_script_reset(js);
     if (!JS_IsUndefined(js->document_obj)) {
         /* Drop the old document object's reference; old nodes have been invalidated. */
         JS_FreeValue(js->ctx, js->document_obj);
@@ -1095,6 +1095,7 @@ void neko_js_destroy(neko_js_t *js)
     neko_cache_clear(js);
     neko_history_reset(js);
     neko_web_clear(js);
+    neko_script_reset(js);
     if (getenv("NEKO_DEBUG_DESTROY")) fprintf(stderr, "[destroy] state cleared\n");
 
     /* free in-memory storage */

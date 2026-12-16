@@ -287,6 +287,14 @@ int neko_js_eval_cached(neko_js_t *js, const char *code, size_t len,
  * independent scripts?  No: parse-blocking errors are reported and the next
  * script is still run; -1 is returned when at least one failed). */
 int neko_js_run_document_scripts(neko_js_t *js);
+/* Incremental document script execution: prepare the document's <script> list
+ * and execute one script per step so the tab thread can pump user input and
+ * paint frames between external script fetches.
+ * begin() returns the total number of queued scripts.
+ * step() returns 1 when more scripts remain, 0 when finished, -1 on error. */
+int neko_js_begin_document_scripts(neko_js_t *js);
+int neko_js_step_document_scripts(neko_js_t *js);
+void neko_js_cancel_document_scripts(neko_js_t *js);
 int neko_js_execute_script_element(neko_js_t *js, struct lxb_dom_node *script);
 
 /* Enable/disable scripting for this realm.  When disabled eval()/script

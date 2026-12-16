@@ -318,9 +318,10 @@ int net_socket_recv(uint32_t owner, int fd, void* data, size_t len) {
     } else {
         if (s->rx_len > 0) {
             size_t copy = s->rx_len < len ? s->rx_len : len;
-            for (size_t i = 0; i < copy; ++i) {
-                ((uint8_t*)data)[i] = s->rx_buf[(s->rx_head + i) % s->rx_cap];
-            }
+            size_t first = s->rx_cap - s->rx_head;
+            if (first > copy) first = copy;
+            memcpy((uint8_t*)data, s->rx_buf + s->rx_head, first);
+            if (copy > first) memcpy((uint8_t*)data + first, s->rx_buf, copy - first);
             s->rx_head = (s->rx_head + copy) % s->rx_cap;
             s->rx_len -= copy;
             net_tcp_window_update(s);

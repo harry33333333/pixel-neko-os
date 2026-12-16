@@ -712,6 +712,13 @@ static void tab_js_reset(tab_thread_t *t)
     }
     t->js = js;
     neko_js_set_scripts_enabled(js, t->cfg.js_enabled);
+    {
+        int vw = 0, vh = 0;
+        neko_renderer_get_viewport_size(t->r, &vw, &vh);
+        double z = neko_renderer_get_zoom(t->r);
+        double dpr = (double)neko_renderer_get_device_scale(t->r) * (z > 0 ? z : 1.0);
+        neko_js_set_viewport(js, vw, vh, dpr);
+    }
     if(g_platform_set && g_platform.cookie_get)
     {
         char *ck = g_platform.cookie_get(g_platform.user, t->tab_id, neko_renderer_url(t->r));
@@ -723,13 +730,10 @@ static void tab_js_reset(tab_thread_t *t)
             free(ck);
         }
     }
-    int n = neko_js_run_document_scripts(js);
-    if(n < 0)
-    {
-        const char *err = neko_js_last_error(js);
-        tab_js_console_cb(t, NEKO_JS_CONSOLE_ERROR, err && err[0] ? err : "script error");
-        neko_js_clear_error(js);
-    }
+    /* Queue document scripts for incremental execution in tab_main() so the
+     * first frame displays immediately and user input is never blocked by a
+     * long chain of synchronous external script downloads. */
+    (void)neko_js_begin_document_scripts(js);
     neko_js_tick(js, tab_now_ms());
 }
 
@@ -851,6 +855,11 @@ static void tab_load_url(tab_thread_t *t, const char *url, int push, int plain_t
     }
     const char *final_url = resp.final_url[0] ? resp.final_url : url;
     const char *ct = resp.mime[0] ? resp.mime : (plain_text ? "text/plain; charset=utf-8" : "text/html");
+    /* Destroy the previous page's JS runtime BEFORE neko_renderer_load_html()
+     * frees the old Lexbor document arena; otherwise neko_invalidate_all_nodes()
+     * and JS wrapper finalizers walk freed/reallocated memory and corrupt the
+     * QuickJS heap (triggering JS_FreeAtomStruct assertion failure). */
+    tab_js_destroy(t);
     tab_msg_simple(t, BMSG_PROGRESS, 100, 0, 0, 0);
     int lrc = neko_renderer_load_html(t->r, resp.data, resp.len, ct, final_url);
     if(resp.release) resp.release(&resp);
@@ -1167,6 +1176,9 @@ static void tab_process_pending(tab_thread_t *t, int *did_work)
 
     if(do_stop)
     {
+#ifdef NEKO_TAB_HAVE_JS
+        if(t->js) neko_js_cancel_document_scripts((neko_js_t *)t->js);
+#endif
         tab_msg_simple(t, BMSG_LOADING, 0, 0, 0, 0);
     }
     if(do_discard)
@@ -1340,6 +1352,23 @@ static void *tab_main(void *arg)
 #ifdef NEKO_TAB_HAVE_JS
         if(t->js && t->r)
         {
+            /* Step one pending document script per loop iteration when no user
+             * input arrived in this cycle so clicks/typing stay responsive. */
+            if(!had_input)
+            {
+                int sr = neko_js_step_document_scripts((neko_js_t *)t->js);
+                if(sr < 0)
+                {
+                    const char *err = neko_js_last_error((neko_js_t *)t->js);
+                    tab_js_console_cb(t, NEKO_JS_CONSOLE_ERROR, err && err[0] ? err : "script error");
+                    neko_js_clear_error((neko_js_t *)t->js);
+                    did_work = 1;
+                }
+                else if(sr > 0)
+                {
+                    did_work = 1;
+                }
+            }
             uint64_t now = tab_now_ms();
             neko_js_tick((neko_js_t *)t->js, now);
             if(now >= t->last_raf_ms + 16)

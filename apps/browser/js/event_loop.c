@@ -571,6 +571,8 @@ int neko_js_has_pending_work(const neko_js_t *js)
         return 1;
     if (js->pending_fetch_count > 0)
         return 1;
+    if (js->pending_scripts && js->pending_script_pos < js->pending_script_count)
+        return 1;
     if (neko_timers_pending((neko_js_t *)js))
         return 1;
     if (neko_raf_pending(js))

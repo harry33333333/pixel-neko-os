@@ -51,8 +51,8 @@
 #define E1000_TCTL_COLD          0x00040000u
 #define E1000_RAH_AV             0x80000000u
 
-#define E1000_RX_COUNT           32
-#define E1000_TX_COUNT           16
+#define E1000_RX_COUNT           256
+#define E1000_TX_COUNT           64
 #define E1000_RX_BUF_SIZE        2048
 #define E1000_TX_BUF_SIZE        2048
 #define E1000_TX_CMD_EOP         0x01u
@@ -215,7 +215,7 @@ static void e1000_poll(netif_t* nif) {
     g_netif.link_up = (e1000_read(E1000_STATUS) & 0x02u) != 0;
     dma_sync_for_cpu(&g_rx_ring);
     volatile e1000_rx_desc_t* desc = g_rx_ring.virt;
-    for (uint32_t budget = 0; budget < 16; ++budget) {
+    for (uint32_t budget = 0; budget < 128; ++budget) {
         uint32_t i = g_rx_next;
         uint8_t status = desc[i].status;
         if (!(status & E1000_RX_STATUS_DD)) break;

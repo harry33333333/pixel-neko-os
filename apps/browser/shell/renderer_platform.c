@@ -380,7 +380,8 @@ static int rp_load_resource(void* user, uint32_t tab_id, int type, const char* u
     bnet_request_init(&req);
     req.method = BNET_METHOD_GET;
     req.follow_redirects = 1;
-    req.timeout_ms = (type == NEKO_RES_DOCUMENT) ? 30000 : 15000;
+    req.timeout_ms = (type == NEKO_RES_DOCUMENT) ? 25000 :
+                     (type == NEKO_RES_STYLESHEET || type == NEKO_RES_SCRIPT) ? 8000 : 5000;
     req.resource_type = rp_map_resource_type(type);
     req.initiator_url = referrer && referrer[0] ? referrer : NULL;
     req.is_navigation = (type == NEKO_RES_DOCUMENT);
@@ -605,7 +606,7 @@ static int rp_http_request(void* user, uint32_t tab_id, const char* method, cons
     bnet_request_init(&req);
     req.method = method_id;
     req.follow_redirects = 1;
-    req.timeout_ms = 20000;
+    req.timeout_ms = 12000;
     req.resource_type = BNET_RT_XHR;
     req.is_navigation = 0;
     req.priority = bnet_priority_for_resource(req.resource_type);

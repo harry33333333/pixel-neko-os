@@ -848,7 +848,13 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
 {
     size_t pos = 0;
     std::string baseurl = baseurl_in.empty() ? r->base_url : baseurl_in;
-    for(int guard = 0; guard < 256; guard++)
+    std::string cleaned;
+    bool stripped_any = false;
+    std::unordered_map<std::string, int> family_range_count;
+    static const int kMaxRemoteFontsPerDoc = 6;
+    static const int kMaxRangeSubsetsPerFamily = 2;
+
+    for(int guard = 0; guard < 512; guard++)
     {
         size_t at = ci_find(css, pos, "@font-face");
         if(at == std::string::npos) break;
@@ -877,6 +883,12 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
             }
         }
         if(end == std::string::npos) break;
+        if(!stripped_any)
+        {
+            cleaned.reserve(css.size());
+            stripped_any = true;
+        }
+        if(at > pos) cleaned.append(css, pos, at - pos);
         std::string block = css.substr(brace + 1, end - brace - 1);
 
         // parse descriptors
@@ -991,6 +1003,8 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
             }
             std::stable_sort(cands.begin(), cands.end(),
                              [](const font_cand &a, const font_cand &b) { return a.prio < b.prio; });
+            std::string fam_key = lower_copy(family);
+            bool has_range = !unicode_range.empty();
             for(const auto &cand : cands)
             {
                 const std::string &raw_url = cand.url;
@@ -1002,6 +1016,13 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
                 }
                 else
                 {
+                    /* Cap remote @font-face downloads so multi-subset CJK webfont
+                     * packs (e.g. 100+ HarmonyOS unicode-range subsets on Bilibili)
+                     * do not stall initial layout before first paint. */
+                    if(r->remote_font_fetches >= kMaxRemoteFontsPerDoc) break;
+                    if(has_range && family_range_count[fam_key] >= kMaxRangeSubsetsPerFamily) break;
+                    r->remote_font_fetches++;
+                    if(has_range) family_range_count[fam_key]++;
                     std::string abs = neko::resolve_url(baseurl, raw_url);
                     std::string final_url, mime;
                     ok = neko_renderer_load_binary(r, NEKO_RES_FONT, abs, data, final_url, mime);
@@ -1015,8 +1036,12 @@ void neko_container::extract_font_faces(std::string &css, const std::string &bas
                 }
             }
         }
-        css.erase(at, end - at + 1);
-        pos = at;
+        pos = end + 1;
+    }
+    if(stripped_any)
+    {
+        if(pos < css.size()) cleaned.append(css, pos, css.size() - pos);
+        css.swap(cleaned);
     }
 }
 

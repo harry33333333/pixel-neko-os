@@ -346,6 +346,7 @@ static void reset_document_state(neko_renderer *r)
     r->needs_paint = true;
     r->needs_fixed_update = false;
     r->autofocus_done = false;
+    r->remote_font_fetches = 0;
     r->last_error.clear();
     if(r->images) neko_image_cache_clear(r->images);
     if(r->dl.cmds) neko_dl_reset(&r->dl);
@@ -1242,8 +1243,10 @@ int neko_renderer_key_down(neko_renderer *r, int key, int mods, const char *utf8
 
         // Commit pending text (BKEY_UTF8 or printable key).
         const char *ins = nullptr; size_t ins_len = 0;
+        char ascii_tmp[2] = { 0, 0 };
+        int alt = (mods & 4) != 0;
         if(utf8 && utf8_len) { ins = utf8; ins_len = utf8_len; }
-        else if(key >= 32 && key < 0x110000 && key != 127) { static char tmp[8]; int n = 0; /* no char conversion here */ (void)tmp; (void)n; }
+        else if(key >= 32 && key < 127 && !ctrl && !alt) { ascii_tmp[0] = (char)key; ins = ascii_tmp; ins_len = 1; }
 
         if(ctrl && (key == 'a' || key == 'A'))
         {

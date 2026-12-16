@@ -1098,6 +1098,6 @@ int pxe_net_resolve_all(const char* host, uint32_t* out_ips, int max_ips,
         if (rc != -NEKO_EAGAIN) return rc;
         uint64_t now = pxe_get_time_ns();
         if (now >= deadline) return -NEKO_ETIMEDOUT;
-        pxe_sleep_ms(10);
+        pxe_sleep_ms(2);
     }
 }

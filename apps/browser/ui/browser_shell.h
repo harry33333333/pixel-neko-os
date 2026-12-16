@@ -34,7 +34,7 @@ extern "C" {
 #endif
 
 #define BSHELL_VERSION "3.0.0"
-#define BSHELL_OS_VERSION "26A410c"
+#define BSHELL_OS_VERSION "26A410d"
 
 /* Chrome geometry (pixels). */
 #define BSHELL_TABS_H 26
