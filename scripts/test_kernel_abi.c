@@ -72,8 +72,10 @@ int main(void) {
     CHECK(offsetof(pxe_header_t, heap_max_size) == 0x78);
     CHECK(offsetof(pxe_header_t, app_name) == 0x34 && offsetof(pxe_header_t, app_version) == 0x54);
     CHECK(offsetof(pxe_header_t, checksum_crc32) == 0x30 && offsetof(pxe_header_t, heap_init_size) == 0x24);
-    CHECK(PXE_HEAP_MAX_DEFAULT == 1024u * 1024u * 1024u);
-    CHECK(PXE_HEAP_MAX_LIMIT == 4u * 1024u * 1024u * 1024u);
+    CHECK(PXE_HEAP_MAX_DEFAULT == 1024ULL * 1024ULL * 1024ULL);
+    CHECK(PXE_HEAP_MAX_LIMIT == 4ULL * 1024ULL * 1024ULL * 1024ULL);
+    CHECK(PXE_HEAP_MAX_DEFAULT == NEKO_VM_HEAP_MAX_DEFAULT);
+    CHECK(PXE_HEAP_MAX_LIMIT == NEKO_VM_HEAP_MAX_LIMIT);
 
     printf("sizes: net_ctrl=%zu (legacy prefix %zu) iface=%zu time_status=%zu meminfo=%zu\n",
            sizeof(neko_net_ctrl_t), offsetof(neko_net_ctrl_t, host),
