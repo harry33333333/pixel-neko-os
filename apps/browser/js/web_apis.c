@@ -2389,6 +2389,40 @@ static JSValue neko_win_fetch(JSContext *ctx, JSValueConst this_val, int argc, J
     return neko_fetch_window_call(neko_js_from_ctx(ctx), argc, argv);
 }
 
+static JSValue neko_img_decode_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    neko_js_t *js = neko_js_from_ctx(ctx);
+    lxb_dom_node_t *node = neko_this_node_ptr(ctx, this_val, "HTMLImageElement.decode");
+    JSValue global, promise_c, fn, res;
+    size_t slen = 0;
+    const char *sv;
+    int ok;
+    (void)argc;
+    (void)argv;
+    if (!node)
+        return JS_EXCEPTION;
+    sv = neko_dom_attr(node, "src", &slen);
+    ok = (sv && slen > 0 && neko_img_src_supported(sv, slen)) ? 1 : 0;
+    global = JS_GetGlobalObject(ctx);
+    promise_c = JS_GetPropertyStr(ctx, global, "Promise");
+    if (ok) {
+        fn = JS_GetPropertyStr(ctx, promise_c, "resolve");
+        res = JS_Call(ctx, fn, promise_c, 0, NULL);
+    } else {
+        JSValue err = JS_ThrowDOMException(ctx, "EncodingError", "The source image cannot be decoded.");
+        JSValue exc = JS_GetException(ctx);
+        (void)err;
+        fn = JS_GetPropertyStr(ctx, promise_c, "reject");
+        res = JS_Call(ctx, fn, promise_c, 1, &exc);
+        JS_FreeValue(ctx, exc);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, promise_c);
+    JS_FreeValue(ctx, global);
+    (void)js;
+    return res;
+}
+
 int neko_window_install(neko_js_t *js)
 {
     JSContext *ctx = js->ctx;
@@ -2484,10 +2518,12 @@ int neko_window_install(neko_js_t *js)
         neko_win_def_func(js, funcs[i].name, funcs[i].fn, funcs[i].len);
     }
     js->internal_ready = 0;
-    /* Image constructor alias */
+    /* Image constructor alias + decode() */
     if (js->class_ids[NEKO_IF_HTMLImageElement]) {
         JS_SetPropertyStr(ctx, global, "Image",
                           JS_DupValue(ctx, js->ctors[NEKO_IF_HTMLImageElement]));
+        JS_SetPropertyStr(ctx, js->protos[NEKO_IF_HTMLImageElement], "decode",
+                          JS_NewCFunction(ctx, neko_img_decode_fn, "decode", 0));
     }
     neko_history_reset(js);
     js->internal_ready = 1;
@@ -2556,6 +2592,59 @@ int neko_js_dispatch_event(neko_js_t *js, struct lxb_dom_node *target,
     }
     r = neko_event_dispatch(js, wrapper, target, ev, &dp);
     JS_FreeValue(ctx, ev);
+    JS_FreeValue(ctx, wrapper);
+    if (r < 0)
+        return -1;
+    neko_run_jobs(js);
+    return dp;
+}
+
+int neko_js_dispatch_key_event(neko_js_t *js, struct lxb_dom_node *target,
+                               const char *type, const char *key,
+                               const char *code, int key_code, int mods,
+                               int bubbles, int cancelable)
+{
+    JSContext *ctx;
+    JSValue wrapper, ev_obj;
+    neko_event_t *ev;
+    int dp = 0, r;
+    if (!js || !target || !type)
+        return -1;
+    ctx = js->ctx;
+    wrapper = neko_wrap_node(js, target);
+    if (JS_IsException(wrapper)) {
+        JSValue e = JS_GetException(ctx);
+        JS_FreeValue(ctx, e);
+        return -1;
+    }
+    ev = neko_event_alloc(ctx, type, bubbles, cancelable, 1);
+    if (!ev) {
+        JS_FreeValue(ctx, wrapper);
+        return -1;
+    }
+    if (key) {
+        char *dk = neko_strdup(key);
+        if (dk) { free(ev->key); ev->key = dk; }
+    }
+    if (code) {
+        char *dc = neko_strdup(code);
+        if (dc) { free(ev->code); ev->code = dc; }
+    }
+    ev->key_code = key_code;
+    ev->which = key_code;
+    ev->ctrl_key = (mods & 1) ? 1 : 0;
+    ev->shift_key = (mods & 2) ? 1 : 0;
+    ev->alt_key = (mods & 4) ? 1 : 0;
+    ev_obj = neko_event_wrap(js, ev, NEKO_IF_KeyboardEvent);
+    if (JS_IsException(ev_obj)) {
+        JSValue e = JS_GetException(ctx);
+        JS_FreeValue(ctx, e);
+        neko_event_free(ctx, ev);
+        JS_FreeValue(ctx, wrapper);
+        return -1;
+    }
+    r = neko_event_dispatch(js, wrapper, target, ev_obj, &dp);
+    JS_FreeValue(ctx, ev_obj);
     JS_FreeValue(ctx, wrapper);
     if (r < 0)
         return -1;

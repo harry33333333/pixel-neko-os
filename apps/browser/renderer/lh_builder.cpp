@@ -1,9 +1,11 @@
 /* litehtml mirror builder: traverses the Lexbor DOM and builds a litehtml
  * element tree with a bidirectional mapping.
  *
- *   Lexbor node->user  -> litehtml::element*
  *   neko_renderer::lh_to_node  (element* -> Lexbor node*)
  *   neko_renderer::node_to_lh  (Lexbor node* -> first litehtml element*)
+ *
+ * Note: Lexbor node->user is reserved for the QuickJS wrapper identity cache
+ * (apps/browser/js/bindings_core.c) and must not be overwritten here.
  *
  * Text nodes are split into word/space elements by the container's
  * split_text(); every piece maps back to the same Lexbor text node.
@@ -319,7 +321,35 @@ void collect_picture_overrides(build_ctx &ctx)
                     }
                     else if(!ctx.img_overrides.count(n))
                     {
-                        std::string src = attr("src", 3);
+                        std::string src = neko::trim_ascii(attr("src", 3));
+                        bool is_placeholder = src.empty();
+                        if(!is_placeholder && src.size() < 256)
+                        {
+                            std::string lsrc = neko::lower_ascii(src);
+                            if(lsrc.compare(0, 15, "data:image/gif;") == 0 ||
+                               lsrc.compare(0, 19, "data:image/svg+xml,") == 0 ||
+                               lsrc.compare(0, 26, "data:image/svg+xml;base64,") == 0 ||
+                               lsrc == "about:blank")
+                            {
+                                is_placeholder = true;
+                            }
+                        }
+                        if(is_placeholder)
+                        {
+                            static const char *kLazyAttrs[] = {
+                                "data-actualsrc", "data-original", "data-src",
+                                "data-lazy-src", "data-lazyload"
+                            };
+                            for(const char *la : kLazyAttrs)
+                            {
+                                std::string cand = neko::trim_ascii(attr(la, std::strlen(la)));
+                                if(!cand.empty() && cand.compare(0, 5, "data:") != 0)
+                                {
+                                    src = cand;
+                                    break;
+                                }
+                            }
+                        }
                         if(!src.empty()) ctx.img_overrides[n] = neko::resolve_url(r->base_url, src);
                     }
                 }
@@ -338,7 +368,6 @@ void map_primary(build_ctx &ctx, lxb_dom_node_t *node, const litehtml::element::
     if(!ctx.r->node_to_lh.count(node))
     {
         ctx.r->node_to_lh[node] = el.get();
-        node->user = el.get();
     }
 }
 
@@ -442,7 +471,7 @@ litehtml::element::ptr build_element_inner(build_ctx &ctx, lxb_dom_node_t *node)
                 if(c->type == LXB_DOM_NODE_TYPE_TEXT || c->type == LXB_DOM_NODE_TYPE_CDATA_SECTION)
                 {
                     ctx.r->lh_to_node[t.get()] = c;
-                    if(!ctx.r->node_to_lh.count(c)) { ctx.r->node_to_lh[c] = t.get(); c->user = t.get(); }
+                    if(!ctx.r->node_to_lh.count(c)) { ctx.r->node_to_lh[c] = t.get(); }
                     break;
                 }
             }
@@ -505,14 +534,6 @@ void find_base_href(neko_renderer *r)
 void neko_lh_destroy(neko_renderer *r)
 {
     if(!r) return;
-    if(r->doc && neko_doc_dom(r->doc))
-    {
-        // Clear the back pointers of nodes that are still alive in the DOM.
-        for(auto &kv : r->node_to_lh)
-        {
-            if(kv.first && kv.first->user == (void *)kv.second) kv.first->user = nullptr;
-        }
-    }
     r->lh_doc.reset();
     r->lh_to_node.clear();
     r->node_to_lh.clear();

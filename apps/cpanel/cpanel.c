@@ -539,6 +539,11 @@ static void app_render(cpanel_app_t* app) {
         memcpy(dst, src, (size_t)w);
     }
 
+    if (content_h > body_h && body_h > 32 && w > 24) {
+        pxe_draw_scrollbar(&app->surf, w - 16, body_y, 16, body_h,
+                           scroll, body_h, content_h);
+    }
+
     cpanel_draw_tab_bar(&app->surf, app->zh, app->active_tab);
 
     if (app->active_tab == CPANEL_TAB_WIFI && app->wifi.modal) {
@@ -588,9 +593,9 @@ int main(int argc, char** argv) {
     desc.x = -1;
     desc.y = -1;
     desc.w = 480;
-    desc.h = 420;
+    desc.h = 456;
     desc.min_w = 480;
-    desc.min_h = 420;
+    desc.min_h = 400;
     desc.format = PXE_CANVAS_PAL8;
     desc.flags = PXE_WIN_CENTERED | PXE_WIN_NO_MAXIMIZE;
     strcpy(desc.title, app.zh ? "控制面板" : "Control Panel");

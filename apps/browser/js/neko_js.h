@@ -350,6 +350,10 @@ uint64_t neko_js_now(neko_js_t *js);
  * if defaultPrevented, 0 otherwise, -1 on internal error. */
 int neko_js_dispatch_event(neko_js_t *js, struct lxb_dom_node *target,
                            const char *type, int bubbles, int cancelable);
+int neko_js_dispatch_key_event(neko_js_t *js, struct lxb_dom_node *target,
+                               const char *type, const char *key,
+                               const char *code, int key_code, int mods,
+                               int bubbles, int cancelable);
 int neko_js_dispatch_window_event(neko_js_t *js, const char *type);
 /* Notify the runtime that the host mutated the DOM (renderer hooks).  Kinds
  * are NEKO_JS_MUT_*; this feeds MutationObserver and host->dom_mutated is not

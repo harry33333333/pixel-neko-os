@@ -814,11 +814,7 @@ void neko_container::svg_draw(litehtml::uint_ptr, litehtml::uint_ptr svg_id, con
 void neko_container::on_focus_change(const litehtml::element::ptr &el, const char *, litehtml::control_type,
                                      const litehtml::control_data &)
 {
-    if(el)
-    {
-        auto it = r->lh_to_node.find(el.get());
-        if(it != r->lh_to_node.end() && it->second) it->second->user = el.get();
-    }
+    (void)el;
     r->needs_paint = true;
 }
 

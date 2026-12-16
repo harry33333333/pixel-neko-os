@@ -2124,6 +2124,26 @@ namespace litehtml
         return false;
     }
 
+    bool document::viewport_changed()
+    {
+        const auto old_w = m_media.width;
+        const auto old_h = m_media.height;
+        const auto old_res = m_media.resolution;
+        container()->get_media_features(m_media);
+        bool media_updated = update_media_lists(m_media);
+        if(m_root && (media_updated || m_media.width != old_w || m_media.height != old_h ||
+                      m_media.resolution != old_res))
+        {
+            rebuild_selection_style();
+            m_root->refresh_styles();
+            m_root->compute_styles();
+            resolve_generated_quotes();
+            rebuild_render_tree();
+            return true;
+        }
+        return false;
+    }
+
     bool document::lang_changed()
     {
         if(m_root)

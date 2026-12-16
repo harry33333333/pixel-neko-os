@@ -514,6 +514,7 @@ int neko_renderer_resize(neko_renderer *r, int width, int height)
     if(height < 1) height = 1;
     if(r->width == width && r->height == height) return 0;
     r->width = width; r->height = height;
+    r->needs_viewport_update = true;
     r->needs_layout = true;
     r->needs_paint = true;
     return 0;
@@ -524,6 +525,7 @@ void neko_renderer_set_device_scale(neko_renderer *r, float scale)
     if(!r || scale <= 0) return;
     if(r->device_scale == scale) return;
     r->device_scale = scale;
+    r->needs_viewport_update = true;
     r->needs_layout = true;
     r->needs_paint = true;
 }
@@ -535,6 +537,7 @@ void neko_renderer_set_zoom(neko_renderer *r, float zoom)
     if(zoom > 5.0f) zoom = 5.0f;
     if(r->zoom == zoom) return;
     r->zoom = zoom;
+    r->needs_viewport_update = true;
     r->needs_layout = true;
     r->needs_paint = true;
 }
@@ -542,7 +545,7 @@ void neko_renderer_set_zoom(neko_renderer *r, float zoom)
 int neko_renderer_needs_layout(const neko_renderer *r)
 {
     if(!r) return 0;
-    return r->needs_rebuild || r->needs_layout || r->needs_paint || r->needs_fixed_update;
+    return r->needs_rebuild || r->needs_viewport_update || r->needs_layout || r->needs_paint || r->needs_fixed_update;
 }
 
 static void record_find_overlays(neko_renderer *r)
@@ -569,10 +572,17 @@ static int ensure_layout(neko_renderer *r)
     if(r->needs_rebuild || !r->lh_doc)
     {
         if(!neko_lh_build(r)) return -1;
+        r->needs_viewport_update = false;
     }
     if(!r->lh_doc) return -1;
     int lw = neko_layout_width(r);
     int lh = neko_layout_height(r);
+    if(r->needs_viewport_update)
+    {
+        r->lh_doc->viewport_changed();
+        r->needs_viewport_update = false;
+        r->needs_layout = true;
+    }
     if(r->needs_layout)
     {
         r->lh_doc->render(litehtml::pixel_t(lw));

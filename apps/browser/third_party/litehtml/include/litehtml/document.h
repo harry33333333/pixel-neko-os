@@ -274,6 +274,7 @@ namespace litehtml
         void                           add_fixed_box(const position& pos);
         void                           add_media_list(const media_query_list_list::ptr& list);
         bool                           media_changed();
+        bool                           viewport_changed();
         bool                           lang_changed();
         bool                           match_lang(const std::string& lang);
         std::shared_ptr<const element> get_over_element() const

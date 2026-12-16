@@ -62,6 +62,105 @@ static char *neko_attr_copy(lxb_dom_node_t *node, const char *name, size_t *out_
     return v ? neko_strndup(v, len) : NULL;
 }
 
+int neko_img_src_supported(const char *src, size_t len)
+{
+    size_t i = 0;
+    if (!src)
+        return 0;
+    while (i < len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n'))
+        i++;
+    while (len > i && (src[len - 1] == ' ' || src[len - 1] == '\t' || src[len - 1] == '\r' || src[len - 1] == '\n'))
+        len--;
+    if (len <= i)
+        return 0;
+    src += i;
+    len -= i;
+
+    if (len >= 5 && neko_strncasecmp(src, "data:", 5) == 0) {
+        const char *meta = src + 5;
+        size_t mlen = len - 5;
+        const char *comma = (const char *)memchr(meta, ',', mlen);
+        if (!comma)
+            return 0;
+        mlen = (size_t)(comma - meta);
+        /* Reject formats the renderer cannot decode (AVIF/HEIC/HEIF/JXL). */
+        if ((mlen >= 10 && neko_strncasecmp(meta, "image/avif", 10) == 0) ||
+            (mlen >= 10 && neko_strncasecmp(meta, "image/heic", 10) == 0) ||
+            (mlen >= 10 && neko_strncasecmp(meta, "image/heif", 10) == 0) ||
+            (mlen >= 9 && neko_strncasecmp(meta, "image/jxl", 9) == 0))
+            return 0;
+        if (mlen >= 6 && neko_strncasecmp(meta, "image/", 6) == 0)
+            return 1;
+        return 0;
+    }
+
+    /* Check URL path extension (before '?' or '#') for unsupported formats. */
+    {
+        size_t plen = len;
+        for (size_t k = 0; k < len; k++) {
+            if (src[k] == '?' || src[k] == '#') {
+                plen = k;
+                break;
+            }
+        }
+        if ((plen >= 5 && neko_strncasecmp(src + plen - 5, ".avif", 5) == 0) ||
+            (plen >= 5 && neko_strncasecmp(src + plen - 5, ".heic", 5) == 0) ||
+            (plen >= 5 && neko_strncasecmp(src + plen - 5, ".heif", 5) == 0) ||
+            (plen >= 4 && neko_strncasecmp(src + plen - 4, ".jxl", 4) == 0))
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct neko_img_load_ctx {
+    int hold_idx;
+    int ok;
+} neko_img_load_ctx_t;
+
+static void neko_img_load_free(void *opaque)
+{
+    free(opaque);
+}
+
+static void neko_img_load_run(neko_js_t *js, void *opaque)
+{
+    neko_img_load_ctx_t *ic = (neko_img_load_ctx_t *)opaque;
+    JSContext *ctx;
+    JSValue obj, ev;
+    lxb_dom_node_t *node;
+    int dp = 0;
+    if (!js || !ic || ic->hold_idx < 0)
+        return;
+    ctx = js->ctx;
+    obj = neko_held(js, "img_load", ic->hold_idx);
+    neko_unhold(js, "img_load", ic->hold_idx);
+    ic->hold_idx = -1;
+    if (!JS_IsObject(obj)) {
+        JS_FreeValue(ctx, obj);
+        return;
+    }
+    {
+        int iface = -1;
+        void *op = neko_get_opaque(js, obj, &iface);
+        node = (op && iface >= 0 && neko_iface_defs[iface].kind == NEKO_KIND_NODE)
+                   ? ((neko_node_wrap_t *)op)->node
+                   : NULL;
+    }
+    if (!node) {
+        JS_FreeValue(ctx, obj);
+        return;
+    }
+    ev = neko_event_new(js, ic->ok ? "load" : "error", 0, 0);
+    if (!JS_IsException(ev)) {
+        (void)neko_event_dispatch(js, obj, node, ev, &dp);
+        JS_FreeValue(ctx, ev);
+    } else {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+    }
+    JS_FreeValue(ctx, obj);
+}
+
 static JSValue neko_resolved_url(JSContext *ctx, lxb_dom_node_t *node, const char *attr)
 {
     neko_js_t *js = neko_js_from_ctx(ctx);
@@ -393,10 +492,44 @@ static JSValue neko_html_attr_get(JSContext *ctx, JSValueConst this_val, int att
         case NEKO_ATTR_HTMLImageElement_complete: {
             size_t len = 0;
             const char *v = neko_dom_attr(node, "src", &len);
-            return JS_NewBool(ctx, !v || len == 0);
+            return JS_NewBool(ctx, !v || len == 0 || neko_img_src_supported(v, len));
         }
-        case NEKO_ATTR_HTMLImageElement_naturalWidth: return neko_reflect_get_uint(ctx, this_val, "width", 0, "HTMLImageElement.naturalWidth");
-        case NEKO_ATTR_HTMLImageElement_naturalHeight: return neko_reflect_get_uint(ctx, this_val, "height", 0, "HTMLImageElement.naturalHeight");
+        case NEKO_ATTR_HTMLImageElement_naturalWidth: {
+            size_t alen = 0;
+            const char *av = neko_dom_attr(node, "width", &alen);
+            if (av && alen > 0)
+                return neko_reflect_get_uint(ctx, this_val, "width", 0, "HTMLImageElement.naturalWidth");
+            {
+                size_t slen = 0;
+                const char *sv = neko_dom_attr(node, "src", &slen);
+                if (sv && slen > 0 && neko_img_src_supported(sv, slen)) {
+                    neko_js_layout_metrics_t m;
+                    memset(&m, 0, sizeof(m));
+                    if (neko_layout_metrics(js, node, &m) && m.offset_width > 0)
+                        return JS_NewUint32(ctx, (uint32_t)m.offset_width);
+                    return JS_NewUint32(ctx, 1);
+                }
+            }
+            return JS_NewUint32(ctx, 0);
+        }
+        case NEKO_ATTR_HTMLImageElement_naturalHeight: {
+            size_t alen = 0;
+            const char *av = neko_dom_attr(node, "height", &alen);
+            if (av && alen > 0)
+                return neko_reflect_get_uint(ctx, this_val, "height", 0, "HTMLImageElement.naturalHeight");
+            {
+                size_t slen = 0;
+                const char *sv = neko_dom_attr(node, "src", &slen);
+                if (sv && slen > 0 && neko_img_src_supported(sv, slen)) {
+                    neko_js_layout_metrics_t m;
+                    memset(&m, 0, sizeof(m));
+                    if (neko_layout_metrics(js, node, &m) && m.offset_height > 0)
+                        return JS_NewUint32(ctx, (uint32_t)m.offset_height);
+                    return JS_NewUint32(ctx, 1);
+                }
+            }
+            return JS_NewUint32(ctx, 0);
+        }
         case NEKO_ATTR_HTMLImageElement_decoding: return neko_reflect_get_str(ctx, this_val, "decoding", "HTMLImageElement.decoding");
         case NEKO_ATTR_HTMLImageElement_loading: return neko_reflect_get_str(ctx, this_val, "loading", "HTMLImageElement.loading");
         case NEKO_ATTR_HTMLImageElement_crossOrigin: return neko_reflect_get_str(ctx, this_val, "crossorigin", "HTMLImageElement.crossOrigin");
@@ -783,7 +916,27 @@ static JSValue neko_html_attr_set(JSContext *ctx, JSValueConst this_val, int att
     }
     if (attr_id >= NEKO_ATTR_HTMLImageElement_src && attr_id <= NEKO_ATTR_HTMLImageElement_referrerPolicy) {
         switch (attr_id) {
-        case NEKO_ATTR_HTMLImageElement_src: return neko_reflect_set_str(ctx, this_val, "src", val, "HTMLImageElement.src");
+        case NEKO_ATTR_HTMLImageElement_src: {
+            JSValue r = neko_reflect_set_str(ctx, this_val, "src", val, "HTMLImageElement.src");
+            if (!JS_IsException(r)) {
+                size_t slen = 0;
+                const char *sv = neko_dom_attr(node, "src", &slen);
+                if (sv && slen > 0) {
+                    neko_img_load_ctx_t *ic = (neko_img_load_ctx_t *)calloc(1, sizeof(*ic));
+                    if (ic) {
+                        ic->hold_idx = neko_hold(js, "img_load", this_val);
+                        ic->ok = neko_img_src_supported(sv, slen);
+                        if (ic->hold_idx < 0 ||
+                            neko_task_post(js, neko_img_load_run, neko_img_load_free, ic, "img-load") != 0) {
+                            if (ic->hold_idx >= 0)
+                                neko_unhold(js, "img_load", ic->hold_idx);
+                            free(ic);
+                        }
+                    }
+                }
+            }
+            return r;
+        }
         case NEKO_ATTR_HTMLImageElement_alt: return neko_reflect_set_str(ctx, this_val, "alt", val, "HTMLImageElement.alt");
         case NEKO_ATTR_HTMLImageElement_width: return neko_reflect_set_uint(ctx, this_val, "width", val, "HTMLImageElement.width");
         case NEKO_ATTR_HTMLImageElement_height: return neko_reflect_set_uint(ctx, this_val, "height", val, "HTMLImageElement.height");

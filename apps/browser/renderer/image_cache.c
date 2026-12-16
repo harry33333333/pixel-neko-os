@@ -12,6 +12,7 @@
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_GIF
+#define STBI_ONLY_BMP
 #include "stb_image.h"
 
 #include <webp/decode.h>

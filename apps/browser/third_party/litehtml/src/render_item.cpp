@@ -2253,7 +2253,9 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
         if(el->is_visible() && el->src_el()->css().get_display() == display_inline_text)
         {
             auto text_parent = el->src_el()->parent();
-            if(flag == draw_inlines && !check && text_parent && el->pos().is_point_inside(el_pos.x, el_pos.y))
+            if(flag == draw_inlines && !check && text_parent &&
+               text_parent->css().get_pointer_events() != pointer_events_none &&
+               el->pos().is_point_inside(el_pos.x, el_pos.y))
             {
                 ret = text_parent;
             }
@@ -2278,7 +2280,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                                 {
                                     ret = el->get_element_by_point(client_x, client_y, client_x, client_y, client_x,
                                                                    client_y, check);
-                                    if(!ret && el->is_point_inside(client_x, client_y))
+                                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                                       el->is_point_inside(client_x, client_y))
                                     {
                                         if(!check || check(el))
                                         {
@@ -2289,7 +2292,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                                 {
                                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y,
                                                                    check);
-                                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
+                                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                                       el->is_point_inside(el_pos.x, el_pos.y) &&
                                        el->is_point_visible(doc_x, doc_y, client_x, client_y))
                                     {
                                         if(!check || check(el))
@@ -2330,7 +2334,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                     if(el->creates_stacking_context())
                     {
                         ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
-                        if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                        if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                           el->is_point_inside(el_pos.x, el_pos.y))
                         {
                             if(!check || check(el))
                             {
@@ -2343,7 +2348,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                         ret = el->get_child_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, flag, zindex,
                                                      check, stacking_context);
 
-                        if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                        if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                           el->is_point_inside(el_pos.x, el_pos.y))
                         {
                             if(!check || check(el))
                             {
@@ -2360,7 +2366,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                 {
                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
 
-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                       el->is_point_inside(el_pos.x, el_pos.y))
                     {
                         ret = el->src_el();
                     }
@@ -2453,7 +2460,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
             if(check_in_flow && !ret)
             {
                 ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
-                if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
+                if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                   el->is_point_inside(el_pos.x, el_pos.y) &&
                    el->is_point_visible(doc_x, doc_y, client_x, client_y))
                 {
                     if(!check || check(el))
@@ -2463,7 +2471,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                 }
             }
 
-            if(check_inline_self && !ret && el->is_point_inside(el_pos.x, el_pos.y))
+            if(check_inline_self && !ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+               el->is_point_inside(el_pos.x, el_pos.y))
             {
                 if(!check || check(el))
                 {
@@ -2562,22 +2571,25 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
         }
     }
 
-    if(is_viewport_fixed())
+    if(src_el()->css().get_pointer_events() != pointer_events_none)
     {
-        if(is_point_inside(client_x, client_y))
+        if(is_viewport_fixed())
         {
-            if(!check || check(this->shared_from_this()))
+            if(is_point_inside(client_x, client_y))
             {
-                ret = src_el();
+                if(!check || check(this->shared_from_this()))
+                {
+                    ret = src_el();
+                }
             }
-        }
-    } else
-    {
-        if(is_point_inside(x, y) && is_point_visible(doc_x, doc_y, client_x, client_y))
+        } else
         {
-            if(!check || check(this->shared_from_this()))
+            if(is_point_inside(x, y) && is_point_visible(doc_x, doc_y, client_x, client_y))
             {
-                ret = src_el();
+                if(!check || check(this->shared_from_this()))
+                {
+                    ret = src_el();
+                }
             }
         }
     }

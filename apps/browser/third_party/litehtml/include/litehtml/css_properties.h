@@ -46,8 +46,9 @@ namespace litehtml
         white_space      m_white_space   = white_space_normal;
         overflow_wrap    m_overflow_wrap = overflow_wrap_normal;
         word_break       m_word_break    = word_break_normal;
-        style_display    m_display     = display_inline;
-        visibility       m_visibility  = visibility_visible;
+        style_display    m_display        = display_inline;
+        visibility       m_visibility     = visibility_visible;
+        pointer_events   m_pointer_events = pointer_events_auto;
         appearance       m_appearance  = appearance_none;
         box_sizing       m_box_sizing  = box_sizing_content_box;
         css_length       m_z_index     = 0;
@@ -204,6 +205,15 @@ namespace litehtml
 
         visibility get_visibility() const;
         void       set_visibility(visibility mVisibility);
+
+        pointer_events get_pointer_events() const
+        {
+            return m_pointer_events;
+        }
+        void set_pointer_events(pointer_events mPointerEvents)
+        {
+            m_pointer_events = mPointerEvents;
+        }
 
         appearance get_appearance() const;
         void       set_appearance(appearance mAppearance);

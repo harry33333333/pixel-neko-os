@@ -52,6 +52,7 @@ struct neko_renderer {
     bool needs_layout = true;  /* litehtml render() needed */
     bool needs_paint = true;   /* display list must be re-recorded */
     bool needs_fixed_update = false; /* fixed elements moved after scroll */
+    bool needs_viewport_update = false; /* viewport/media changed: recompute vh/vw/@media */
     bool has_document = false;
     bool loading = false;
     bool document_loaded = false;

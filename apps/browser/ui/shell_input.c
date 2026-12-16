@@ -960,14 +960,17 @@ void bshell_mouse_move(bshell_t* s, int x, int y, uint32_t buttons) {
         return;
     }
     if (sh_point_in_content(s, x, y) && tab->page == BPAGE_NONE && tab->backend_handle) {
-        binput_t in;
-        memset(&in, 0, sizeof(in));
-        in.type = BIN_MOUSE_MOVE;
-        in.x = x - bshell_content_x(s);
-        in.y = y - bshell_content_y(s);
-        in.buttons = buttons;
-        in.modifiers = 0;
-        (void)bshell_send_input(s, tab, &in);
+        /* Leave headroom in in_q so critical events (RESIZE, CLICK, KEY) are never dropped. */
+        if (bq_count(&tab->in_q) + 8 < BIPC_IN_CAP) {
+            binput_t in;
+            memset(&in, 0, sizeof(in));
+            in.type = BIN_MOUSE_MOVE;
+            in.x = x - bshell_content_x(s);
+            in.y = y - bshell_content_y(s);
+            in.buttons = buttons;
+            in.modifiers = 0;
+            (void)bshell_send_input(s, tab, &in);
+        }
     }
 }
 

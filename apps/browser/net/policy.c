@@ -311,7 +311,7 @@ const char* bnet_accept_for_resource(int resource_type) {
         case BNET_RT_SCRIPT:
             return "*/*";
         case BNET_RT_IMAGE:
-            return "image/webp,image/svg+xml,image/png,image/*;q=0.8,*/*;q=0.5";
+            return "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5";
         case BNET_RT_FONT:
             return "font/woff2,font/woff,font/ttf,font/otf,*/*;q=0.5";
         case BNET_RT_XHR:

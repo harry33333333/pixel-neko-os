@@ -427,17 +427,20 @@ static void cv_blit(void* user, int x, int y, int w, int h, const uint32_t* pixe
                     int stride, int src_x, int src_y) {
     (void)user;
     if (!g_surf.pixels || !pixels || w <= 0 || h <= 0) return;
+    int sx0 = src_x, sy0 = src_y;
+    int dx0 = x, dy0 = y;
+    int cw = w, ch = h;
+    if (dx0 < 0) { sx0 -= dx0; cw += dx0; dx0 = 0; }
+    if (dy0 < 0) { sy0 -= dy0; ch += dy0; dy0 = 0; }
+    if (dx0 + cw > (int)g_surf.width) cw = (int)g_surf.width - dx0;
+    if (dy0 + ch > (int)g_surf.height) ch = (int)g_surf.height - dy0;
+    if (cw <= 0 || ch <= 0) return;
     uint32_t* dst = (uint32_t*)g_surf.pixels;
-    for (int row = 0; row < h; ++row) {
-        int dy = y + row;
-        if (dy < 0 || dy >= (int)g_surf.height) continue;
-        const uint32_t* src = pixels + (size_t)(src_y + row) * (size_t)stride + (size_t)src_x;
-        uint32_t* d = dst + (size_t)dy * (size_t)g_surf.stride + (size_t)x;
-        for (int col = 0; col < w; ++col) {
-            int dx = x + col;
-            if (dx < 0 || dx >= (int)g_surf.width) continue;
-            d[col] = src[col];
-        }
+    size_t row_bytes = (size_t)cw * sizeof(uint32_t);
+    for (int row = 0; row < ch; ++row) {
+        const uint32_t* src = pixels + (size_t)(sy0 + row) * (size_t)stride + (size_t)sx0;
+        uint32_t* d = dst + (size_t)(dy0 + row) * (size_t)g_surf.stride + (size_t)dx0;
+        memcpy(d, src, row_bytes);
     }
 }
 
@@ -511,16 +514,11 @@ static void handle_event(const pxe_event_t* ev) {
             g_running = 0;
             break;
         case PXE_EV_RESIZE:
-            if (pxe_win_get_surface(g_wid, &g_surf) == 0) {
-                g_have_surface = 1;
-                bshell_resize(&g_shell, (int)g_surf.width, (int)g_surf.height);
-            }
-            bshell_set_dirty(&g_shell);
-            break;
         case PXE_EV_STATE_CHANGE:
             if (pxe_win_get_surface(g_wid, &g_surf) == 0) {
                 g_have_surface = 1;
-                bshell_resize(&g_shell, (int)g_surf.width, (int)g_surf.height);
+                if ((int)g_surf.width != g_shell.width || (int)g_surf.height != g_shell.height)
+                    bshell_resize(&g_shell, (int)g_surf.width, (int)g_surf.height);
             }
             bshell_set_dirty(&g_shell);
             break;
@@ -651,9 +649,22 @@ int main(int argc, char** argv) {
 
     while (g_running) {
         pxe_event_t ev;
+        pxe_event_t pending_mm;
+        int has_mm = 0;
         int rc;
-        while ((rc = pxe_win_poll_event(g_wid, &ev)) > 0 && g_running)
+        while ((rc = pxe_win_poll_event(g_wid, &ev)) > 0 && g_running) {
+            if (ev.type == PXE_EV_MOUSE_MOVE) {
+                pending_mm = ev;
+                has_mm = 1;
+                continue;
+            }
+            if (has_mm) {
+                handle_event(&pending_mm);
+                has_mm = 0;
+            }
             handle_event(&ev);
+        }
+        if (has_mm && g_running) handle_event(&pending_mm);
         if (!g_running) break;
         if (rc < 0) break;
 

@@ -58,7 +58,10 @@ typedef struct tab_thread {
     uint32_t frame_seq;
     uint32_t tab_id;
     uint64_t last_work_ms;
+    uint64_t last_raf_ms;
+    int title_sent;
     char last_hover_url[TAB_URL_MAX];
+    char last_title[TAB_URL_MAX];
     char current_url[TAB_URL_MAX];
 } tab_thread_t;
 
@@ -175,7 +178,12 @@ static void tab_msg_simple(tab_thread_t *t, uint32_t type, int a, int b, int c, 
 static void tab_post_title(tab_thread_t *t)
 {
     if(!t || !t->r) return;
-    tab_msg_text(t, BMSG_TITLE, 0, 0, neko_renderer_title(t->r));
+    const char *title = neko_renderer_title(t->r);
+    if(!title) title = "";
+    if(t->title_sent && strcmp(title, t->last_title) == 0) return;
+    t->title_sent = 1;
+    snprintf(t->last_title, sizeof(t->last_title), "%s", title);
+    tab_msg_text(t, BMSG_TITLE, 0, 0, title);
 }
 
 static void tab_post_error(tab_thread_t *t, int kind, const char *url, const char *detail)
@@ -579,6 +587,74 @@ static void tab_js_dispatch(tab_thread_t *t, struct lxb_dom_node *node, const ch
     neko_js_dispatch_event((neko_js_t *)t->js, node, type, bubbles, cancelable);
 }
 
+static int tab_js_dispatch_key(tab_thread_t *t, struct lxb_dom_node *node, const char *type,
+                               const binput_t *in, int bubbles, int cancelable)
+{
+    if(!t || !t->js || !node || !in) return 0;
+    const char *kname = "";
+    const char *cname = "";
+    int kc = 0;
+    char kbuf[2] = { 0, 0 };
+    char cbuf[16] = { 0 };
+    switch(in->key)
+    {
+    case BKEY_ENTER:     kname = "Enter"; cname = "Enter"; kc = 13; break;
+    case BKEY_BACKSPACE: kname = "Backspace"; cname = "Backspace"; kc = 8; break;
+    case BKEY_TAB:       kname = "Tab"; cname = "Tab"; kc = 9; break;
+    case BKEY_ESC:       kname = "Escape"; cname = "Escape"; kc = 27; break;
+    case BKEY_LEFT:      kname = "ArrowLeft"; cname = "ArrowLeft"; kc = 37; break;
+    case BKEY_UP:        kname = "ArrowUp"; cname = "ArrowUp"; kc = 38; break;
+    case BKEY_RIGHT:     kname = "ArrowRight"; cname = "ArrowRight"; kc = 39; break;
+    case BKEY_DOWN:      kname = "ArrowDown"; cname = "ArrowDown"; kc = 40; break;
+    case BKEY_HOME:      kname = "Home"; cname = "Home"; kc = 36; break;
+    case BKEY_END:       kname = "End"; cname = "End"; kc = 35; break;
+    case BKEY_PGUP:      kname = "PageUp"; cname = "PageUp"; kc = 33; break;
+    case BKEY_PGDN:      kname = "PageDown"; cname = "PageDown"; kc = 34; break;
+    case BKEY_DELETE:    kname = "Delete"; cname = "Delete"; kc = 46; break;
+    case BKEY_UTF8:
+        kname = in->text[0] ? in->text : "Unidentified";
+        cname = "";
+        kc = 229;
+        break;
+    default:
+        if(in->key >= 32 && in->key < 127)
+        {
+            kbuf[0] = (char)in->key;
+            kname = kbuf;
+            if(in->key >= 'a' && in->key <= 'z')
+            {
+                snprintf(cbuf, sizeof(cbuf), "Key%c", (char)(in->key - 32));
+                cname = cbuf;
+                kc = in->key - 32;
+            }
+            else if(in->key >= 'A' && in->key <= 'Z')
+            {
+                snprintf(cbuf, sizeof(cbuf), "Key%c", (char)in->key);
+                cname = cbuf;
+                kc = in->key;
+            }
+            else if(in->key >= '0' && in->key <= '9')
+            {
+                snprintf(cbuf, sizeof(cbuf), "Digit%c", (char)in->key);
+                cname = cbuf;
+                kc = in->key;
+            }
+            else if(in->key == ' ')
+            {
+                cname = "Space";
+                kc = 32;
+            }
+            else
+            {
+                kc = in->key;
+            }
+        }
+        break;
+    }
+    return neko_js_dispatch_key_event((neko_js_t *)t->js, node, type, kname, cname, kc,
+                                      (int)in->modifiers, bubbles, cancelable);
+}
+
 static void tab_js_destroy(tab_thread_t *t)
 {
     if(!t) return;
@@ -664,6 +740,12 @@ static void tab_js_destroy(tab_thread_t *t) { (void)t; }
 static void tab_js_dispatch(tab_thread_t *t, struct lxb_dom_node *node, const char *type, int bubbles, int cancelable)
 {
     (void)t; (void)node; (void)type; (void)bubbles; (void)cancelable;
+}
+static int tab_js_dispatch_key(tab_thread_t *t, struct lxb_dom_node *node, const char *type,
+                               const binput_t *in, int bubbles, int cancelable)
+{
+    (void)t; (void)node; (void)type; (void)in; (void)bubbles; (void)cancelable;
+    return 0;
 }
 
 #endif /* NEKO_TAB_HAVE_JS */
@@ -779,6 +861,8 @@ static void tab_load_url(tab_thread_t *t, const char *url, int push, int plain_t
         return;
     }
     snprintf(t->current_url, sizeof(t->current_url), "%s", neko_renderer_url(t->r));
+    t->title_sent = 0;
+    t->last_title[0] = 0;
     bmsg_t url_msg;
     memset(&url_msg, 0, sizeof(url_msg));
     url_msg.type = BMSG_URL;
@@ -892,6 +976,30 @@ static void tab_handle_input(tab_thread_t *t, binput_t *in)
     }
     if(in->type == BIN_CONTEXT_MENU) { tab_post_context(t, in->x, in->y); return; }
     if(in->type == BIN_INSPECT) { tab_post_inspect(t, in->x, in->y); return; }
+    if(in->type == BIN_RESIZE)
+    {
+        if(in->a > 0 && in->b > 0)
+        {
+            t->cfg.viewport_w = in->a;
+            t->cfg.viewport_h = in->b;
+            if(t->r)
+            {
+                neko_renderer_resize(t->r, in->a, in->b);
+#ifdef NEKO_TAB_HAVE_JS
+                if(t->js)
+                {
+                    int vw = 0, vh = 0;
+                    neko_renderer_get_viewport_size(t->r, &vw, &vh);
+                    double z = neko_renderer_get_zoom(t->r);
+                    double dpr = (double)neko_renderer_get_device_scale(t->r) * (z > 0 ? z : 1.0);
+                    neko_js_set_viewport((neko_js_t *)t->js, vw, vh, dpr);
+                    neko_js_dispatch_window_event((neko_js_t *)t->js, "resize");
+                }
+#endif
+            }
+        }
+        return;
+    }
     if(!t->r) return; /* discarded tab: only navigation recreates it */
     switch(in->type)
     {
@@ -964,21 +1072,25 @@ static void tab_handle_input(tab_thread_t *t, binput_t *in)
     case BIN_KEY_DOWN:
     {
         struct lxb_dom_node *fn = neko_renderer_focused_node(t->r);
-        if(fn) tab_js_dispatch(t, fn, "keydown", 1, 1);
-        if(in->key == BKEY_UTF8)
-            neko_renderer_text_input(t->r, in->text, in->text_len);
-        else
-            neko_renderer_key_down(t->r, in->key, (int)in->modifiers, in->text, in->text_len);
-        fn = neko_renderer_focused_node(t->r);
-        if(fn && (in->text_len > 0 || in->key == BKEY_BACKSPACE || in->key == BKEY_DELETE ||
-                  in->key == BKEY_ENTER || in->key == BKEY_UTF8))
-            tab_js_dispatch(t, fn, "input", 1, 0);
+        int dp = 0;
+        if(fn) dp = tab_js_dispatch_key(t, fn, "keydown", in, 1, 1);
+        if(dp != 1)
+        {
+            if(in->key == BKEY_UTF8)
+                neko_renderer_text_input(t->r, in->text, in->text_len);
+            else
+                neko_renderer_key_down(t->r, in->key, (int)in->modifiers, in->text, in->text_len);
+            fn = neko_renderer_focused_node(t->r);
+            if(fn && (in->text_len > 0 || in->key == BKEY_BACKSPACE || in->key == BKEY_DELETE ||
+                      in->key == BKEY_ENTER || in->key == BKEY_UTF8))
+                tab_js_dispatch(t, fn, "input", 1, 0);
+        }
         break;
     }
     case BIN_KEY_UP:
     {
         struct lxb_dom_node *fn = neko_renderer_focused_node(t->r);
-        if(fn) tab_js_dispatch(t, fn, "keyup", 1, 1);
+        if(fn) (void)tab_js_dispatch_key(t, fn, "keyup", in, 1, 1);
         neko_renderer_key_up(t->r, in->key, (int)in->modifiers);
         break;
     }
@@ -986,7 +1098,6 @@ static void tab_handle_input(tab_thread_t *t, binput_t *in)
     case BIN_FOCUS_OUT:
         break;
     case BIN_RESIZE:
-        if(in->a > 0 && in->b > 0) neko_renderer_resize(t->r, in->a, in->b);
         break;
     case BIN_SCROLL:
         neko_renderer_scroll_to(t->r, in->a, in->b);
@@ -1197,25 +1308,46 @@ static void *tab_main(void *arg)
         if(stopping || g_shutdown) break;
 
         int did_work = 0;
+        int had_input = 0;
         tab_process_pending(t, &did_work);
 
         binput_t in;
+        binput_t pending_mm;
+        int has_mm = 0;
         while(t->in_q && bq_pop(t->in_q, &in))
         {
+            if(in.type == BIN_MOUSE_MOVE)
+            {
+                pending_mm = in;
+                has_mm = 1;
+                continue;
+            }
+            if(has_mm)
+            {
+                tab_handle_input(t, &pending_mm);
+                has_mm = 0;
+            }
             tab_handle_input(t, &in);
             if(in.data) free(in.data);
-            did_work = 1;
+            had_input = 1;
         }
-        int js_dirty = 0;
+        if(has_mm)
+        {
+            tab_handle_input(t, &pending_mm);
+            had_input = 1;
+        }
         int pending_work = 0;
 #ifdef NEKO_TAB_HAVE_JS
         if(t->js && t->r)
         {
             uint64_t now = tab_now_ms();
             neko_js_tick((neko_js_t *)t->js, now);
-            int raf = neko_js_begin_frame((neko_js_t *)t->js, now);
+            if(now >= t->last_raf_ms + 16)
+            {
+                t->last_raf_ms = now;
+                (void)neko_js_begin_frame((neko_js_t *)t->js, now);
+            }
             pending_work = neko_js_has_pending_work((neko_js_t *)t->js);
-            if(raf > 0 || neko_renderer_needs_layout(t->r)) js_dirty = 1;
             if(g_platform_set && g_platform.cookie_set)
             {
                 const char *ck = neko_js_get_cookie((neko_js_t *)t->js);
@@ -1225,14 +1357,17 @@ static void *tab_main(void *arg)
             }
         }
 #endif
-        if((did_work || js_dirty) && t->r)
+        if(t->r && neko_renderer_needs_layout(t->r))
         {
             tab_post_title(t);
             tab_render_frame(t);
             tab_post_frame_update_time(t);
             did_work = 1;
         }
-        if(!did_work) tab_sleep_ms(pending_work ? 1 : 4);
+        if(!did_work && !had_input)
+            tab_sleep_ms(pending_work ? 4 : 8);
+        else if(!had_input)
+            tab_sleep_ms(2);
     }
     tab_discard_renderer(t);
     return NULL;

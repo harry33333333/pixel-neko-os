@@ -743,6 +743,7 @@ void neko_event_handler_set(neko_js_t *js, JSValueConst target_obj,
 int neko_event_dispatch(neko_js_t *js, JSValueConst target_obj, lxb_dom_node_t *node,
                         JSValueConst ev_obj, int *default_prevented);
 void neko_event_listeners_clear(neko_js_t *js);
+int neko_img_src_supported(const char *src, size_t len);
 void neko_event_listeners_abort_signal(neko_js_t *js, JSValueConst signal_obj);
 void neko_media_list_fire(neko_js_t *js, neko_media_list_t *ml, JSValueConst wrapper_obj);
 void neko_event_mark(neko_js_t *js, neko_event_t *ev, JS_MarkFunc *mark_func);

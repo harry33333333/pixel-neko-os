@@ -189,7 +189,7 @@ static int tz_find_index(const char* name) {
 static void sync_time_ntp(cpanel_general_t* cp) {
     char tz[PXE_TIME_TZ_NAME_MAX];
     memset(tz, 0, sizeof(tz));
-    if (pxe_time_get_timezone(tz, sizeof(tz)) == 0 && tz[0]) {
+    if (pxe_time_get_timezone(tz, sizeof(tz)) >= 0 && tz[0]) {
         int idx = tz_find_index(tz);
         if (idx >= 0) cp->tz_index = idx;
     }
@@ -547,7 +547,7 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
                             PXE_COL_DARK_GRAY);
     }
 
-    /* 8. Bottom Actions (y=338) */
+    /* 8. Bottom Actions (y=394) */
     if (cp->revert_sec > 0) {
         char rbuf[32];
         snprintf(rbuf, sizeof(rbuf),
