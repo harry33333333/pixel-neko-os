@@ -442,6 +442,105 @@ static void __attribute__((unused)) draw_welcome_window(void) {
     draw_button(g_btn_x, g_btn_y, g_btn_w, g_btn_h, false);
 }
 
+/* Minimum system RAM admission gate: 256 MB class hardware (Core 2 / DDR2+).
+ * Allow modest BIOS/ACPI/MMIO reservation below 256 MiB on real 256 MB DIMMs
+ * and `qemu -m 256M`, while hard-rejecting any < 256 MB configuration. */
+#define MIN_BOOT_INSTALLED_RAM_BYTES (240ULL * 1024ULL * 1024ULL)
+#define MIN_BOOT_USABLE_RAM_BYTES    (224ULL * 1024ULL * 1024ULL)
+
+static void ram_append_str(char* dst, size_t cap, size_t* pos, const char* s) {
+    if (!dst || !pos || !s) return;
+    while (*s && *pos + 1 < cap) {
+        dst[(*pos)++] = *s++;
+    }
+    if (*pos < cap) dst[*pos] = '\0';
+}
+
+static void ram_append_u64(char* dst, size_t cap, size_t* pos, uint64_t val) {
+    char tmp[24];
+    int n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0 && n < 23) {
+            tmp[n++] = (char)('0' + (val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && *pos + 1 < cap) {
+        dst[(*pos)++] = tmp[--n];
+    }
+    if (*pos < cap) dst[*pos] = '\0';
+}
+
+static void enforce_minimum_ram_or_halt(void) {
+    if (g_hhdm.total_memory_bytes >= MIN_BOOT_INSTALLED_RAM_BYTES &&
+        g_hhdm.total_usable_bytes >= MIN_BOOT_USABLE_RAM_BYTES) {
+        return;
+    }
+
+    uint64_t inst_mb = (g_hhdm.total_memory_bytes + 0x7FFFFULL) / (1024ULL * 1024ULL);
+    uint64_t usable_mb = g_hhdm.total_usable_bytes / (1024ULL * 1024ULL);
+
+    log_printf("[FATAL] Insufficient system memory: %llu MB installed (%llu MB usable).\n",
+               (unsigned long long)inst_mb, (unsigned long long)usable_mb);
+    log_printf("[FATAL] Pixel Neko OS requires at least 256 MB RAM. Boot refused.\n");
+
+    if (g_main_surface.framebuffer_virt && g_main_surface.width >= 320 && g_main_surface.height >= 200) {
+        uint32_t c_bg     = boot_framebuffer_make_color(24, 28, 36);
+        uint32_t c_box    = boot_framebuffer_make_color(224, 224, 224);
+        uint32_t c_hdr    = boot_framebuffer_make_color(168, 28, 28);
+        uint32_t c_white  = boot_framebuffer_make_color(255, 255, 255);
+        uint32_t c_black  = boot_framebuffer_make_color(0, 0, 0);
+        uint32_t c_dgray  = boot_framebuffer_make_color(80, 80, 80);
+
+        boot_framebuffer_fill_rect(0, 0, (int)g_main_surface.width, (int)g_main_surface.height, c_bg);
+
+        int box_w = 500;
+        int box_h = 176;
+        if (box_w > (int)g_main_surface.width - 24) box_w = (int)g_main_surface.width - 24;
+        int bx = ((int)g_main_surface.width - box_w) / 2;
+        int by = ((int)g_main_surface.height - box_h) / 2;
+
+        boot_framebuffer_fill_rect(bx, by, box_w, box_h, c_box);
+        boot_framebuffer_fill_rect(bx, by, box_w, 2, c_white);
+        boot_framebuffer_fill_rect(bx, by, 2, box_h, c_white);
+        boot_framebuffer_fill_rect(bx, by + box_h - 2, box_w, 2, c_black);
+        boot_framebuffer_fill_rect(bx + box_w - 2, by, 2, box_h, c_black);
+
+        boot_framebuffer_fill_rect(bx + 2, by + 2, box_w - 4, 28, c_hdr);
+        boot_framebuffer_draw_string(bx + 14, by + 9,
+                                     "BOOT REFUSED - INSUFFICIENT MEMORY", c_white, c_hdr);
+
+        boot_framebuffer_draw_string(bx + 16, by + 46,
+                                     "Pixel Neko OS requires at least 256 MB of RAM.",
+                                     c_black, c_box);
+
+        char line[96];
+        size_t pos = 0;
+        line[0] = '\0';
+        ram_append_str(line, sizeof(line), &pos, "Detected: ");
+        ram_append_u64(line, sizeof(line), &pos, inst_mb);
+        ram_append_str(line, sizeof(line), &pos, " MB installed (");
+        ram_append_u64(line, sizeof(line), &pos, usable_mb);
+        ram_append_str(line, sizeof(line), &pos, " MB usable)");
+        boot_framebuffer_draw_string(bx + 16, by + 74, line, c_black, c_box);
+
+        boot_framebuffer_draw_string(bx + 16, by + 106,
+                                     "Minimum requirement: 256 MB RAM (Core 2 / DDR2+).",
+                                     c_dgray, c_box);
+        boot_framebuffer_draw_string(bx + 16, by + 136,
+                                     "System halted. Please power off or upgrade RAM.",
+                                     c_hdr, c_box);
+        boot_framebuffer_flush();
+    }
+
+    __asm__ volatile ("cli");
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
 // --- 64-Bit Kernel Main Entry Point ---
 
 void kmain(void) {
@@ -539,6 +638,9 @@ void kmain(void) {
     } else {
         log_printf("[BOOT WARN] No graphic framebuffer returned by Limine! Running in headless serial mode.\n");
     }
+
+    // 10b. Hard minimum RAM gate (>= 256 MB class hardware required)
+    enforce_minimum_ram_or_halt();
 
     // 11. P2.2: Initialize Kernel Heap
     boot_progress_notify("Pixel Neko OS :: [11/23] Initializing Heap...");

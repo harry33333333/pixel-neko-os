@@ -64,7 +64,9 @@ char g_clipboard[NEKO_CLIPBOARD_MAX] = {0};
 /* Ring 3 PIE default base & user stack */
 #define PXE_R3_PIE_BASE    0x0000000000400000ULL
 #define PXE_R3_STACK_TOP   0x00007ffffff00000ULL
-#define PXE_MAX_FILE_BYTES (8U * 1024U * 1024U)
+#define PXE_MAX_FILE_BYTES     (256U * 1024U * 1024U)
+#define PXE_STREAM_CHUNK_PAGES 16U
+#define PXE_STREAM_CHUNK_BYTES (PXE_STREAM_CHUNK_PAGES * PAGE_SIZE)
 #define PXE_R0_ALLOC_MAGIC 0x50584552304D454DULL
 
 /* ELF64 structures for ET_DYN / ET_EXEC loading */
@@ -190,14 +192,51 @@ static void pxe_init_crc32(void) {
     g_pxe_crc_ready = true;
 }
 
-static uint32_t pxe_compute_image_crc32(const uint8_t* buf, size_t len) {
+static bool pxe_stream_read_exact(vfs_stream_t* st, uint64_t offset, void* dst, size_t len) {
+    if (!st || (!dst && len > 0)) return false;
+    if (len == 0) return true;
+    if (vfs_stream_seek(st, offset) != 0) return false;
+    uint8_t* out = (uint8_t*)dst;
+    size_t done = 0;
+    while (done < len) {
+        size_t rem = len - done;
+        unsigned int step = (rem > 0x40000000U) ? 0x40000000U : (unsigned int)rem;
+        int rd = vfs_stream_read(st, out + done, step);
+        if (rd <= 0) return false;
+        done += (size_t)rd;
+    }
+    return true;
+}
+
+static bool pxe_compute_stream_crc32(vfs_stream_t* st, size_t file_sz,
+                                     uint8_t* chunk_buf, size_t chunk_cap,
+                                     uint32_t* out_crc) {
+    if (!st || !chunk_buf || chunk_cap == 0 || !out_crc) return false;
+    if (vfs_stream_seek(st, 0) != 0) return false;
     pxe_init_crc32();
     uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t byte = (i >= 0x30U && i < 0x34U) ? 0U : buf[i];
-        crc = g_pxe_crc_table[(crc ^ byte) & 0xFFU] ^ (crc >> 8);
+    size_t pos = 0;
+    while (pos < file_sz) {
+        size_t rem = file_sz - pos;
+        size_t want = (rem < chunk_cap) ? rem : chunk_cap;
+        int rd = vfs_stream_read(st, chunk_buf, (unsigned int)want);
+        if (rd <= 0) return false;
+        size_t got = (size_t)rd;
+        if (pos < 0x34U && pos + got > 0x30U) {
+            for (size_t i = 0; i < got; i++) {
+                size_t abs_off = pos + i;
+                uint8_t byte = (abs_off >= 0x30U && abs_off < 0x34U) ? 0U : chunk_buf[i];
+                crc = g_pxe_crc_table[(crc ^ byte) & 0xFFU] ^ (crc >> 8);
+            }
+        } else {
+            for (size_t i = 0; i < got; i++) {
+                crc = g_pxe_crc_table[(crc ^ chunk_buf[i]) & 0xFFU] ^ (crc >> 8);
+            }
+        }
+        pos += got;
     }
-    return crc ^ 0xFFFFFFFFU;
+    *out_crc = crc ^ 0xFFFFFFFFU;
+    return true;
 }
 
 void pxe_subsystem_init(void) {
@@ -1563,45 +1602,55 @@ void pxe_release_r0_image(process_t* p) {
     pxe_irq_restore(flags);
 }
 
-static bool pxe_validate_elf64(const uint8_t* elf, size_t elf_size) {
-    if (!elf || elf_size < sizeof(pxe_elf64_ehdr_t)) return false;
-    const pxe_elf64_ehdr_t* eh = (const pxe_elf64_ehdr_t*)elf;
-    if (eh->e_ident[0] != PXE_ELF_MAG0 || eh->e_ident[1] != PXE_ELF_MAG1 ||
-        eh->e_ident[2] != PXE_ELF_MAG2 || eh->e_ident[3] != PXE_ELF_MAG3) {
+static bool pxe_read_and_validate_elf64(vfs_stream_t* st, uint64_t elf_base,
+                                        size_t elf_size, pxe_elf64_ehdr_t* out_eh) {
+    if (!st || !out_eh || elf_size < sizeof(pxe_elf64_ehdr_t)) return false;
+    if (!pxe_stream_read_exact(st, elf_base, out_eh, sizeof(*out_eh))) return false;
+    if (out_eh->e_ident[0] != PXE_ELF_MAG0 || out_eh->e_ident[1] != PXE_ELF_MAG1 ||
+        out_eh->e_ident[2] != PXE_ELF_MAG2 || out_eh->e_ident[3] != PXE_ELF_MAG3) {
         return false;
     }
-    if (eh->e_ident[4] != PXE_ELFCLASS64 || eh->e_ident[5] != PXE_ELFDATA2LSB) return false;
-    if (eh->e_type != PXE_ET_DYN && eh->e_type != PXE_ET_EXEC) return false;
-    if (eh->e_machine != PXE_EM_X86_64) return false;
-    if (eh->e_phentsize < sizeof(pxe_elf64_phdr_t) || eh->e_phnum == 0) return false;
-    uint64_t ph_end = eh->e_phoff + (uint64_t)eh->e_phnum * eh->e_phentsize;
-    if (ph_end > elf_size) return false;
+    if (out_eh->e_ident[4] != PXE_ELFCLASS64 || out_eh->e_ident[5] != PXE_ELFDATA2LSB) return false;
+    if (out_eh->e_type != PXE_ET_DYN && out_eh->e_type != PXE_ET_EXEC) return false;
+    if (out_eh->e_machine != PXE_EM_X86_64) return false;
+    if (out_eh->e_phentsize < sizeof(pxe_elf64_phdr_t) || out_eh->e_phnum == 0) return false;
+    uint64_t ph_end = out_eh->e_phoff + (uint64_t)out_eh->e_phnum * out_eh->e_phentsize;
+    if (ph_end < out_eh->e_phoff || ph_end > elf_size) return false;
     return true;
 }
 
 static bool pxe_write_va_via_pml4(pagetable_t pml4, uint64_t va, const void* src, size_t len) {
     const uint8_t* s = (const uint8_t*)src;
-    for (size_t i = 0; i < len; i++) {
-        uint64_t cur = va + i;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t cur = va + done;
+        uint64_t page_off = cur & (PAGE_SIZE - 1);
+        size_t step = (size_t)(PAGE_SIZE - page_off);
+        if (step > len - done) step = len - done;
         phys_addr_t page_phys = 0;
         if (!vmm_virt_to_phys(pml4, cur & PAGE_MASK, &page_phys)) return false;
-        uint8_t* dst = (uint8_t*)phys_to_virt(page_phys) + (cur & (PAGE_SIZE - 1));
-        *dst = s[i];
+        uint8_t* dst = (uint8_t*)phys_to_virt(page_phys) + page_off;
+        memcpy(dst, s + done, step);
+        done += step;
     }
     return true;
 }
 
 static bool pxe_write_r0_seg(process_t* p, uint64_t va, const void* src, size_t len) {
     const uint8_t* s = (const uint8_t*)src;
-    for (size_t i = 0; i < len; i++) {
-        uint64_t cur = va + i;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t cur = va + done;
         bool placed = false;
         for (int seg = 0; seg < 4; seg++) {
             uint64_t base = p->r0_seg_vbase[seg];
             uint64_t end  = base + p->r0_seg_pages[seg] * PAGE_SIZE;
             if (p->r0_seg_pages[seg] > 0 && cur >= base && cur < end) {
+                size_t step = (size_t)(end - cur);
+                if (step > len - done) step = len - done;
                 uint8_t* dst = (uint8_t*)phys_to_virt(p->r0_seg_phys[seg]) + (cur - base);
-                *dst = s[i];
+                memcpy(dst, s + done, step);
+                done += step;
                 placed = true;
                 break;
             }
@@ -1611,82 +1660,117 @@ static bool pxe_write_r0_seg(process_t* p, uint64_t va, const void* src, size_t 
     return true;
 }
 
-static bool pxe_apply_elf_relocations(const uint8_t* elf, size_t elf_size,
-                                      uint64_t load_bias, process_t* proc, bool is_ring0) {
-    const pxe_elf64_ehdr_t* eh = (const pxe_elf64_ehdr_t*)elf;
+static bool pxe_apply_elf_relocations_stream(const pxe_elf64_ehdr_t* eh, vfs_stream_t* st,
+                                             uint64_t elf_base, size_t elf_size,
+                                             uint8_t* chunk_buf, size_t chunk_cap,
+                                             uint64_t load_bias, process_t* proc, bool is_ring0) {
     if (eh->e_shoff == 0 || eh->e_shnum == 0 ||
         eh->e_shentsize < sizeof(pxe_elf64_shdr_t)) {
         return true;
     }
-    if (eh->e_shoff + (uint64_t)eh->e_shnum * eh->e_shentsize > elf_size) {
+    uint64_t sh_end = eh->e_shoff + (uint64_t)eh->e_shnum * eh->e_shentsize;
+    if (sh_end < eh->e_shoff || sh_end > elf_size) {
         return false;
     }
 
-    for (uint16_t i = 0; i < eh->e_shnum; i++) {
-        const pxe_elf64_shdr_t* sh =
-            (const pxe_elf64_shdr_t*)(elf + eh->e_shoff + (size_t)i * eh->e_shentsize);
-        if (sh->sh_type != PXE_SHT_RELA || sh->sh_size == 0) continue;
-        if (sh->sh_offset + sh->sh_size > elf_size) return false;
+    size_t batch_cap = chunk_cap / sizeof(pxe_elf64_rela_t);
+    if (batch_cap == 0) return false;
 
-        const pxe_elf64_sym_t* symtab = NULL;
+    for (uint16_t i = 0; i < eh->e_shnum; i++) {
+        pxe_elf64_shdr_t sh;
+        if (!pxe_stream_read_exact(st, elf_base + eh->e_shoff + (uint64_t)i * eh->e_shentsize,
+                                   &sh, sizeof(sh))) {
+            return false;
+        }
+        if (sh.sh_type != PXE_SHT_RELA || sh.sh_size == 0) continue;
+        if (sh.sh_offset + sh.sh_size < sh.sh_offset ||
+            sh.sh_offset + sh.sh_size > elf_size) {
+            return false;
+        }
+
+        bool has_symtab = false;
+        pxe_elf64_shdr_t sym_sh;
+        memset(&sym_sh, 0, sizeof(sym_sh));
         size_t sym_count = 0;
-        if (sh->sh_link < eh->e_shnum) {
-            const pxe_elf64_shdr_t* sym_sh =
-                (const pxe_elf64_shdr_t*)(elf + eh->e_shoff + (size_t)sh->sh_link * eh->e_shentsize);
-            if (sym_sh->sh_offset + sym_sh->sh_size <= elf_size &&
-                sym_sh->sh_entsize >= sizeof(pxe_elf64_sym_t)) {
-                symtab = (const pxe_elf64_sym_t*)(elf + sym_sh->sh_offset);
-                sym_count = (size_t)(sym_sh->sh_size / sizeof(pxe_elf64_sym_t));
+        size_t sym_stride = sizeof(pxe_elf64_sym_t);
+        if (sh.sh_link < eh->e_shnum) {
+            if (!pxe_stream_read_exact(st,
+                                       elf_base + eh->e_shoff + (uint64_t)sh.sh_link * eh->e_shentsize,
+                                       &sym_sh, sizeof(sym_sh))) {
+                return false;
+            }
+            if (sym_sh.sh_offset + sym_sh.sh_size >= sym_sh.sh_offset &&
+                sym_sh.sh_offset + sym_sh.sh_size <= elf_size &&
+                sym_sh.sh_entsize >= sizeof(pxe_elf64_sym_t)) {
+                has_symtab = true;
+                sym_stride = (size_t)sym_sh.sh_entsize;
+                sym_count = (size_t)(sym_sh.sh_size / sym_stride);
             }
         }
 
-        size_t rela_cnt = (size_t)(sh->sh_size / sizeof(pxe_elf64_rela_t));
-        const pxe_elf64_rela_t* relas = (const pxe_elf64_rela_t*)(elf + sh->sh_offset);
+        size_t rela_cnt = (size_t)(sh.sh_size / sizeof(pxe_elf64_rela_t));
+        size_t r_base = 0;
+        while (r_base < rela_cnt) {
+            size_t batch_cnt = rela_cnt - r_base;
+            if (batch_cnt > batch_cap) batch_cnt = batch_cap;
+            if (!pxe_stream_read_exact(st,
+                                       elf_base + sh.sh_offset + (uint64_t)r_base * sizeof(pxe_elf64_rela_t),
+                                       chunk_buf, batch_cnt * sizeof(pxe_elf64_rela_t))) {
+                return false;
+            }
+            const pxe_elf64_rela_t* relas = (const pxe_elf64_rela_t*)chunk_buf;
+            for (size_t k = 0; k < batch_cnt; k++) {
+                uint32_t rtype = (uint32_t)(relas[k].r_info & 0xFFFFFFFFULL);
+                uint32_t sym_i = (uint32_t)(relas[k].r_info >> 32);
+                if (rtype == PXE_R_X86_64_NONE) continue;
 
-        for (size_t r = 0; r < rela_cnt; r++) {
-            uint32_t rtype = (uint32_t)(relas[r].r_info & 0xFFFFFFFFULL);
-            uint32_t sym_i = (uint32_t)(relas[r].r_info >> 32);
-            if (rtype == PXE_R_X86_64_NONE) continue;
+                uint64_t target_va = load_bias + relas[k].r_offset;
+                uint64_t val = 0;
 
-            uint64_t target_va = load_bias + relas[r].r_offset;
-            uint64_t val = 0;
-
-            if (rtype == PXE_R_X86_64_RELATIVE) {
-                val = (uint64_t)((int64_t)load_bias + relas[r].r_addend);
-            } else if (rtype == PXE_R_X86_64_64 ||
-                       rtype == PXE_R_X86_64_GLOB_DAT ||
-                       rtype == PXE_R_X86_64_JUMP_SLOT) {
-                if (!symtab || sym_i >= sym_count) return false;
-                uint64_t sym_val = symtab[sym_i].st_value;
-                if (sym_val != 0) sym_val += load_bias;
-                if (rtype == PXE_R_X86_64_64) {
-                    val = (uint64_t)((int64_t)sym_val + relas[r].r_addend);
+                if (rtype == PXE_R_X86_64_RELATIVE) {
+                    val = (uint64_t)((int64_t)load_bias + relas[k].r_addend);
+                } else if (rtype == PXE_R_X86_64_64 ||
+                           rtype == PXE_R_X86_64_GLOB_DAT ||
+                           rtype == PXE_R_X86_64_JUMP_SLOT) {
+                    if (!has_symtab || sym_i >= sym_count) return false;
+                    pxe_elf64_sym_t sym;
+                    if (!pxe_stream_read_exact(st,
+                                               elf_base + sym_sh.sh_offset + (uint64_t)sym_i * sym_stride,
+                                               &sym, sizeof(sym))) {
+                        return false;
+                    }
+                    uint64_t sym_val = sym.st_value;
+                    if (sym_val != 0) sym_val += load_bias;
+                    if (rtype == PXE_R_X86_64_64) {
+                        val = (uint64_t)((int64_t)sym_val + relas[k].r_addend);
+                    } else {
+                        val = sym_val;
+                    }
                 } else {
-                    val = sym_val;
+                    log_printf("[PXE ] Unsupported ELF64 relocation type %u\n", rtype);
+                    return false;
                 }
-            } else {
-                log_printf("[PXE ] Unsupported ELF64 relocation type %u\n", rtype);
-                return false;
-            }
 
-            bool ok = is_ring0
-                ? pxe_write_r0_seg(proc, target_va, &val, sizeof(val))
-                : pxe_write_va_via_pml4(proc->pml4, target_va, &val, sizeof(val));
-            if (!ok) {
-                log_printf("[PXE ] Relocation target 0x%llx out of mapped segments\n",
-                           (unsigned long long)target_va);
-                return false;
+                bool ok = is_ring0
+                    ? pxe_write_r0_seg(proc, target_va, &val, sizeof(val))
+                    : pxe_write_va_via_pml4(proc->pml4, target_va, &val, sizeof(val));
+                if (!ok) {
+                    log_printf("[PXE ] Relocation target 0x%llx out of mapped segments\n",
+                               (unsigned long long)target_va);
+                    return false;
+                }
             }
+            r_base += batch_cnt;
         }
     }
     return true;
 }
 
-static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t* elf,
-                                         size_t elf_size, const char* path,
-                                         int argc, const char* const* argv,
+static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const pxe_elf64_ehdr_t* eh,
+                                         vfs_stream_t* st, uint64_t elf_base, size_t elf_size,
+                                         uint8_t* chunk_buf, size_t chunk_cap,
+                                         const char* path, int argc, const char* const* argv,
                                          process_t* parent) {
-    const pxe_elf64_ehdr_t* eh = (const pxe_elf64_ehdr_t*)elf;
     if (eh->e_type != PXE_ET_DYN && eh->e_type != PXE_ET_EXEC) return NULL;
     uint64_t load_bias = (eh->e_type == PXE_ET_DYN) ? PXE_R3_PIE_BASE : 0ULL;
 
@@ -1701,18 +1785,26 @@ static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t*
 
     uint64_t max_seg_end = 0;
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        const pxe_elf64_phdr_t* ph =
-            (const pxe_elf64_phdr_t*)(elf + eh->e_phoff + (size_t)i * eh->e_phentsize);
-        if (ph->p_type != PXE_PT_LOAD || ph->p_memsz == 0) continue;
-        if (ph->p_filesz > ph->p_memsz || ph->p_offset + ph->p_filesz > elf_size) {
+        pxe_elf64_phdr_t ph;
+        if (!pxe_stream_read_exact(st, elf_base + eh->e_phoff + (uint64_t)i * eh->e_phentsize,
+                                   &ph, sizeof(ph))) {
+            vmm_destroy_address_space(proc->pml4);
+            kfree(proc);
+            return NULL;
+        }
+        if (ph.p_type != PXE_PT_LOAD || ph.p_memsz == 0) continue;
+        if (ph.p_filesz > ph.p_memsz ||
+            ph.p_offset + ph.p_filesz < ph.p_offset ||
+            ph.p_offset + ph.p_filesz > elf_size) {
             vmm_destroy_address_space(proc->pml4);
             kfree(proc);
             return NULL;
         }
 
-        uint64_t seg_va_start = (load_bias + ph->p_vaddr) & PAGE_MASK;
-        uint64_t seg_va_end   = ((load_bias + ph->p_vaddr + ph->p_memsz) + PAGE_SIZE - 1) & PAGE_MASK;
-        if (seg_va_start < 0x10000ULL || seg_va_end >= 0x0000000040000000ULL) {
+        uint64_t seg_va_start = (load_bias + ph.p_vaddr) & PAGE_MASK;
+        uint64_t seg_va_end   = ((load_bias + ph.p_vaddr + ph.p_memsz) + PAGE_SIZE - 1) & PAGE_MASK;
+        if (seg_va_start < 0x10000ULL || seg_va_end < seg_va_start ||
+            seg_va_end >= 0x0000000040000000ULL) {
             vmm_destroy_address_space(proc->pml4);
             kfree(proc);
             return NULL;
@@ -1720,8 +1812,8 @@ static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t*
         if (seg_va_end > max_seg_end) max_seg_end = seg_va_end;
 
         uint64_t pte_flags = PTE_PRESENT | PTE_USER;
-        if (ph->p_flags & PXE_PF_W) pte_flags |= PTE_WRITABLE;
-        if (!(ph->p_flags & PXE_PF_X)) pte_flags |= PTE_NX;
+        if (ph.p_flags & PXE_PF_W) pte_flags |= PTE_WRITABLE;
+        if (!(ph.p_flags & PXE_PF_X)) pte_flags |= PTE_NX;
 
         for (uint64_t va = seg_va_start; va < seg_va_end; va += PAGE_SIZE) {
             phys_addr_t existing = 0;
@@ -1743,18 +1835,28 @@ static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t*
             }
         }
 
-        if (ph->p_filesz > 0) {
-            if (!pxe_write_va_via_pml4(proc->pml4, load_bias + ph->p_vaddr,
-                                       elf + ph->p_offset, (size_t)ph->p_filesz)) {
-                vmm_destroy_address_space(proc->pml4);
-                kfree(proc);
-                return NULL;
+        if (ph.p_filesz > 0) {
+            size_t copied = 0;
+            while (copied < (size_t)ph.p_filesz) {
+                size_t step = (size_t)ph.p_filesz - copied;
+                if (step > chunk_cap) step = chunk_cap;
+                if (!pxe_stream_read_exact(st, elf_base + ph.p_offset + copied,
+                                           chunk_buf, step) ||
+                    !pxe_write_va_via_pml4(proc->pml4, load_bias + ph.p_vaddr + copied,
+                                           chunk_buf, step)) {
+                    vmm_destroy_address_space(proc->pml4);
+                    kfree(proc);
+                    return NULL;
+                }
+                copied += step;
             }
         }
     }
 
     if (eh->e_type == PXE_ET_DYN) {
-        if (!pxe_apply_elf_relocations(elf, elf_size, load_bias, proc, false)) {
+        if (!pxe_apply_elf_relocations_stream(eh, st, elf_base, elf_size,
+                                              chunk_buf, chunk_cap,
+                                              load_bias, proc, false)) {
             vmm_destroy_address_space(proc->pml4);
             kfree(proc);
             return NULL;
@@ -1866,11 +1968,11 @@ static process_t* pxe_load_ring3_process(const pxe_header_t* hdr, const uint8_t*
     return proc;
 }
 
-static process_t* pxe_load_ring0_process(const pxe_header_t* hdr, const uint8_t* elf,
-                                         size_t elf_size, const char* path,
-                                         int argc, const char* const* argv,
+static process_t* pxe_load_ring0_process(const pxe_header_t* hdr, const pxe_elf64_ehdr_t* eh,
+                                         vfs_stream_t* st, uint64_t elf_base, size_t elf_size,
+                                         uint8_t* chunk_buf, size_t chunk_cap,
+                                         const char* path, int argc, const char* const* argv,
                                          process_t* parent) {
-    const pxe_elf64_ehdr_t* eh = (const pxe_elf64_ehdr_t*)elf;
     if (eh->e_type != PXE_ET_DYN) {
         log_printf("[PXE ] Ring 0 PXE '%s' must be ELF64 PIE (ET_DYN).\n", path);
         return NULL;
@@ -1910,19 +2012,25 @@ static process_t* pxe_load_ring0_process(const pxe_header_t* hdr, const uint8_t*
     int seg_idx = 0;
 
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        const pxe_elf64_phdr_t* ph =
-            (const pxe_elf64_phdr_t*)(elf + eh->e_phoff + (size_t)i * eh->e_phentsize);
-        if (ph->p_type != PXE_PT_LOAD || ph->p_memsz == 0) continue;
-        if (seg_idx >= 4 || ph->p_filesz > ph->p_memsz ||
-            ph->p_offset + ph->p_filesz > elf_size) {
+        pxe_elf64_phdr_t ph;
+        if (!pxe_stream_read_exact(st, elf_base + eh->e_phoff + (uint64_t)i * eh->e_phentsize,
+                                   &ph, sizeof(ph))) {
+            pxe_release_r0_image(proc);
+            kfree(proc);
+            return NULL;
+        }
+        if (ph.p_type != PXE_PT_LOAD || ph.p_memsz == 0) continue;
+        if (seg_idx >= 4 || ph.p_filesz > ph.p_memsz ||
+            ph.p_offset + ph.p_filesz < ph.p_offset ||
+            ph.p_offset + ph.p_filesz > elf_size) {
             pxe_release_r0_image(proc);
             kfree(proc);
             return NULL;
         }
 
-        uint64_t rel_start = ph->p_vaddr & PAGE_MASK;
-        uint64_t rel_end   = (ph->p_vaddr + ph->p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
-        if (rel_end > PXE_R0_SLOT_STRIDE) {
+        uint64_t rel_start = ph.p_vaddr & PAGE_MASK;
+        uint64_t rel_end   = (ph.p_vaddr + ph.p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
+        if (rel_end < rel_start || rel_end > PXE_R0_SLOT_STRIDE) {
             pxe_release_r0_image(proc);
             kfree(proc);
             return NULL;
@@ -1937,21 +2045,30 @@ static process_t* pxe_load_ring0_process(const pxe_header_t* hdr, const uint8_t*
         }
         memset(phys_to_virt(phys), 0, pages * PAGE_SIZE);
 
-        if (ph->p_filesz > 0) {
-            size_t page_off = (size_t)(ph->p_vaddr - rel_start);
-            memcpy((uint8_t*)phys_to_virt(phys) + page_off,
-                   elf + ph->p_offset, (size_t)ph->p_filesz);
+        if (ph.p_filesz > 0) {
+            size_t page_off = (size_t)(ph.p_vaddr - rel_start);
+            if (!pxe_stream_read_exact(st, elf_base + ph.p_offset,
+                                       (uint8_t*)phys_to_virt(phys) + page_off,
+                                       (size_t)ph.p_filesz)) {
+                pmm_free_pages(phys, pages);
+                pxe_release_r0_image(proc);
+                kfree(proc);
+                return NULL;
+            }
         }
 
         proc->r0_seg_vbase[seg_idx] = load_bias + rel_start;
         proc->r0_seg_phys[seg_idx]  = phys;
         proc->r0_seg_pages[seg_idx] = pages;
         proc->mem_pages_used       += pages;
-        seg_pte_flags[seg_idx]      = ph->p_flags;
+        seg_pte_flags[seg_idx]      = ph.p_flags;
         seg_idx++;
     }
 
-    if (seg_idx == 0 || !pxe_apply_elf_relocations(elf, elf_size, load_bias, proc, true)) {
+    if (seg_idx == 0 ||
+        !pxe_apply_elf_relocations_stream(eh, st, elf_base, elf_size,
+                                          chunk_buf, chunk_cap,
+                                          load_bias, proc, true)) {
         pxe_release_r0_image(proc);
         kfree(proc);
         return NULL;
@@ -2007,50 +2124,62 @@ int pxe_spawn_file(const char* path, int argc, const char* const* argv,
                    process_t* parent, bool bypass_r0_prompt) {
     if (!path || !path[0]) return -NEKO_ENOENT;
 
-    vfs_dirent_t dent;
-    if (vfs_find_file(path, &dent) != VFS_OK || dent.is_dir) {
+    vfs_stream_t st;
+    if (vfs_stream_open(path, &st) != 0) {
         log_printf("[PXE ] File not found: %s\n", path);
         return -NEKO_ENOENT;
     }
-    if (dent.size < sizeof(pxe_header_t) || dent.size > PXE_MAX_FILE_BYTES) {
+
+    if (st.size < sizeof(pxe_header_t) || st.size > PXE_MAX_FILE_BYTES) {
         log_printf("[PXE ] Invalid PXE file size (%llu bytes): %s\n",
-                   (unsigned long long)dent.size, path);
+                   (unsigned long long)st.size, path);
+        vfs_stream_close(&st);
         return -NEKO_EINVAL;
     }
 
-    size_t file_sz = (size_t)dent.size;
-    uint8_t* raw = (uint8_t*)kmalloc(file_sz);
-    if (!raw) return -NEKO_ENOMEM;
-
-    int rd = vfs_read_file(path, raw, (unsigned int)file_sz);
-    if (rd < 0 || (size_t)rd != file_sz) {
-        kfree(raw);
+    size_t file_sz = (size_t)st.size;
+    pxe_header_t hdr;
+    if (!pxe_stream_read_exact(&st, 0, &hdr, sizeof(hdr))) {
+        vfs_stream_close(&st);
         return -NEKO_ENOENT;
     }
 
-    const pxe_header_t* hdr = (const pxe_header_t*)raw;
-    if (hdr->magic != PXE_MAGIC ||
-        hdr->abi_version != PXE_ABI_VERSION_1_0 ||
-        hdr->arch != PXE_ARCH_X86_64 ||
-        hdr->header_size < sizeof(pxe_header_t) ||
-        (hdr->exec_ring != PXE_RING_3 && hdr->exec_ring != PXE_RING_0)) {
+    if (hdr.magic != PXE_MAGIC ||
+        hdr.abi_version != PXE_ABI_VERSION_1_0 ||
+        hdr.arch != PXE_ARCH_X86_64 ||
+        hdr.header_size < sizeof(pxe_header_t) ||
+        (hdr.exec_ring != PXE_RING_3 && hdr.exec_ring != PXE_RING_0)) {
         log_printf("[PXE ] Invalid PXE header in %s\n", path);
-        kfree(raw);
+        vfs_stream_close(&st);
         return -NEKO_EINVAL;
     }
 
-    uint32_t calc_crc = pxe_compute_image_crc32(raw, file_sz);
-    if (calc_crc != hdr->checksum_crc32) {
-        log_printf("[PXE ] CRC32 mismatch in %s (expected 0x%08x, got 0x%08x)\n",
-                   path, hdr->checksum_crc32, calc_crc);
-        kfree(raw);
-        return -NEKO_EINVAL;
-    }
-
-    if ((uint64_t)hdr->elf_offset + (uint64_t)hdr->elf_size > file_sz ||
-        hdr->elf_size < sizeof(pxe_elf64_ehdr_t)) {
+    if ((uint64_t)hdr.elf_offset + (uint64_t)hdr.elf_size < (uint64_t)hdr.elf_offset ||
+        (uint64_t)hdr.elf_offset + (uint64_t)hdr.elf_size > file_sz ||
+        hdr.elf_size < sizeof(pxe_elf64_ehdr_t)) {
         log_printf("[PXE ] Invalid ELF payload bounds in %s\n", path);
-        kfree(raw);
+        vfs_stream_close(&st);
+        return -NEKO_EINVAL;
+    }
+
+    phys_addr_t chunk_phys = pmm_alloc_pages(PXE_STREAM_CHUNK_PAGES);
+    if (!chunk_phys) {
+        vfs_stream_close(&st);
+        return -NEKO_ENOMEM;
+    }
+    uint8_t* chunk_buf = (uint8_t*)phys_to_virt(chunk_phys);
+
+    uint32_t calc_crc = 0;
+    if (!pxe_compute_stream_crc32(&st, file_sz, chunk_buf, PXE_STREAM_CHUNK_BYTES, &calc_crc)) {
+        pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+        vfs_stream_close(&st);
+        return -NEKO_ENOENT;
+    }
+    if (calc_crc != hdr.checksum_crc32) {
+        log_printf("[PXE ] CRC32 mismatch in %s (expected 0x%08x, got 0x%08x)\n",
+                   path, hdr.checksum_crc32, calc_crc);
+        pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+        vfs_stream_close(&st);
         return -NEKO_EINVAL;
     }
 
@@ -2060,23 +2189,24 @@ int pxe_spawn_file(const char* path, int argc, const char* const* argv,
         if (*p == '\\' || *p == '/') base = p + 1;
     }
     if ((pxe_strcasecmp(base, "install.pxe") == 0 ||
-         pxe_strcasecmp(hdr->app_name, "install") == 0) &&
+         pxe_strcasecmp(hdr.app_name, "install") == 0) &&
         !ui_install_mode_requested()) {
         log_printf("[PXE ] Refusing to launch installer '%s' outside mode=install\n", path);
         wm_notify_banner("INSTALL is disabled in Local/Live mode");
         speaker_beep();
-        kfree(raw);
+        pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+        vfs_stream_close(&st);
         return -NEKO_EPERM;
     }
 
     /* Single-instance check: focus existing live process if already running */
-    if (hdr->flags & PXE_FLAG_SINGLE_INST) {
+    if (hdr.flags & PXE_FLAG_SINGLE_INST) {
         uint64_t irq_f = pxe_irq_save();
         process_t* existing = NULL;
         for (process_t* q = process_head(); q; q = q->next) {
             if (q->state != PROCESS_ZOMBIE && q->is_pxe &&
                 (pxe_strcasecmp(q->exe_path, path) == 0 ||
-                 (hdr->app_name[0] && pxe_strcasecmp(q->name, hdr->app_name) == 0))) {
+                 (hdr.app_name[0] && pxe_strcasecmp(q->name, hdr.app_name) == 0))) {
                 existing = q;
                 break;
             }
@@ -2087,25 +2217,29 @@ int pxe_spawn_file(const char* path, int argc, const char* const* argv,
         if (existing_pid != 0) {
             const char* arg1 = (argv && argc > 1) ? argv[1] : NULL;
             wm_pxe_focus_pid(existing_pid, arg1);
-            kfree(raw);
+            pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+            vfs_stream_close(&st);
             return (int)existing_pid;
         }
     }
 
     /* Gate untrusted Ring 0 binaries behind desktop user confirmation */
-    if (hdr->exec_ring == PXE_RING_0 && !bypass_r0_prompt &&
+    if (hdr.exec_ring == PXE_RING_0 && !bypass_r0_prompt &&
         !pxe_is_trusted_apps_path(path)) {
         const char* arg1 = (argv && argc > 1) ? argv[1] : NULL;
-        kfree(raw);
+        pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+        vfs_stream_close(&st);
         wm_request_ring0_launch(path, arg1);
         return 0;
     }
 
-    const uint8_t* elf_ptr = raw + hdr->elf_offset;
-    size_t elf_sz = (size_t)hdr->elf_size;
-    if (!pxe_validate_elf64(elf_ptr, elf_sz)) {
+    uint64_t elf_base = (uint64_t)hdr.elf_offset;
+    size_t elf_sz = (size_t)hdr.elf_size;
+    pxe_elf64_ehdr_t eh;
+    if (!pxe_read_and_validate_elf64(&st, elf_base, elf_sz, &eh)) {
         log_printf("[PXE ] Invalid embedded ELF64 in %s\n", path);
-        kfree(raw);
+        pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+        vfs_stream_close(&st);
         return -NEKO_EINVAL;
     }
 
@@ -2113,11 +2247,16 @@ int pxe_spawn_file(const char* path, int argc, const char* const* argv,
     int final_argc = (argc > 0 && argv) ? argc : 1;
     const char* const* final_argv = (argc > 0 && argv) ? argv : def_argv;
 
-    process_t* child = (hdr->exec_ring == PXE_RING_0)
-        ? pxe_load_ring0_process(hdr, elf_ptr, elf_sz, path, final_argc, final_argv, parent)
-        : pxe_load_ring3_process(hdr, elf_ptr, elf_sz, path, final_argc, final_argv, parent);
+    process_t* child = (hdr.exec_ring == PXE_RING_0)
+        ? pxe_load_ring0_process(&hdr, &eh, &st, elf_base, elf_sz,
+                                 chunk_buf, PXE_STREAM_CHUNK_BYTES,
+                                 path, final_argc, final_argv, parent)
+        : pxe_load_ring3_process(&hdr, &eh, &st, elf_base, elf_sz,
+                                 chunk_buf, PXE_STREAM_CHUNK_BYTES,
+                                 path, final_argc, final_argv, parent);
 
-    kfree(raw);
+    pmm_free_pages(chunk_phys, PXE_STREAM_CHUNK_PAGES);
+    vfs_stream_close(&st);
     if (!child) {
         log_printf("[PXE ] Failed to spawn %s\n", path);
         return -NEKO_ENOMEM;
