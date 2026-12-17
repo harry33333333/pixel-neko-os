@@ -28,9 +28,10 @@ FT_BEGIN_HEADER
 /* Maximum number of modules */
 #define FT_MAX_MODULES  16
 
-/* TrueType bytecode interpreter + v40 ClearType Subpixel Hinting */
+/* TrueType SFNT names, bytecode interpreter, and v40 ClearType Subpixel Hinting */
+#define TT_CONFIG_OPTION_SFNT_NAMES
 #define TT_CONFIG_OPTION_BYTECODE_INTERPRETER
-#define TT_CONFIG_OPTION_SUBPIXEL_HINTING  2
+#define TT_CONFIG_OPTION_SUBPIXEL_HINTING
 
 /* Keep SFNT cmap formats */
 #define TT_CONFIG_CMAP_FORMAT_0
@@ -43,9 +44,18 @@ FT_BEGIN_HEADER
 #define TT_CONFIG_CMAP_FORMAT_13
 #define TT_CONFIG_CMAP_FORMAT_14
 
-/* Auto-fitter CJK & Latin support */
+/* Auto-fitter CJK & Latin support (and default stem darkening parameters used by afmodule.c) */
 #define AF_CONFIG_OPTION_CJK
 #define AF_CONFIG_OPTION_INDIC
+
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_X1   500
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_Y1   400
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_X2  1000
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_Y2   275
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_X3  1667
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_Y3   275
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_X4  2333
+#define CFF_CONFIG_OPTION_DARKENING_PARAMETER_Y4     0
 
 /* Disable unneeded formats, compression, bitmap color, and variable font bloat */
 #undef FT_CONFIG_OPTION_USE_LZW
@@ -62,9 +72,9 @@ FT_BEGIN_HEADER
 #undef FT_CONFIG_OPTION_SVG
 #undef TT_CONFIG_OPTION_EMBEDDED_BITMAPS
 #undef TT_CONFIG_OPTION_COLOR_LAYERS
+#undef TT_CONFIG_OPTION_POSTSCRIPT_NAMES
 #undef TT_CONFIG_OPTION_GX_VAR_SUPPORT
 #undef TT_CONFIG_OPTION_BDF
-#undef TT_CONFIG_OPTION_MAX_RUNNABLE_OPCODES
 
 #define TT_CONFIG_OPTION_MAX_RUNNABLE_OPCODES  1000000L
 
@@ -73,8 +83,13 @@ FT_BEGIN_HEADER
 #undef FT_DEBUG_LEVEL_TRACE
 #undef FT_DEBUG_MEMORY
 
-/* Suppress unused-variable / pedantic warnings in third-party code */
-#define FT_CONFIG_OPTION_OLD_INTERNALS
+/* Derived TrueType bytecode & v40 subpixel hinting macros required by src/truetype/ */
+#ifdef TT_CONFIG_OPTION_BYTECODE_INTERPRETER
+#define TT_USE_BYTECODE_INTERPRETER
+#ifdef TT_CONFIG_OPTION_SUBPIXEL_HINTING
+#define TT_SUPPORT_SUBPIXEL_HINTING_MINIMAL
+#endif
+#endif
 
 FT_END_HEADER
 
