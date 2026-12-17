@@ -276,4 +276,4 @@ if (ev.type == PXE_EV_KEY_DOWN) {
    - `pxe_menu_t.title[16]`（顶部菜单名，最多 **5 个汉字**）
    - `pxe_menu_item_t.label[24]`（菜单项标签，最多 **7 个汉字**）
    - `*.pxi` 清单中的静态窗口标题同样受编译期打包检查约束，建议在程序 `main()` 内根据 `pxe_is_zh()` 动态设置窗口标题以支持双语热切换。
-3. **第三方词库声明**：拼音词库转换与引擎构建规范见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+3. **第三方词库声明**：拼音词库转换与引擎构建规范见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

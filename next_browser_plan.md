@@ -367,14 +367,14 @@ flowchart TD
 | 渲染回归 | 本地离线快照语料（四个站点的 HTML/CSS/JS 保存在开发者本地或 CI 私有缓存，**不提交进仓库**，避免内容版权问题）+ 自己编写的精简复现页（提交进仓库）；输出截图和参考截图（开发者本地用常见浏览器生成，只作对比，不分发）做感知差异比对，超阈值报警 | CI 宿主机 |
 | 系统测试 | QEMU（`-netdev user`、KVM）启动 ISO，自动打开四个站点并截图；因为依赖外网，在 CI 里设为“不阻断发布”的任务，结果附在 Release 说明里 | CI / 开发机 |
 | 实机 | 至少一台真机（有线 e1000 + Wi-Fi RTL8187L）完成 §三 的人工验收清单 | 人工 |
-| 合规扫描 | 扫描 `third_party/` 中 `GPL/LGPL/AGPL/MPL` 关键词与 SPDX 标识；`docs/THIRD_PARTY_LICENSES.md` 与实际目录逐项核对 | CI（阻断） |
+| 合规扫描 | 扫描 `third_party/` 中 `GPL/LGPL/AGPL/MPL` 关键词与 SPDX 标识；`docs/THIRD_PARTY_NOTICES.md` 与实际目录逐项核对 | CI（阻断） |
 | 性能/内存 | 记录四个站点的首次绘制时间、加载完成时间、峰值内存、JS 堆，与上一版对比 | CI 宿主机 + QEMU |
 
 ### Phase I：版本、文档与发布
 
 - `scripts/build_number.txt` → `410`；beta CI 使用 `PIXEL_NEKO_BUILD_SUFFIX=a` 生成 **26A410a**；`browser.pxi` `version = "3.0.0"`，`heap_max = 4G`，`stack_size = 1M`（QuickJS 解析深层嵌套需要更大的栈；渲染线程同样 1 MiB）。
 - 新增 `docs/release-v26A410a.md`（沿用 400a/400b 的格式）；更新 `README.md` 浏览器章节、`apps/browser/engine/README.md` → 改写为 `apps/browser/README.md`（v3 架构）。
-- `docs/THIRD_PARTY_LICENSES.md` 登记 §2.3 全部组件（上游地址、commit、保留文件、裁剪说明、协议全文路径）；ISO 内放 `system/licenses/` 目录收录协议全文，`neko://about` 可查看。
+- `docs/THIRD_PARTY_NOTICES.md` 登记 §2.3 全部组件（上游地址、commit、保留文件、裁剪说明、协议全文路径）；ISO 内放 `system/licenses/` 目录收录协议全文，`neko://about` 可查看。
 - 删除 v2 自研 `engine/`、`js/js_runtime.c`、`js/js_dom.c` 和 legacy HTTP 后端（v3 验收通过后的最后一个提交里删除）。
 
 ---
@@ -413,7 +413,7 @@ flowchart TD
 | `apps/browser/compat/*` | 收缩，通用部分迁到 SDK |
 | `apps/browser/ui/*` | 接入新网络层，新增设置/控制台/网络日志页面 |
 | `scripts/make_iso.sh`, `scripts/build_number.txt`, `.github/workflows/build.yml` | 打包字体与协议文本；版本 410；新增宿主测试、WPT 子集、合规扫描、QEMU 站点截图任务 |
-| `docs/THIRD_PARTY_LICENSES.md`, `README.md` | 组件登记与文档 |
+| `docs/THIRD_PARTY_NOTICES.md`, `README.md` | 组件登记与文档 |
 
 ### 6.2 新增文件/目录
 
@@ -441,7 +441,7 @@ flowchart TD
 | 内存占用（DOM + JS 堆 + 图片） | 低内存机器 OOM | `heap_max` + mimalloc + 图片 LRU（解码后的位图按可见区域保留）+ 后台标签丢弃 + 每标签 JS 堆上限 |
 | 站点更新导致兼容性回退 | 验收后又出问题 | 以“精简复现页 + WPT 通过率”为回归主线，真实站点截图只用于监控 |
 | 站点的反自动化策略（验证页、未登录限制） | 部分页面不可用 | 明确不做绕过；标准 UA + 完整 Cookie/JS 语义，表现与普通浏览器一致；验证页交由用户手动完成 |
-| 许可证污染（libcurl/picolibc 的可选模块、测试脚本） | 违反零 GPL 约束 | 只保留核心源码目录；`license_scan.py` 在 CI 阻断；逐文件核对 picolibc 的 `COPYING.picolibc`；`docs/THIRD_PARTY_LICENSES.md` 记录裁剪清单 |
+| 许可证污染（libcurl/picolibc 的可选模块、测试脚本） | 违反零 GPL 约束 | 只保留核心源码目录；`license_scan.py` 在 CI 阻断；逐文件核对 picolibc 的 `COPYING.picolibc`；`docs/THIRD_PARTY_NOTICES.md` 记录裁剪清单 |
 | 中文字体协议（OFL 不在清单字面范围内） | 合规争议 | 沿用仓库已有 OFL 字体先例并在实施前请维护者确认；备用方案是继续用内核点阵字体（显示效果明显变差） |
 
 ---

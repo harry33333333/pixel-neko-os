@@ -126,4 +126,4 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A410d.iso
 ## 📜 许可证
 
 - **内核与用户态核心**：[MIT License](LICENSE)
-- **第三方开源组件、词库与驱动清单**：详情参阅 [THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md)（置于 `docs/` 以避免 GitHub 将其误判为第二个项目许可证）
+- **第三方开源组件、词库与驱动清单**：详情参阅 [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)（置于 `docs/` 并使用 `NOTICES` 命名，避免 GitHub 将其误判为第二个项目许可证）

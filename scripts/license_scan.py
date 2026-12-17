@@ -11,7 +11,7 @@ The project policy is:
     optional FreeType-derived files source/plutovg-ft-*.{c,h} and
     source/FTL.TXT, which the lead decided to keep vendored.  FTL is
     permissive and non-copyleft; it is not GPL/LGPL/MPL;
-  * every vendored component must have a row in docs/THIRD_PARTY_LICENSES.md whose
+  * every vendored component must have a row in docs/THIRD_PARTY_NOTICES.md whose
     path exists, and every component directory must be covered by a row;
   * every license text in system/licenses/ must be registered in
     system/licenses/MANIFEST.tsv with a permissive SPDX identifier.
@@ -33,7 +33,7 @@ How the scan works
   * SPDX-License-Identifier expressions are parsed with SPDX semantics.  An
     ``OR`` expression is acceptable if the project documents that it selects
     the permissive option.  The only such case today is Mbed TLS:
-    ``Apache-2.0 OR GPL-2.0-or-later``; docs/THIRD_PARTY_LICENSES.md records that
+    ``Apache-2.0 OR GPL-2.0-or-later``; docs/THIRD_PARTY_NOTICES.md records that
     only Apache-2.0 is used and the vendored mbedtls/LICENSE is Apache-2.0
     only.  Bare GPL or AND-combinations that require GPL are violations.
   * License-name keywords (GPL, LGPL, AGPL, MPL, SSPL, CC-BY-SA, EUPL, and the
@@ -43,7 +43,7 @@ How the scan works
     mention copyleft only to describe upstream files that were removed from
     the vendored tree (picolibc's Debian copyright index and its README).
     Each entry needs a reason in ALLOWLIST below.
-  * docs/THIRD_PARTY_LICENSES.md is parsed as Markdown tables.  Paths in the first
+  * docs/THIRD_PARTY_NOTICES.md is parsed as Markdown tables.  Paths in the first
     column (in backticks, with ``{a,b}`` and glob support) must exist, and
     every discovered component directory plus every font TTF must be covered.
 
@@ -67,7 +67,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-THIRD_PARTY_FILE = "docs/THIRD_PARTY_LICENSES.md"
+THIRD_PARTY_FILE = "docs/THIRD_PARTY_NOTICES.md"
 LICENSE_MANIFEST = "system/licenses/MANIFEST.tsv"
 
 # Short tokens are matched case-insensitively with word boundaries so that
@@ -108,7 +108,7 @@ DUAL_LICENSE_SELECTION = {
         "Mbed TLS 3.6.8 is dual-licensed upstream "
         "(Apache-2.0 OR GPL-2.0-or-later); Pixel Neko OS selects "
         "Apache-2.0 only.  apps/browser/third_party/mbedtls/LICENSE "
-        "contains the Apache-2.0 text only; see docs/THIRD_PARTY_LICENSES.md 1.1."
+        "contains the Apache-2.0 text only; see docs/THIRD_PARTY_NOTICES.md 1.1."
     ),
 }
 
@@ -324,7 +324,7 @@ def expand_braces(pattern: str) -> list[str]:
 
 
 def parse_third_party(root: Path, report: Report) -> list[str]:
-    """Return all first-column path patterns from docs/THIRD_PARTY_LICENSES.md tables."""
+    """Return all first-column path patterns from docs/THIRD_PARTY_NOTICES.md tables."""
     path = root / THIRD_PARTY_FILE
     if not path.is_file():
         report.fail(f"{THIRD_PARTY_FILE} is missing")
@@ -352,7 +352,7 @@ def parse_third_party(root: Path, report: Report) -> list[str]:
 def check_third_party(root: Path, report: Report) -> None:
     patterns = parse_third_party(root, report)
     if not patterns:
-        report.fail("no path entries found in docs/THIRD_PARTY_LICENSES.md")
+        report.fail("no path entries found in docs/THIRD_PARTY_NOTICES.md")
         return
     expanded: list[str] = []
     for pattern in patterns:

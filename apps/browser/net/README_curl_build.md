@@ -45,7 +45,7 @@ so upstream updates stay simple. The ISC files (`curlx/inet_ntop.c`,
 `curlx/inet_pton.c`, `vssh/vssh.c`) are on the allow-list; `vssh.c` is never
 compiled (no SSH).
 
-`docs/THIRD_PARTY_LICENSES.md` still needs entries for curl/nghttp2 (assets/lead).
+`docs/THIRD_PARTY_NOTICES.md` still needs entries for curl/nghttp2 (assets/lead).
 
 ## 3. Files added by this spike
 

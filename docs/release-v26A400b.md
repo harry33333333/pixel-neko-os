@@ -14,6 +14,6 @@
   - 修复多处 CSS 布局错误：相对定位块级元素现在正确应用 `margin:auto` 居中；`inline-block` 元素计入行内首选宽度；带 `min-height/max-height` 的容器在布局子元素前使用最终使用高度（百分比高度子元素按实际高度解析）；`overflow:hidden` 只裁剪内容/子元素，不再裁掉元素自身背景与边框。
   - 上述修复显著改善百度等现代门户的首页排版（顶部导航横向排列、Logo 与搜索框居中并位于正确位置、输入框边框可见）。
 - **版本与合规**：
-  - 版本号更新为 `v26A400b`；新增的 Noto Sans 字体与许可证登记到 `docs/THIRD_PARTY_LICENSES.md` 并随 ISO 的 `system/fonts/` 分发；全项目继续避免 GPL/LGPL。
+  - 版本号更新为 `v26A400b`；新增的 Noto Sans 字体与许可证登记到 `docs/THIRD_PARTY_NOTICES.md` 并随 ISO 的 `system/fonts/` 分发；全项目继续避免 GPL/LGPL。
 
 其余 v26A400a 已交付的 Phase 0–6 能力保持不变，发布资产包括 BIOS/UEFI 混合 ISO、SHA-256 校验文件与源码快照。

@@ -3,7 +3,7 @@
 Generate Rime-derived binary Pinyin lexicon (system/IME.PNY) and built-in core
 header (include/ime_core.h) for Pixel Neko OS.
 
-Sources (license notices recorded in docs/THIRD_PARTY_LICENSES.md):
+Sources (license notices recorded in docs/THIRD_PARTY_NOTICES.md):
   - rime/rime-luna-pinyin (luna_pinyin.dict.yaml, LGPL-3.0)
   - rime/rime-essay (essay.txt, LGPL-3.0)
   - BYVoid/OpenCC (TSCharacters.txt & TSPhrases.txt, Apache-2.0)

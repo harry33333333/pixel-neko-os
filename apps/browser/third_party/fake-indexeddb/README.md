@@ -83,5 +83,5 @@ vendored CJS tree.
    `auto/index.js` and `build/cjs/**` (keep `tools/` and this README).
 2. `node tools/build_bundle.mjs && node tools/verify_bundle.mjs`.
 3. Update the version/shasum here and the `fake-indexeddb` row in
-   `docs/THIRD_PARTY_LICENSES.md` plus `system/licenses/fake-indexeddb-LICENSE.txt`
+   `docs/THIRD_PARTY_NOTICES.md` plus `system/licenses/fake-indexeddb-LICENSE.txt`
    and its `system/licenses/MANIFEST.tsv` row.

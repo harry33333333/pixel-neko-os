@@ -29,6 +29,6 @@
 - **交互增强（Phase 6）**：
   - 内置紧凑 JavaScript 运行时（DOM/事件/Fetch/XHR/定时器/localStorage、200ms 执行上限与 64 MiB 堆限制，支持内联/外链脚本与 on* 事件属性），QuickJS-NG 0.18.0 源码已一并引入备选；新增 PCIe MSI/MSI-X 与动态 LAPIC 向量路由、内核固件加载器，以及 WPA3-SAE/PMF/HE/EHT 能力解析预留接口。
 - **版本与合规**：
-  - 版本号更新为 `v26A400a`，GitHub Actions 支持 `beta` 分支自动构建并在全量测试通过后发布 pre-release；新增第三方组件均登记于 `docs/THIRD_PARTY_LICENSES.md`，全项目保持零 GPL/LGPL。
+  - 版本号更新为 `v26A400a`，GitHub Actions 支持 `beta` 分支自动构建并在全量测试通过后发布 pre-release；新增第三方组件均登记于 `docs/THIRD_PARTY_NOTICES.md`，全项目保持零 GPL/LGPL。
 
 发布资产包括 BIOS/UEFI 混合 ISO、SHA-256 校验文件和源码快照。
