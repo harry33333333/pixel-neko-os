@@ -23,6 +23,8 @@
 #include "pmm.h"
 #include "neko_time.h"
 #include "sntp.h"
+#include "font.h"
+#include "vmm.h"
 #include <stddef.h>
 
 static void syscall_pump_audio(thread_t* thread) {
@@ -1355,6 +1357,39 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
             thread->fs_base = base;
             wrmsr(MSR_FS_BASE, base);
             result = 0;
+            break;
+        }
+
+        case NEKO_SYSCALL_FONT_GET_SHM: {
+            uint64_t out_size_va = frame->rdi;
+            phys_addr_t phys = (phys_addr_t)font_ttf_get_shm_phys();
+            size_t pages = font_ttf_get_shm_pages();
+            uint64_t shm_size = (uint64_t)font_ttf_get_shm_size();
+            if (!phys || pages == 0 || shm_size == 0 || !process->pml4) {
+                result = -NEKO_ENOENT;
+                break;
+            }
+            bool map_ok = true;
+            for (size_t pg = 0; pg < pages; pg++) {
+                if (!vmm_map_page(process->pml4,
+                                  NEKO_TTF_FONT_R3_VA + pg * PAGE_SIZE,
+                                  phys + pg * PAGE_SIZE,
+                                  PTE_PRESENT | PTE_USER | PTE_NX)) {
+                    map_ok = false;
+                    break;
+                }
+            }
+            if (!map_ok) {
+                result = -NEKO_ENOMEM;
+                break;
+            }
+            if (out_size_va) {
+                if (!process_copy_to_user(process, out_size_va, &shm_size, sizeof(shm_size))) {
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+            }
+            result = (int64_t)NEKO_TTF_FONT_R3_VA;
             break;
         }
 

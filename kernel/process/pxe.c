@@ -1450,6 +1450,23 @@ static const void* r0_api_get_cjk_font(void) {
     return font_cjk_get_table();
 }
 
+static const void* r0_api_get_ttf_shm(size_t* out_size) {
+    if (out_size) *out_size = font_ttf_get_shm_size();
+    return font_ttf_get_shm_ptr();
+}
+
+static void r0_api_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
+                                 const char* text, uint32_t rgb32_fg,
+                                 int size_px, uint32_t flags) {
+    if (!surf || !surf->pixels || !text) return;
+    font_draw_text_ttf_surface(surf->pixels, surf->width, surf->height, surf->pitch,
+                               surf->format, x, y, text, rgb32_fg, size_px, flags);
+}
+
+static int r0_api_measure_text_ttf(const char* text, int size_px, uint32_t flags) {
+    return font_measure_text_ttf(text, size_px, flags);
+}
+
 static int r0_api_get_cpu_stats(pxe_r0_cpu_summary_t* out_summary,
                                 pxe_r0_cpu_core_stat_t* out_cores,
                                 int max_cores) {
@@ -1571,7 +1588,10 @@ static const pxe_ring0_api_t g_pxe_ring0_api = {
     .get_cpu_stats        = r0_api_get_cpu_stats,
     .get_time_ns          = r0_api_get_time_ns,
     .win_swap_buffer      = r0_api_win_swap_buffer,
-    .net_ctrl             = r0_api_net_ctrl
+    .net_ctrl             = r0_api_net_ctrl,
+    .get_ttf_shm          = r0_api_get_ttf_shm,
+    .draw_text_ttf        = r0_api_draw_text_ttf,
+    .measure_text_ttf     = r0_api_measure_text_ttf
 };
 
 /* =========================================================================

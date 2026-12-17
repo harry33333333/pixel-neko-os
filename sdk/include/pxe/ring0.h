@@ -219,6 +219,12 @@ typedef struct pxe_ring0_api {
     uint64_t (*get_time_ns)(void);
     int      (*win_swap_buffer)(int win_id, pxe_win_surface_t* out_surf);
     int      (*net_ctrl)(pxe_net_ctrl_t* req);
+    /* Phase 1 (Aero/TrueType) Ring 0 font engine hooks */
+    const void* (*get_ttf_shm)(size_t* out_size);
+    void     (*draw_text_ttf)(const pxe_win_surface_t* surf, int x, int y,
+                              const char* text, uint32_t rgb32_fg,
+                              int size_px, uint32_t flags);
+    int      (*measure_text_ttf)(const char* text, int size_px, uint32_t flags);
 } pxe_ring0_api_t;
 
 /* Public Ring 0 C API Wrappers (implemented in libpxe_r0.a) */

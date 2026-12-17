@@ -700,6 +700,7 @@ void kmain(void) {
         }
     }
     font_cjk_init();
+    font_ttf_init();
     ime_init();
     log_disk_init();
     vfs_migrate_legacy_layout();

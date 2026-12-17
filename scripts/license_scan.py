@@ -171,6 +171,7 @@ ALLOWLIST = {
 }
 
 TEXT_SCAN_ROOTS = (
+    "third_party/freetype",
     "sdk/libc",
     "sdk/libcxx",
     "drivers/acpi/uacpi",
@@ -183,10 +184,10 @@ TEXT_SCAN_ROOTS = (
 # original permissive list.  They must stay tightly scoped and documented.
 APPROVED_LICENSE_EXCEPTIONS = {
     "FTL": (
-        "FreeType License for plutovg source/plutovg-ft-{math,raster,stroker}.c, "
-        "plutovg-ft-{math,raster,stroker,types}.h and FTL.TXT; permissive, "
-        "non-copyleft; approved by the lead on 2026-12-15.  License text: "
-        "system/licenses/plutovg-FTL.TXT."
+        "FreeType License for FreeType 2 (third_party/freetype/) and plutovg "
+        "FreeType-derived files (source/plutovg-ft-*.{c,h}, source/FTL.TXT); "
+        "permissive, non-copyleft. License texts: system/licenses/freetype-FTL.txt "
+        "and system/licenses/plutovg-FTL.TXT."
     ),
 }
 
@@ -384,6 +385,7 @@ def check_third_party(root: Path, report: Report) -> None:
             if child.is_dir():
                 components.append(rel(child, root))
     for fixed in (
+        "third_party/freetype",
         "drivers/acpi/uacpi",
         "apps/cpuz/libcpuid",
         "sdk/libc/picolibc",

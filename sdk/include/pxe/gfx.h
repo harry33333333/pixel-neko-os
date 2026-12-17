@@ -22,6 +22,21 @@ void pxe_draw_text_small(const pxe_win_surface_t* surf, int x, int y, const char
 int  pxe_text_width(const char* text);
 int  pxe_text_width_small(const char* text);
 
+/* TrueType ClearType smooth font rendering (Phase 1, FreeType 2 FTL) */
+#define PXE_FONT_FLAG_NONE       0u
+#define PXE_FONT_FLAG_BOLD       (1u << 0)
+#define PXE_FONT_FLAG_MONO       (1u << 1)
+#define PXE_FONT_FLAG_CLEARTYPE  (1u << 2)
+#define PXE_FONT_FLAG_GLOW       (1u << 3)
+#define PXE_FONT_FLAG_GRAYSCALE  (1u << 4)
+#define PXE_FONT_FLAG_BGR        (1u << 5)
+
+int  pxe_ttf_available(void);
+void pxe_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
+                       const char* text, uint32_t rgb32_fg,
+                       int size_px, uint32_t flags);
+int  pxe_text_width_ttf(const char* text, int size_px, uint32_t flags);
+
 /* Classic Mac Platinum / Win9x 3D UI Widgets */
 void pxe_draw_bevel_box(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         int sunken, uint32_t fill_col);

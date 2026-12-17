@@ -6,7 +6,7 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 415
+PIXEL_NEKO_BUILD_NUMBER ?= 420
 PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
@@ -50,7 +50,17 @@ ASM_SRCS = arch/x86_64/entry.asm \
            arch/x86_64/fpu_asm.asm \
            arch/x86_64/percpu_asm.asm \
            arch/x86_64/syscall_entry.asm \
-           arch/x86_64/nmi.asm
+           arch/x86_64/nmi.asm \
+           third_party/freetype/neko/ft_setjmp_x64.asm
+
+FREETYPE_SRCS = third_party/freetype/src/base/ftbase.c \
+                third_party/freetype/src/base/ftinit.c \
+                third_party/freetype/src/base/ftbitmap.c \
+                third_party/freetype/src/truetype/truetype.c \
+                third_party/freetype/src/sfnt/sfnt.c \
+                third_party/freetype/src/smooth/smooth.c \
+                third_party/freetype/src/autofit/autofit.c \
+                third_party/freetype/neko/ftsystem_neko.c
 
 C_SRCS   = kernel/core/main.c \
            kernel/core/log.c \
@@ -146,6 +156,7 @@ C_SRCS   = kernel/core/main.c \
            drivers/audio/cdda_dec.c \
            drivers/audio/audio.c \
            wm/font.c \
+           wm/font_ttf.c \
            wm/ime.c \
            wm/wallpaper.c \
            wm/image_dec.c \
@@ -182,7 +193,10 @@ PXE_SDK_DEPS = sdk/pxe_app.mk \
                sdk/crt/pxe_pie.ld \
                sdk/libpxe/runtime_r3.c sdk/libpxe/runtime_r0.c \
                sdk/libpxe/thread.c sdk/libpxe/pthread.c sdk/libpxe/bsdsock.c \
-               sdk/libpxe/gfx.c sdk/libpxe/str.c \
+               sdk/libpxe/gfx.c sdk/libpxe/gfx_ttf.c sdk/libpxe/str.c \
+               include/font_ttf_engine.h include/font_gamma_lut.h \
+               third_party/freetype/neko/ftsystem_neko.c \
+               third_party/freetype/neko/ft_setjmp_x64.asm \
                sdk/libc/build.sh sdk/libc/pxe/*.c sdk/libc/pxe/*.h \
                sdk/libcxx/build.sh sdk/libcxx/include/__config_site \
                sdk/libcxx/pxe/*.cpp \
@@ -202,7 +216,7 @@ GAME_PXE_TARGETS = $(patsubst %,$(GAMES_OUT_DIR)/%.pxe,$(GAME_PXE_NAMES))
 
 # Object Files
 ASM_OBJS = $(ASM_SRCS:.asm=.o)
-C_OBJS   = $(C_SRCS:.c=.o) $(UACPI_SRCS:.c=.o)
+C_OBJS   = $(C_SRCS:.c=.o) $(UACPI_SRCS:.c=.o) $(FREETYPE_SRCS:.c=.o)
 USER_EMBED_OBJ = bin/userland/init_elf.o
 OBJS     = $(ASM_OBJS) $(C_OBJS) $(USER_EMBED_OBJ)
 
@@ -298,6 +312,17 @@ version:
 drivers/audio/mp3_dec.o: drivers/audio/mp3_dec.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse -msse2 -fno-tree-vectorize -mstackrealign -c -o $@ $<
+
+third_party/freetype/%.o: third_party/freetype/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DFT2_BUILD_LIBRARY -DNEKO_FT_KERNEL \
+		-Ithird_party/freetype/neko -Ithird_party/freetype/include \
+		-Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-unused-variable \
+		-c -o $@ $<
+
+wm/font_ttf.o: wm/font_ttf.c include/font.h include/font_ttf_engine.h include/font_gamma_lut.h include/neko_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Ithird_party/freetype/neko -Ithird_party/freetype/include -c -o $@ $<
 
 %.o: %.c
 	@mkdir -p $(dir $@)

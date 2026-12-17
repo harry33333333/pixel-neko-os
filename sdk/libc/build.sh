@@ -210,6 +210,25 @@ compile_c "$SDK/libpxe/runtime_r3.c" runtime_r3_posix.o \
     -Dcalloc=__pxe_rt_calloc -Drealloc=__pxe_rt_realloc
 compile_c "$SDK/libpxe/thread.c" thread_posix.o
 compile_c "$SDK/libpxe/gfx.c" gfx_posix.o
+
+FT_DIR="$SDK/../third_party/freetype"
+FT_FLAGS=(
+    -DFT2_BUILD_LIBRARY -DNEKO_FT_USER
+    -I"$FT_DIR/neko" -I"$FT_DIR/include"
+    -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-unused-variable
+)
+compile_c "$SDK/libpxe/gfx_ttf.c" gfx_ttf_posix.o -I"$FT_DIR/neko" -I"$FT_DIR/include"
+compile_c "$FT_DIR/src/base/ftbase.c" ft_base_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/base/ftinit.c" ft_init_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/base/ftbitmap.c" ft_bitmap_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/truetype/truetype.c" ft_truetype_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/sfnt/sfnt.c" ft_sfnt_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/smooth/smooth.c" ft_smooth_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/src/autofit/autofit.c" ft_autofit_posix.o "${FT_FLAGS[@]}"
+compile_c "$FT_DIR/neko/ftsystem_neko.c" ft_system_posix.o "${FT_FLAGS[@]}"
+NASM="${NASM:-nasm}"
+echo "[libc] NASM $FT_DIR/neko/ft_setjmp_x64.asm"
+"$NASM" -f elf64 -o "$OBJ/ft_setjmp_posix.o" "$FT_DIR/neko/ft_setjmp_x64.asm"
 # str.c also provides memcpy/snprintf/...; rename those so picolibc owns the
 # standard C names and only the utf8_* helpers are exported from this copy.
 compile_c "$SDK/libpxe/str.c" str_posix.o \
@@ -244,7 +263,7 @@ rm -f "$LIBDIR/libpxec.a" "$OBJ/libpxec_out.a"
 MRI="$OBJ/libpxec.mri"
 {
     echo "CREATE libpxec_out.a"
-    for o in pxe_posix.o compiler_rt.o pthread.o bsdsock.o runtime_r3_posix.o thread_posix.o gfx_posix.o str_posix.o; do
+    for o in pxe_posix.o compiler_rt.o pthread.o bsdsock.o runtime_r3_posix.o thread_posix.o gfx_posix.o gfx_ttf_posix.o ft_base_posix.o ft_init_posix.o ft_bitmap_posix.o ft_truetype_posix.o ft_sfnt_posix.o ft_smooth_posix.o ft_autofit_posix.o ft_system_posix.o ft_setjmp_posix.o str_posix.o; do
         echo "ADDMOD $o"
     done
     echo "ADDLIB picolibc_pxe.a"

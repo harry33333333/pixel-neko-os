@@ -2,6 +2,7 @@
 #include <pxe/mem.h>
 #include <pxe/str.h>
 #include <pxe/gui.h>
+#include <pxe/gfx.h>
 #include <pxe/fs.h>
 #include <pxe/audio.h>
 #include <pxe/ring0.h>
@@ -341,6 +342,43 @@ const void* __pxe_get_cjk_font_table(void) {
         return __pxe_r0_api->get_cjk_font();
     }
     return (const void*)0;
+}
+
+int pxe_ttf_available(void) {
+    if (__pxe_r0_api &&
+        __pxe_r0_api->struct_size >= sizeof(pxe_ring0_api_t) &&
+        __pxe_r0_api->get_ttf_shm) {
+        size_t sz = 0;
+        return (__pxe_r0_api->get_ttf_shm(&sz) != (const void*)0 && sz > 0) ? 1 : 0;
+    }
+    return 0;
+}
+
+void pxe_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
+                       const char* text, uint32_t rgb32_fg,
+                       int size_px, uint32_t flags) {
+    if (!surf || !text) return;
+    if (surf->format == PXE_CANVAS_RGB32 &&
+        __pxe_r0_api &&
+        __pxe_r0_api->struct_size >= sizeof(pxe_ring0_api_t) &&
+        __pxe_r0_api->draw_text_ttf &&
+        pxe_ttf_available()) {
+        __pxe_r0_api->draw_text_ttf(surf, x, y, text, rgb32_fg, size_px, flags);
+        return;
+    }
+    if (size_px > 0 && size_px <= 12) pxe_draw_text_small(surf, x, y, text, rgb32_fg);
+    else                              pxe_draw_text(surf, x, y, text, rgb32_fg);
+}
+
+int pxe_text_width_ttf(const char* text, int size_px, uint32_t flags) {
+    if (!text) return 0;
+    if (__pxe_r0_api &&
+        __pxe_r0_api->struct_size >= sizeof(pxe_ring0_api_t) &&
+        __pxe_r0_api->measure_text_ttf &&
+        pxe_ttf_available()) {
+        return __pxe_r0_api->measure_text_ttf(text, size_px, flags);
+    }
+    return (size_px > 0 && size_px <= 12) ? pxe_text_width_small(text) : pxe_text_width(text);
 }
 
 /* =========================================================================

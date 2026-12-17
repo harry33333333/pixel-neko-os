@@ -136,10 +136,24 @@ PXE_HEADERS := $(SDK_DIR)/include/pxe/abi.h \
                $(SDK_DIR)/include/pxe/sys.h \
                $(SDK_DIR)/include/pxe/thread.h
 
+FT_DIR := $(SDK_DIR)/../third_party/freetype
+
+PXE_FT_R3_OBJS := $(SDK_DIR)/lib/obj_r3/ft_base.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_init.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_bitmap.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_truetype.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_sfnt.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_smooth.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_autofit.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_system.o \
+                  $(SDK_DIR)/lib/obj_r3/ft_setjmp.o
+
 PXE_R3_OBJS := $(SDK_DIR)/lib/obj_r3/runtime_r3.o \
                $(SDK_DIR)/lib/obj_r3/thread.o \
                $(SDK_DIR)/lib/obj_r3/gfx.o \
-               $(SDK_DIR)/lib/obj_r3/str.o
+               $(SDK_DIR)/lib/obj_r3/gfx_ttf.o \
+               $(SDK_DIR)/lib/obj_r3/str.o \
+               $(PXE_FT_R3_OBJS)
 
 PXE_R0_OBJS := $(SDK_DIR)/lib/obj_r0/runtime_r0.o \
                $(SDK_DIR)/lib/obj_r0/gfx.o \
@@ -174,7 +188,7 @@ $(SDK_DIR)/lib/libpxec.a: $(SDK_DIR)/libc/build.sh \
                           $(wildcard $(SDK_DIR)/libc/pxe/*.c $(SDK_DIR)/libc/pxe/*.h) \
                           $(SDK_DIR)/libpxe/pthread.c $(SDK_DIR)/libpxe/bsdsock.c \
                           $(SDK_DIR)/libpxe/runtime_r3.c $(SDK_DIR)/libpxe/thread.c \
-                          $(SDK_DIR)/libpxe/gfx.c $(SDK_DIR)/libpxe/str.c \
+                          $(SDK_DIR)/libpxe/gfx.c $(SDK_DIR)/libpxe/gfx_ttf.c $(SDK_DIR)/libpxe/str.c \
                           $(SDK_DIR)/libc/picolibc/CMakeLists.txt
 	@mkdir -p $(SDK_DIR)/lib
 	CC="$(CC)" bash $(SDK_DIR)/libc/build.sh
@@ -211,6 +225,53 @@ $(SDK_DIR)/crt/crt0_r0.o: $(SDK_DIR)/crt/crt0_r0.asm
 	$(NASM) -f elf64 -o $@ $<
 
 $(SDK_DIR)/lib/obj_r3/runtime_r3.o: $(SDK_DIR)/../include/neko_abi.h
+
+PXE_FT_CFLAGS := $(PXE_R3_CFLAGS) -DFT2_BUILD_LIBRARY -DNEKO_FT_USER \
+                 -I$(FT_DIR)/neko -I$(FT_DIR)/include \
+                 -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function -Wno-unused-variable
+
+$(SDK_DIR)/lib/obj_r3/gfx_ttf.o: $(SDK_DIR)/libpxe/gfx_ttf.c $(PXE_HEADERS) \
+                                 $(SDK_DIR)/../include/font_ttf_engine.h \
+                                 $(SDK_DIR)/../include/font_gamma_lut.h \
+                                 $(SDK_DIR)/../include/neko_abi.h
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_R3_CFLAGS) -I$(FT_DIR)/neko -I$(FT_DIR)/include -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_base.o: $(FT_DIR)/src/base/ftbase.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_init.o: $(FT_DIR)/src/base/ftinit.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_bitmap.o: $(FT_DIR)/src/base/ftbitmap.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_truetype.o: $(FT_DIR)/src/truetype/truetype.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_sfnt.o: $(FT_DIR)/src/sfnt/sfnt.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_smooth.o: $(FT_DIR)/src/smooth/smooth.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_autofit.o: $(FT_DIR)/src/autofit/autofit.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_system.o: $(FT_DIR)/neko/ftsystem_neko.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_FT_CFLAGS) -c $< -o $@
+
+$(SDK_DIR)/lib/obj_r3/ft_setjmp.o: $(FT_DIR)/neko/ft_setjmp_x64.asm
+	@mkdir -p $(dir $@)
+	$(NASM) -f elf64 -o $@ $<
 
 $(SDK_DIR)/lib/obj_r3/%.o: $(SDK_DIR)/libpxe/%.c $(PXE_HEADERS)
 	@mkdir -p $(dir $@)

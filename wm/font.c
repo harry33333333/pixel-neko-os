@@ -443,6 +443,11 @@ static void font_draw_codepoint_small(unsigned char* vga, int x, int y, uint32_t
 void font_draw_text(unsigned char* vga, int x, int y, const char* text, unsigned char fg)
 {
     if (!text) return;
+    if (font_ttf_get_legacy_override() && font_ttf_is_ready() && screen_bpp > 8) {
+        uint32_t rgb32 = palette32[fg] & 0x00FFFFFFu;
+        font_draw_text_ttf(vga, x, y, text, rgb32, 14, FONT_FLAG_CLEARTYPE);
+        return;
+    }
     int cx = x;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);
@@ -469,6 +474,11 @@ static int line_has_non_ascii(const char* text)
 void font_draw_text_small(unsigned char* vga, int x, int y, const char* text, unsigned char fg)
 {
     if (!text) return;
+    if (font_ttf_get_legacy_override() && font_ttf_is_ready() && screen_bpp > 8) {
+        uint32_t rgb32 = palette32[fg] & 0x00FFFFFFu;
+        font_draw_text_ttf(vga, x, y, text, rgb32, 12, FONT_FLAG_CLEARTYPE);
+        return;
+    }
     int cx = x;
     int row_cjk = line_has_non_ascii(text);
     while (*text) {
@@ -494,6 +504,9 @@ void font_draw_text_small(unsigned char* vga, int x, int y, const char* text, un
 int font_text_width(const char* text)
 {
     if (!text) return 0;
+    if (font_ttf_get_legacy_override() && font_ttf_is_ready() && screen_bpp > 8) {
+        return font_measure_text_ttf(text, 14, FONT_FLAG_CLEARTYPE);
+    }
     int w = 0;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);
@@ -506,6 +519,9 @@ int font_text_width(const char* text)
 int font_text_width_small(const char* text)
 {
     if (!text) return 0;
+    if (font_ttf_get_legacy_override() && font_ttf_is_ready() && screen_bpp > 8) {
+        return font_measure_text_ttf(text, 12, FONT_FLAG_CLEARTYPE);
+    }
     int w = 0;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);

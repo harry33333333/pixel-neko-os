@@ -112,6 +112,9 @@
 /* Phase A1: set the current thread's FS/TLS base */
 #define NEKO_SYSCALL_SET_FS_BASE    101
 
+/* Phase 1 (Aero/TrueType): map shared read-only system TTF pool into Ring 3 */
+#define NEKO_SYSCALL_FONT_GET_SHM   102
+
 /* Window state ABI (Phase 1) */
 #define NEKO_SYSCALL_WIN_SET_STATE  28
 
@@ -377,6 +380,32 @@ typedef struct {
 #define NEKO_SHM_STRIDE            0x0000000004000000ULL /* 64 MB stride per mapped surface */
 #define NEKO_CJK_FONT_R3_VA        0x00006F0000000000ULL /* Shared read-only CJK bitmap font */
 #define NEKO_CJK_FONT_MAX_BYTES    (2U * 1024U * 1024U)
+#define NEKO_TTF_FONT_R3_VA        0x00006F1000000000ULL /* Shared read-only TrueType font pool */
+#define NEKO_TTF_FONT_MAX_BYTES    (8U * 1024U * 1024U)
+
+#define NEKO_TTF_SHM_MAGIC         0x54544653u /* "TTFS" */
+#define NEKO_TTF_SHM_VERSION       1u
+#define NEKO_TTF_MAX_FACES         4u
+
+#define NEKO_TTF_FACE_SANS_REG     0u
+#define NEKO_TTF_FACE_SANS_BOLD    1u
+#define NEKO_TTF_FACE_MONO_REG     2u
+#define NEKO_TTF_FACE_CJK_REG      3u
+
+typedef struct {
+    uint32_t offset;
+    uint32_t size;
+    uint32_t flags;
+    uint32_t reserved;
+} neko_ttf_face_entry_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t total_size;
+    uint32_t face_count;
+    neko_ttf_face_entry_t faces[NEKO_TTF_MAX_FACES];
+} neko_ttf_shm_header_t;
 #define NEKO_TEST_QUEUE_ID         1ULL
 #define NEKO_TEST_RESPONSE_QUEUE_ID 2ULL
 #define NEKO_TEST_SHM_ID           1ULL

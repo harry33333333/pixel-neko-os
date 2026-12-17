@@ -654,6 +654,23 @@ const void* __pxe_get_cjk_font_table(void) {
     return (const void*)(uintptr_t)NEKO_CJK_FONT_R3_VA;
 }
 
+const void* __pxe_get_ttf_shm(size_t* out_size) {
+    static const void* s_cached_ptr = (const void*)0;
+    static size_t      s_cached_size = 0;
+    static int         s_probed = 0;
+    if (!s_probed) {
+        uint64_t sz = 0;
+        long rc = _pxe_syscall1(NEKO_SYSCALL_FONT_GET_SHM, (long)&sz);
+        if (rc > 0 && sz > 0) {
+            s_cached_ptr = (const void*)(uintptr_t)rc;
+            s_cached_size = (size_t)sz;
+        }
+        s_probed = 1;
+    }
+    if (out_size) *out_size = s_cached_size;
+    return s_cached_ptr;
+}
+
 /* =========================================================================
  * Filesystem (<pxe/fs.h>)
  * ========================================================================= */

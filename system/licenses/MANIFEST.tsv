@@ -28,3 +28,4 @@ Noto Sans	NotoSans-OFL.txt	OFL-1.1	https://github.com/googlefonts/noto-fonts	Reg
 Noto Sans Mono	NotoSansMono-OFL.txt	OFL-1.1	https://github.com/googlefonts/noto-fonts	Regular 2.007	Monospace fallback font.
 web-platform-tests	wpt-LICENSE.md	BSD-3-Clause	https://github.com/web-platform-tests/wpt	pinned per tests/browser/wpt_manifest.txt	Test-only. Not shipped in the ISO; license included for audit.
 fontTools	fontTools-LICENSE.txt	MIT	https://github.com/fonttools/fonttools	4.x (host build tool)	Used by scripts/subset_fonts.py on the build host only; not shipped.
+FreeType 2	freetype-FTL.txt	FTL	https://github.com/freetype/freetype	VER-2-13-3 (42608f7)	Trimmed pure-integer TrueType/SFNT/Smooth/Autofit core vendored at third_party/freetype/ under the FreeType License (FTL) only.
