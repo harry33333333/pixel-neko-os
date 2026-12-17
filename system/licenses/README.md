@@ -13,7 +13,7 @@
   唯一的上游双许可例外是 Mbed TLS：上游文件头为
   `Apache-2.0 OR GPL-2.0-or-later`，本项目明确仅按 Apache-2.0 使用；
   `apps/browser/third_party/mbedtls/LICENSE` 只保留 Apache-2.0 全文，
-  并已在 `THIRD_PARTY_LICENSES.md` 中记录。
+  并已在 `docs/THIRD_PARTY_LICENSES.md` 中记录。
 - 许可证文件名不做裁剪，保留上游原始版权声明与全文。
   `system/licenses` 下的文件由 `scripts/license_scan.py` 与
   `MANIFEST.tsv` 逐项核对。
@@ -41,18 +41,18 @@
 - `plutovg-FTL.TXT`：plutovg 上游 `source/` 中可选的 FreeType 派生字体
   光栅文件（`plutovg-ft-*.c/.h`）使用 FreeType License（FTL）。FTL 是
   宽松、非 copyleft 许可；维护者已批准将其作为计划中“不引入 FreeType”
-  规则的明确例外保留，并在 `THIRD_PARTY_LICENSES.md` 的 plutovg 行登记。
+  规则的明确例外保留，并在 `docs/THIRD_PARTY_LICENSES.md` 的 plutovg 行登记。
 - `wpt-LICENSE.md`、`fontTools-LICENSE.txt`：仅用于 CI 测试与宿主构建，
   不进入目标系统镜像，为审计完整性一并收录。
 - 既有系统组件的许可证（OpenH264、miniaac 等）继续由
-  `THIRD_PARTY_LICENSES.md` 登记，并分别以 `H264LIC.TXT`、`MAACLIC.TXT`
+  `docs/THIRD_PARTY_LICENSES.md` 登记，并分别以 `H264LIC.TXT`、`MAACLIC.TXT`
   打包在 `system/` 根目录；本目录聚焦 26A410a 新增的浏览器/SDK/字体组件。
 
 ## 维护
 
 1. 新增组件时，把上游许可证文件复制为本目录下的独立文件；
 2. 在 `MANIFEST.tsv` 追加一行（6 个制表符分隔字段）；
-3. 更新 `THIRD_PARTY_LICENSES.md` 对应表格行；
+3. 更新 `docs/THIRD_PARTY_LICENSES.md` 对应表格行；
 4. 运行 `python scripts/license_scan.py` 确认没有违禁许可证且清单一致。
 
 `scripts/license_scan.py` 的 ALLOWLIST 仅包含本目录与 picolibc 中

@@ -28,7 +28,7 @@ per tab. The former self-written v2 engine was removed when v3 shipped.
 | `renderer/` | Lexbor DOM + litehtml layout/paint mirror, font/image/SVG/WOFF2 services, per-tab renderer thread and JS bridge. |
 | `net/` | HTTP/2 + TLS libcurl transport, CookieJar, HTTP cache, CORS/HSTS/referrer policy, localStorage, downloads. |
 | `js/` | QuickJS-NG 0.18 realm, NIDL-generated DOM/Web IDL bindings, fetch/XHR, observers, modules, event loop, runtime shims. |
-| `third_party/` | Vendored libraries with licenses recorded in `THIRD_PARTY_LICENSES.md` and `system/licenses/`. |
+| `third_party/` | Vendored libraries with licenses recorded in `docs/THIRD_PARTY_LICENSES.md` and `system/licenses/`. |
 
 ## Threading model
 

@@ -7,8 +7,8 @@ Lexbor	Lexbor.txt	Apache-2.0	https://github.com/lexbor/lexbor	v2.7.0 (de30a79)	D
 Lexbor	Lexbor-NOTICE.txt	Apache-2.0	https://github.com/lexbor/lexbor	v2.7.0 (de30a79)	Upstream NOTICE file.
 QuickJS-NG	QuickJS-NG.txt	MIT	https://github.com/quickjs-ng/quickjs	v0.18.0 (d7215b0)	JavaScript engine.
 litehtml	litehtml.txt	BSD-3-Clause	https://github.com/litehtml/litehtml	827f3b0799907ff2fbcf96b853a091e18e938313	Style/layout engine; local PXE/picolibc portability patches in src/.
-plutovg	plutovg.txt	MIT	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	2D vector renderer. Vendored source tree also carries FreeType-derived optional files under FTL; see THIRD_PARTY_LICENSES.md.
-plutovg	plutovg-FTL.TXT	FTL	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	FreeType License for the optional FreeType-derived files source/plutovg-ft-*.{c,h} and source/FTL.TXT. Permissive, non-copyleft exception approved by the lead on 2026-12-15; MIT remains the main plutovg license. See THIRD_PARTY_LICENSES.md.
+plutovg	plutovg.txt	MIT	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	2D vector renderer. Vendored source tree also carries FreeType-derived optional files under FTL; see docs/THIRD_PARTY_LICENSES.md.
+plutovg	plutovg-FTL.TXT	FTL	https://github.com/sammycage/plutovg	v1.3.3 (bbd91f0)	FreeType License for the optional FreeType-derived files source/plutovg-ft-*.{c,h} and source/FTL.TXT. Permissive, non-copyleft exception approved by the lead on 2026-12-15; MIT remains the main plutovg license. See docs/THIRD_PARTY_LICENSES.md.
 plutosvg	plutosvg.txt	MIT	https://github.com/sammycage/plutosvg	v0.0.8 (fd8a080)	SVG parser/renderer on top of plutovg.
 libwebp	libwebp.txt	BSD-3-Clause	https://github.com/webmproject/libwebp	v1.5.0 (a4d7a71)	Decoder subset (src/ only) for WebP images.
 libwebp	libwebp-PATENTS.txt	BSD-3-Clause	https://github.com/webmproject/libwebp	v1.5.0 (a4d7a71)	Additional patent grant referenced by libwebp COPYING; kept alongside the BSD-3-Clause license.

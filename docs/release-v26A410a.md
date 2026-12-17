@@ -125,7 +125,7 @@ Lexbor + litehtml + QuickJS-NG + libcurl/nghttp2 + Mbed TLS 的现代组件架�
   子集化、`--check` 离线校验字体名称/覆盖/哈希）、`scripts/license_scan.py`
   （扫描 `apps/*/third_party`、`sdk/libc`、`sdk/libcxx`、`drivers/acpi/uacpi`、
   `apps/cpuz/libcpuid`、`system/licenses`、`system/fonts`，拒绝
-  GPL/LGPL/AGPL/MPL/SSPL/CC-BY-SA/EUPL，并核对 `THIRD_PARTY_LICENSES.md` 与
+  GPL/LGPL/AGPL/MPL/SSPL/CC-BY-SA/EUPL，并核对 `docs/THIRD_PARTY_LICENSES.md` 与
   `system/licenses/MANIFEST.tsv`）、`scripts/wpt_run.py` +
   `tests/browser/wpt_manifest.txt` + `tests/browser/wpt_baseline.json`。
 - WPT 子集固定为 commit `494eb53`：稀疏检出后筛出 830 个纯 testharness 用例，
@@ -140,7 +140,7 @@ Lexbor + litehtml + QuickJS-NG + libcurl/nghttp2 + Mbed TLS 的现代组件架�
 
 - 版本号更新为 **v26A410a**（`scripts/build_number.txt` 410、
   `include/version.h` 26A410a），Neko Browse 版本 3.0.0。
-- `THIRD_PARTY_LICENSES.md` 新增 §1.5，登记 26A410a 的浏览器第三方组件、
+- `docs/THIRD_PARTY_LICENSES.md` 新增 §1.5，登记 26A410a 的浏览器第三方组件、
   SDK 运行时与字体（上游地址、固定 commit/tag、保留文件、许可证类型、裁剪
   说明）；新增 `system/licenses/`（`MANIFEST.tsv` 逐项登记许可证文本，含
   Mbed TLS、Brotli、miniz、stb、Lexbor、QuickJS-NG、litehtml、plutovg/

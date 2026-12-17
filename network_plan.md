@@ -1,7 +1,7 @@
 # Pixel Neko OS 网络、无线驱动、控制面板、窗口全屏化与现代化浏览器开发计划
 
 > **文档状态**：架构设计与分阶段实施计划（基于当前仓库 `Build 355f` 代码实测审计）  
-> **硬性协议约束**：全项目严禁引入任何 GPL / LGPL 协议代码或驱动源码；所有新增第三方库及规范参考严格限定在 **MIT、BSD-2/3-Clause、ISC、Apache-2.0、zlib、0BSD、CC0 / Public Domain** 等宽松非 GPL 协议范围内，并同步维护 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。
+> **硬性协议约束**：全项目严禁引入任何 GPL / LGPL 协议代码或驱动源码；所有新增第三方库及规范参考严格限定在 **MIT、BSD-2/3-Clause、ISC、Apache-2.0、zlib、0BSD、CC0 / Public Domain** 等宽松非 GPL 协议范围内，并同步维护 [`docs/THIRD_PARTY_LICENSES.md`](docs/THIRD_PARTY_LICENSES.md)。
 
 ---
 
@@ -73,7 +73,7 @@ flowchart TD
 
 ### 2.2 第三方组件与许可证合规清单（零 GPL / LGPL）
 
-所有新增依赖均在引入时同步登记到 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)：
+所有新增依赖均在引入时同步登记到 [`docs/THIRD_PARTY_LICENSES.md`](docs/THIRD_PARTY_LICENSES.md)：
 
 | 组件 / 参考来源 | 用途 | 许可证 | 集成方式与理由 |
 | :--- | :--- | :--- | :--- |
@@ -84,7 +84,7 @@ flowchart TD
 | **stb_truetype** | TrueType 矢量字体光栅化（多字号/字重排版） | **MIT / Unlicense** | 单头文件纯 C，搭配字形图集缓存与 SIL OFL 1.1 轻量字体（回退至 `FONT_CJK.FNT`）。 |
 | **miniz** / **Brotli (dec)** | HTTP `Content-Encoding: gzip, deflate, br` 解压 | **MIT** | 纯 C 实现，无外部依赖，覆盖现代网站绝大多数压缩编码。 |
 | **stb_image** + **nanosvg**（或复用 `viewer.c`） | 补齐 GIF/WebP/SVG 网页图片解码（PNG/JPEG/BMP 优先复用仓库现有代码） | **MIT / zlib** | 轻量单头文件，必要时可选引入 **libwebp**（**BSD-3-Clause**）支持现代 WebP 图片。 |
-| **OpenBSD / FreeBSD `urtw(4)`** | Realtek RTL8187L + RTL8225/z2 寄存器与射频校准**规范参考** | **ISC / BSD-2-Clause** | 严格参照现有 `THIRD_PARTY_LICENSES.md` 第 1.2 节方式，仅作硬件寄存器与时序参考，独立编写 freestanding C11 驱动，绝不接触 Linux `rtl8187`（GPLv2）。 |
+| **OpenBSD / FreeBSD `urtw(4)`** | Realtek RTL8187L + RTL8225/z2 寄存器与射频校准**规范参考** | **ISC / BSD-2-Clause** | 严格参照现有 `docs/THIRD_PARTY_LICENSES.md` 第 1.2 节方式，仅作硬件寄存器与时序参考，独立编写 freestanding C11 驱动，绝不接触 Linux `rtl8187`（GPLv2）。 |
 
 ---
 
@@ -324,7 +324,7 @@ flowchart TD
 | `apps/browser/*` | Phase 1, 5, 6 | 修复 `PXE_WIN_RESIZABLE`；升级为多标签、HTTPS、HTML5/CSS3、图文、下载管理与轻量 JS 浏览器。 |
 | `apps/vplayer/vplayer.c`, `apps/viewer/viewer.c` | Phase 1 | 适配 `F11` 全屏与自动隐藏控制栏。 |
 | `Makefile`, `scripts/make_iso.sh` | Phase 0–6 | 纳入新增内核源码、打包 `system/CAROOTS.PEM` 与浏览器字体资源。 |
-| `THIRD_PARTY_LICENSES.md` | Phase 2–6 | 同步登记 Mbed TLS、CCADB、Lexbor、QuickJS-NG、stb、miniz、Brotli 及 OpenBSD/FreeBSD `urtw(4)` 参考声明。 |
+| `docs/THIRD_PARTY_LICENSES.md` | Phase 2–6 | 同步登记 Mbed TLS、CCADB、Lexbor、QuickJS-NG、stb、miniz、Brotli 及 OpenBSD/FreeBSD `urtw(4)` 参考声明。 |
 
 ### 4.2 新增文件清单
 - **内核基础与网络**：
@@ -355,7 +355,7 @@ flowchart TD
 | **Phase 2** | QEMU (`-netdev user` + 双网卡 `e1000`+`rtl8139`) | 1. 多 Socket 并发压测：同时打开 8 个 TCP 连接并发拉取 10 MiB 数据流，SHA-256 校验 100% 一致，无死锁/内存泄漏，UI 拖动保持流畅。<br>2. 静态 IPv4 + 备 DNS 测试：停用主 DNS 后自动切换备 DNS 解析成功。<br>3. 进程强杀测试：传输中 `kill` 进程，内核自动回收所有关联 Socket。 |
 | **Phase 3** | QEMU USB 模拟回归 + **真机/USB 透传 RTL8187L 实测** | 1. USB 枚举识别 RTL8187L 并注册 `wlan0`，热拔出后自动注销 `wlan0` 不 panic，重新插入可重新注册。<br>2. 扫描周边 2.4 GHz 路由器列表，正确显示 SSID、信号强度与 WPA2 加密类型。<br>3. 连接现代路由器（2.4 GHz WPA2-PSK AES 及 WPA2/WPA3 混合模式）：完成 4-Way Handshake、获取 DHCP IP、连续 `ping` 1000 包丢包率 < 1%、连续下载 20 MiB 文件不断流。 |
 | **Phase 4** | QEMU + 本地安装磁盘镜像（`mode=local`） | 1. 控制面板切换有线/无线、修改静态 IP/主备 DNS、配置 HTTP 与 SOCKS5 代理，保存后重启系统，验证 `<sysdrive>:\system\net.ini` 自动加载并立即生效。<br>2. 控制面板扫描并输入中文/英文 SSID 密码连接 Wi-Fi，重启后自动重连；点击“忘记网络”后不再自动连接。<br>3. Live 模式下修改即时生效且 UI 明确提示“只读介质未持久化”。 |
-| **Phase 5 & 6** | QEMU 联网 + 真机 Wi-Fi | 1. **现代 HTTPS 站点矩阵**：直接访问 `https://example.com`、`https://github.com`（首页/仓库页）、`https://zh.wikipedia.org`、`https://news.ycombinator.com`、`https://httpbin.org`（GET/POST/gzip/br/Cookie/重定向），页面排版、中英文字体、PNG/JPEG/SVG/WebP 图片、链接点击与表单输入正常。<br>2. **代理验证**：配置宿主 HTTP 代理与 SOCKS5 代理，浏览器全部 HTTPS 流量经代理成功访问。<br>3. **下载验证**：下载 10+ MiB 二进制文件至 `C:\Downloads\`，进度条平滑更新，下载完成后校验 MD5/SHA-256 与源文件完全一致，且支持取消下载不残留损坏状态。<br>4. **协议合规审查**：自动化扫描 `third_party/` 与 `THIRD_PARTY_LICENSES.md`，确认 **0 个 GPL/LGPL 文件**。 |
+| **Phase 5 & 6** | QEMU 联网 + 真机 Wi-Fi | 1. **现代 HTTPS 站点矩阵**：直接访问 `https://example.com`、`https://github.com`（首页/仓库页）、`https://zh.wikipedia.org`、`https://news.ycombinator.com`、`https://httpbin.org`（GET/POST/gzip/br/Cookie/重定向），页面排版、中英文字体、PNG/JPEG/SVG/WebP 图片、链接点击与表单输入正常。<br>2. **代理验证**：配置宿主 HTTP 代理与 SOCKS5 代理，浏览器全部 HTTPS 流量经代理成功访问。<br>3. **下载验证**：下载 10+ MiB 二进制文件至 `C:\Downloads\`，进度条平滑更新，下载完成后校验 MD5/SHA-256 与源文件完全一致，且支持取消下载不残留损坏状态。<br>4. **协议合规审查**：自动化扫描 `third_party/` 与 `docs/THIRD_PARTY_LICENSES.md`，确认 **0 个 GPL/LGPL 文件**。 |
 
 ---
 
@@ -372,4 +372,4 @@ flowchart TD
    - *缓解*：为每个标签页设置资源上限（图片解码缓存 LRU 上限、JS 堆上限与单次执行超时熔断）、独立网络/解码线程避免阻塞 UI、使用 Arena/Slab 分配器降低碎片。
 4. **许可证传染风险**：
    - *风险*：部分开源库为双许可（如 Mbed TLS 的 Apache-2.0/GPL-2.0）或包含可选 GPL 测试脚本/子模块。
-   - *缓解*：引入第三方库时仅保留核心源码目录，剔除多余测试与构建脚本，在 `THIRD_PARTY_LICENSES.md` 中明确记录上游 Commit、所选许可证（如 Apache-2.0）与裁剪清单，并在 CI/构建前增加许可证关键字检查。
+   - *缓解*：引入第三方库时仅保留核心源码目录，剔除多余测试与构建脚本，在 `docs/THIRD_PARTY_LICENSES.md` 中明确记录上游 Commit、所选许可证（如 Apache-2.0）与裁剪清单，并在 CI/构建前增加许可证关键字检查。

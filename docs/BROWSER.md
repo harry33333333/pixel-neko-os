@@ -120,7 +120,7 @@ python3 scripts/subset_fonts.py --check --strict-hash
 
 ## 许可
 
-第三方组件及许可证见仓库根 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)
+第三方组件及许可证见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
 和 `system/licenses/`；所需许可证文本随 ISO 一起分发。所有新增组件均为
 MIT/BSD/ISC/Apache-2.0（含 LLVM exception）/zlib/0BSD 等宽松许可；字体为
 SIL OFL 1.1（沿用仓库先例）；plutovg 中 4 个 FreeType 派生文件按已批准的

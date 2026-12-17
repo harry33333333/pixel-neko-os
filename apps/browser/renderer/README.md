@@ -109,4 +109,4 @@ Known limitations / gaps:
 
 ## Licenses
 
-Third-party licenses are registered in the repository-level `THIRD_PARTY_LICENSES.md` (plutovg's FreeType-derived rasterizer files under FTL are listed explicitly, per lead's decision). No GPL/LGPL/MPL code was added by this layer.
+Third-party licenses are registered in `docs/THIRD_PARTY_LICENSES.md` (plutovg's FreeType-derived rasterizer files under FTL are listed explicitly, per lead's decision). No GPL/LGPL/MPL code was added by this layer.

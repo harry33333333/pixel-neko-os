@@ -117,8 +117,8 @@ cp boot/limine/BOOTX64.EFI iso_root/payload/EFI/BOOT/BOOTX64.EFI
 cp boot/limine-installed.conf iso_root/payload/system/limine-installed.conf
 cp LICENSE iso_root/system/LICENSE.TXT
 cp LICENSE iso_root/payload/system/LICENSE.TXT
-cp THIRD_PARTY_LICENSES.md iso_root/system/THIRDPARTY.TXT
-cp THIRD_PARTY_LICENSES.md iso_root/payload/system/THIRDPARTY.TXT
+cp docs/THIRD_PARTY_LICENSES.md iso_root/system/THIRDPARTY.TXT
+cp docs/THIRD_PARTY_LICENSES.md iso_root/payload/system/THIRDPARTY.TXT
 cp README.md iso_root/system/README.TXT
 cp README.md iso_root/payload/system/README.TXT
 for sysdir in iso_root/system iso_root/payload/system; do
