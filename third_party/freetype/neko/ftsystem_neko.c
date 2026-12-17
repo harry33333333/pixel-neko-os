@@ -290,3 +290,20 @@ FT_Done_Memory( FT_Memory  memory )
 {
     neko_ft_raw_free( memory );
 }
+
+/* No-op debug trace hooks (FT_DEBUG_LEVEL_TRACE is disabled) */
+FT_BASE_DEF( void )
+FT_Trace_Disable( void )
+{
+}
+
+FT_BASE_DEF( void )
+FT_Trace_Enable( void )
+{
+}
+
+FT_BASE_DEF( void )
+ft_debug_init( void )
+{
+}
+
