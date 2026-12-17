@@ -83,7 +83,7 @@ make -j"$(nproc)" iso
 ```
 
 浏览器使用 `PXE_RUNTIME=posix`、`PXE_ALLOC=mimalloc`、`PXE_RTTI=0`；
-`browser.pxe` 必须保持在 8 MiB PXE 镜像限制内，因此 C/C++ 代码使用
+为保持 ISO 镜像与运行期内存占用精简（PXE 单文件上限已扩大至 256 MiB 并支持 64 KiB 流式分段加载），C/C++ 代码使用
 `-Os -ffunction-sections -fdata-sections`（QuickJS 单独 `-Oz`），链接使用
 `--gc-sections --icf=safe`，运行时 JS shim 以 zlib 压缩后嵌入并在启动时用
 miniz 解压。

@@ -1,6 +1,6 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE v1.0 / `v26A355a`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE v1.0 / `v26A415b`）
 
-在当前 **`v26A355a`** 中，Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，通过统一的 `sdk/` 工具链与头文件构建，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询及特权系统管理。
+在当前 **`v26A415b`** 中，Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，通过统一的 `sdk/` 工具链与头文件构建，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询及特权系统管理。
 
 ---
 
@@ -11,7 +11,7 @@
 - **`*.pxe` 容器（`PXE\x01`）**：由 [sdk/tools/mkpxe.py](../sdk/tools/mkpxe.py) 将声明式清单（`*.pxi`）与位置无关 ELF64 可执行体（`PIE`）打包而成，结构定义见 [sdk/include/pxe/format.h](../sdk/include/pxe/format.h)：
   - **128 字节 `pxe_header_t`**：魔数 `0x01455850u`（`"PXE\x01"`）、`abi_version = 0x0100u`、`arch = 0x8664u`（x86_64）、`exec_ring`（`3` 或 `0`）、`subsystem`、`flags`、`stack_size`、`heap_init_size`、`def_win_w/h`、`min_win_w/h`、全文件 IEEE 802.3 CRC32 校验、`app_name` 与 `app_version`。
   - **384 字节 `pxe_resource_t`**：内嵌 `16x16` 8-bit 索引色图标（`255` 为透明）、窗口标题 `title`、作者 `author`、文件扩展名关联 `ext_assoc`（如 `"txt,log,md"`）。
-  - **4096 字节对齐的 ELF64 PIE 载荷**：单文件大小上限 `8 MB`（`PXE_MAX_FILE_BYTES`）。
+  - **4096 字节对齐的 ELF64 PIE 载荷**：单文件大小上限 **`256 MiB`**（`PXE_MAX_FILE_BYTES`，由 `mkpxe.py` 与内核同步校验）。内核通过 `vfs_stream_open` / `vfs_stream_seek` / `vfs_stream_read` 配合临时 `64 KiB`（16 页 PMM，加载完即释放）流式分段完成 CRC32 校验、`PT_LOAD` 分段装填与 `SHT_RELA` 批量重定位（按页分块拷贝），无需整文件 `kmalloc`；Ring 0 槽位仍保持 `16 MiB` 安全隔离上限。
 - **磁盘部署路径**：
   - 内置系统应用：`\APPS\*.pxe`（包含 `about`、`clock`、`calc`、`notepad`、`cpanel`、`player`、`vplayer`、`browser`、`viewer`、`files`、`sysinfo`、`cpuz`、`taskmgr`、`install`）
   - 默认游戏：`\GAME\*.pxe`（`puzzle`、`solitaire`、`gomoku`、`aerochess`、`2048`、`minesweeper`、`othello`）

@@ -487,51 +487,27 @@ static void enforce_minimum_ram_or_halt(void) {
     log_printf("[FATAL] Pixel Neko OS requires at least 256 MB RAM. Boot refused.\n");
 
     if (g_main_surface.framebuffer_virt && g_main_surface.width >= 320 && g_main_surface.height >= 200) {
-        uint32_t c_bg     = boot_framebuffer_make_color(24, 28, 36);
-        uint32_t c_box    = boot_framebuffer_make_color(224, 224, 224);
-        uint32_t c_hdr    = boot_framebuffer_make_color(168, 28, 28);
-        uint32_t c_white  = boot_framebuffer_make_color(255, 255, 255);
-        uint32_t c_black  = boot_framebuffer_make_color(0, 0, 0);
-        uint32_t c_dgray  = boot_framebuffer_make_color(80, 80, 80);
+        uint32_t bg = boot_framebuffer_make_color(0, 0, 128);
+        uint32_t fg = boot_framebuffer_make_color(255, 255, 255);
 
-        boot_framebuffer_fill_rect(0, 0, (int)g_main_surface.width, (int)g_main_surface.height, c_bg);
+        boot_framebuffer_fill_rect(0, 0, (int)g_main_surface.width, (int)g_main_surface.height, bg);
 
-        int box_w = 500;
-        int box_h = 176;
-        if (box_w > (int)g_main_surface.width - 24) box_w = (int)g_main_surface.width - 24;
-        int bx = ((int)g_main_surface.width - box_w) / 2;
-        int by = ((int)g_main_surface.height - box_h) / 2;
-
-        boot_framebuffer_fill_rect(bx, by, box_w, box_h, c_box);
-        boot_framebuffer_fill_rect(bx, by, box_w, 2, c_white);
-        boot_framebuffer_fill_rect(bx, by, 2, box_h, c_white);
-        boot_framebuffer_fill_rect(bx, by + box_h - 2, box_w, 2, c_black);
-        boot_framebuffer_fill_rect(bx + box_w - 2, by, 2, box_h, c_black);
-
-        boot_framebuffer_fill_rect(bx + 2, by + 2, box_w - 4, 28, c_hdr);
-        boot_framebuffer_draw_string(bx + 14, by + 9,
-                                     "BOOT REFUSED - INSUFFICIENT MEMORY", c_white, c_hdr);
-
-        boot_framebuffer_draw_string(bx + 16, by + 46,
-                                     "Pixel Neko OS requires at least 256 MB of RAM.",
-                                     c_black, c_box);
-
-        char line[96];
+        char msg[384];
         size_t pos = 0;
-        line[0] = '\0';
-        ram_append_str(line, sizeof(line), &pos, "Detected: ");
-        ram_append_u64(line, sizeof(line), &pos, inst_mb);
-        ram_append_str(line, sizeof(line), &pos, " MB installed (");
-        ram_append_u64(line, sizeof(line), &pos, usable_mb);
-        ram_append_str(line, sizeof(line), &pos, " MB usable)");
-        boot_framebuffer_draw_string(bx + 16, by + 74, line, c_black, c_box);
+        msg[0] = '\0';
+        ram_append_str(msg, sizeof(msg), &pos,
+                       "*** STOP: 0x0000007E (INSUFFICIENT_SYSTEM_MEMORY)\n\n"
+                       "Pixel Neko OS requires at least 256 MB of RAM to boot.\n"
+                       "Detected: ");
+        ram_append_u64(msg, sizeof(msg), &pos, inst_mb);
+        ram_append_str(msg, sizeof(msg), &pos, " MB installed (");
+        ram_append_u64(msg, sizeof(msg), &pos, usable_mb);
+        ram_append_str(msg, sizeof(msg), &pos,
+                       " MB usable).\n\n"
+                       "Minimum requirement: 256 MB RAM (Core 2 / DDR2+).\n"
+                       "The system has been halted to prevent damage to your computer.");
 
-        boot_framebuffer_draw_string(bx + 16, by + 106,
-                                     "Minimum requirement: 256 MB RAM (Core 2 / DDR2+).",
-                                     c_dgray, c_box);
-        boot_framebuffer_draw_string(bx + 16, by + 136,
-                                     "System halted. Please power off or upgrade RAM.",
-                                     c_hdr, c_box);
+        boot_framebuffer_draw_string(32, 32, msg, fg, bg);
         boot_framebuffer_flush();
     }
 
