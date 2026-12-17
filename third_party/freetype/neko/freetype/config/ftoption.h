@@ -78,6 +78,11 @@ FT_BEGIN_HEADER
 
 #define TT_CONFIG_OPTION_MAX_RUNNABLE_OPCODES  1000000L
 
+/* Required by internal/psaux.h included from ftobjs.c */
+#define T1_MAX_DICT_DEPTH             5
+#define T1_MAX_SUBRS_CALLS            16
+#define T1_MAX_CHARSTRINGS_OPERANDS   256
+
 /* Disable debug / trace (also guarantees zero (double) expressions in FT_TRACE) */
 #undef FT_DEBUG_LEVEL_ERROR
 #undef FT_DEBUG_LEVEL_TRACE
