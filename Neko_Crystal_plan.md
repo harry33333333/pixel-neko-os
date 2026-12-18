@@ -230,7 +230,7 @@ extern wm_theme_metrics_t g_theme;
 ### 4.3 图片壁纸（完整保留）
 
 - `wallpaper_set_image()` / `wallpaper_render()`、Fill / Fit / Stretch / Tile / Center 五种模式、BMP/PNG/JPEG 解码全部保留。
-- 默认壁纸 `system/wallpapers/neko_aurora.png`（1920×1200 PNG，生成规范见第八节），由 Neko Crystal / Neko Basic 内置主题引用；文件缺失或解码失败时回退为灰色纯色并记录日志。
+- 默认壁纸 `system/wallpapers/neko_aurora.png`（1920×1200 PNG，**已完成，可直接使用**，详见第八节），由 Neko Crystal / Neko Basic 内置主题引用；文件缺失或解码失败时回退为灰色纯色并记录日志。
 
 ### 4.4 Neko Basic 玻璃取样（Windows 8 语义）
 
@@ -620,20 +620,22 @@ VMware 虚拟机无论是否启用 3D 加速，PCI 设备号均为 `0x15AD:0x040
 
 ---
 
-## 八、默认壁纸 Neko Aurora 生成规范（执行阶段使用）
+## 八、默认壁纸 Neko Aurora（已完成，可直接使用）
 
-### 8.1 交付要求
+> **状态：已完成**。默认壁纸已生成并处理完毕，存放于 [`system/wallpapers/neko_aurora.png`](system/wallpapers/neko_aurora.png)，执行阶段**无需重新生成**，直接纳入 ISO 打包并在内置主题中引用即可。
 
-| 项 | 要求 |
+### 8.1 资产信息
+
+| 项 | 状态 / 规格 |
 | :--- | :--- |
-| 生成工具 | Gemini **Nano Banana 3**（image-generator 子代理） |
-| 数量 / 分辨率 | 单张，**1920×1200**（16:10）；若输出尺寸不同，按 16:10 生成后 Lanczos 缩放 / 居中裁剪到精确尺寸 |
-| 格式 | **PNG**，24-bit RGB，无 Alpha、无 EXIF，≤ 4 MiB（`oxipng` 无损优化） |
+| 当前状态 | **已完成，可直接使用**（无需再次生成） |
 | 路径 | `system/wallpapers/neko_aurora.png`，纳入 ISO 打包 |
+| 分辨率 | **1920×1200**（16:10），由 2560×1600 原图对称微量裁切（去顶部细边至 2400×1500）后 Lanczos 缩放至精确尺寸 |
+| 格式与体积 | **PNG**，24-bit RGB，无 Alpha、无 EXIF，约 **2.18 MiB**（满足 ≤ 4 MiB 要求） |
 | 色调 | **淡粉 + 淡蓝为主**，明亮柔和，保证深色顶栏/标题文字可读 |
 | 纹理区分 | 借鉴 Vista 极光的流动光带气质，**不复刻**其绿色/蓝绿色、深色背景与竖直光丝纹理 |
 
-### 8.2 主提示词（英文，直接提交）
+### 8.2 主提示词（存档参考）
 
 ```text
 A wide 16:10 desktop wallpaper, 1920x1200, abstract digital aurora artwork.
@@ -696,7 +698,7 @@ text, watermark, signature, frame, border, people, cat
 
 | 阶段 | 核心目标 | 关键文件 | 验收标准（QEMU + VMware SVGA 3D + 6600LE 实机） |
 | :--- | :--- | :--- | :--- |
-| **Phase 2**<br>署名清理 + 度量抽象 + 桌面背景 | 第九节署名清理；抽出 `wm_theme_metrics_t` 消除几何魔数；删除点阵图案、新增纯色；`PIXEL.pse` v3 骨架；生成并接入 Neko Aurora。 | `LICENSE`、`apps/about/about.c`、`kernel/splash.c`、`apps/cmd/cmd.c`、`include/wm_theme.h`、`wm/theme.c`、`wm/wm.c`、`wm/wallpaper.c`、`kernel/ui_settings.c`、`sdk/include/pxe/abi.h`、`system/wallpapers/neko_aurora.png` | 1. Classic 像素级还原现有界面（无壁纸为灰色纯色），交互无回归。<br>2. 旧应用调用 `pxe_desktop_set_pattern()` 不崩溃。<br>3. 全仓复核署名仅剩 Virtual_Desktop 与第三方声明。 |
+| **Phase 2**<br>署名清理 + 度量抽象 + 桌面背景 | 第九节署名清理；抽出 `wm_theme_metrics_t` 消除几何魔数；删除点阵图案、新增纯色；`PIXEL.pse` v3 骨架；直接接入已完成的 Neko Aurora 默认壁纸。 | `LICENSE`、`apps/about/about.c`、`kernel/splash.c`、`apps/cmd/cmd.c`、`include/wm_theme.h`、`wm/theme.c`、`wm/wm.c`、`wm/wallpaper.c`、`kernel/ui_settings.c`、`sdk/include/pxe/abi.h`、`system/wallpapers/neko_aurora.png` | 1. Classic 像素级还原现有界面（无壁纸为灰色纯色），交互无回归。<br>2. 旧应用调用 `pxe_desktop_set_pattern()` 不崩溃。<br>3. 全仓复核署名仅剩 Virtual_Desktop 与第三方声明。 |
 | **Phase 3**<br>Tier 1 — Neko Basic | 透明玻璃顶栏（24px）与标题栏（23px）、玻璃按钮重绘、Win8 式透明取样（§4.4）、离线模糊缓存、玻璃脏区传播与遮挡剔除修正、`libpxe` 现代控件。 | `wm/theme_neko.c`、`wm/theme_assets.c`、`wm/compositor_cpu.c`、`wm/wallpaper.c`、`wm/wm.c`、`sdk/libpxe/gfx.c` | 1. 默认进入 Neko Basic。<br>2. 标题栏在壁纸上方呈模糊着色，在其他窗口上方真实透出下层窗口（无模糊）。<br>3. 1280×1024 拖动 ≥ 60 FPS 无闪烁；下层窗口刷新时上层玻璃同步更新。 |
 | **Phase 4**<br>主题体系 + 个性化页 + 系统声音 | `.pth` 解析/序列化；`SYS_THEME_CTL` 预览/提交/还原与进程退出兜底；主题目录扫描与内置主题自恢复；个性化页全部交互（§5.6）；`pth=cpanel.pxe` 双击应用；旧配置迁移；`sys_sound.c` 开机音（进入桌面后）、关机/重启音（预载 PCM）、蜂鸣器/静音方案；`gen_system_sounds.py` 与两个 WAV。 | `sdk/libpxe/theme.c`、`sdk/include/pxe/abi.h`、`arch/x86_64/syscall.c`、`wm/theme.c`、`kernel/ui_settings.c`、`kernel/sys_sound.c`、`kernel/ui_power.c`、`kernel/splash.c`、`kernel/ui_compat.c`、`apps/cpanel/cpanel_theme.c`、`apps/cpanel/cpanel.c`、`apps/files/files.c`、`system/assoc.ini`、`system/themes/*.pth`、`system/sounds/*.wav`、`scripts/gen_system_sounds.py` | 1. 三个内置主题可切换并持久化；修改后另存为 `.pth` 出现在列表中。<br>2. 有未保存修改时关闭控制面板/切页/选其他主题均被拦截；选择放弃后外观完全还原；任务管理器强杀控制面板后外观自动还原。<br>3. Files 双击 `.pth` 立即应用。<br>4. 选择 Crystal 在 QEMU 上以 Basic 显示并弹出提示。<br>5. 开机进入桌面后播放 WAV；关机播放完 WAV 再断电；蜂鸣器方案保持原时机；无声卡时自动回退蜂鸣器。<br>6. v2 无壁纸旧配置升级后显示灰色纯色。 |
 | **Phase 5**<br>DDK DWM 接口 + NV43 / VMware SVGA 3D 基础管线 | `pdv_dwm_ops_t`；**NV43**：VRAM 表面分配器、`NV40_3D` 初始化、线性 NPOT 纹理、VBlank 翻页与 3D 自检；**VMware SVGA 3D**：严格区分 SVGA II / SVGA 3D 设备名与能力、实现 SVGA3D 离屏表面/脏矩形 DMA 上传/Fence 呈现与 3D 回读自检。 | `sdk/ddk/include/pdv/ddk.h`、`drivers/video/gfx_accel.c`、`drivers/pdv/nvg7x/nvg7x.c`、`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/vmwgfx/vmwgfx.c`、`drivers/pdv/vmwgfx/svga3d.inc` | 1. 6600LE 日志 `[NV43] 3D DWM self-test PASS`；VMware 启用 3D 时上报 `VMware SVGA 3D` 且 `[SVGA3D] self-test PASS`，关闭 3D 或 QEMU `-vga vmware` 时上报 `VMware SVGA II` 且自动走 Tier 1。<br>2. 两种 GPU 均能纯 GPU 纹理合成无撕裂渲染桌面与所有窗口。<br>3. 注入 3D 超时故障，均能无感降级至 Neko Basic 并弹出通知。 |
