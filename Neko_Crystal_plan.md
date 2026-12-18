@@ -10,7 +10,7 @@
 >    - **Tier 0 — Classic（现有经典主题）**：保留现有 Mac Platinum 经典外观与点阵字体，作为 8bpp、安全模式、安装器模式与回归对照的保底基线。
 > 2. 提供 **类 Windows 的统一主题与个性化体系**：内置三个主题，用户可自定义并另存为 `*.pth` 主题文件，主题目录自动扫描，双击 `.pth` 即可应用；系统声音（开机 / 关机）与主题绑定。
 > 3. 开关机提示音由蜂鸣器升级为 **WAV 系统音频**（默认），蜂鸣器与静音作为可选项。
-> 4. 项目署名与许可证清理：去除系统界面中的版权声明字样，作者署名仅保留 **Virtual_Desktop**（原 XNZM），全项目以 MIT 协议发布。
+> 4. 项目署名与许可证清理：去除系统界面中的版权声明字样，系统主界面作者署名仅保留 **Virtual_Desktop**（原 XNZM），全项目以 MIT 协议发布；同时在「关于本机」第二层新增独立的 **「鸣谢 / Credits」** 入口，收录内置游戏贡献者（`Tairitsu_tty`）与第三方开源致谢。
 >
 > **硬性协议约束**：全项目严禁引入任何 GPL / LGPL 代码；第三方库与硬件资料严格限定在 **FTL、MIT、BSD-2/3-Clause、ISC、Apache-2.0、zlib、CC0 / Public Domain**，并同步更新 [`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md)。默认壁纸与系统音效为项目自有资产，随项目以 MIT 协议发布。
 
@@ -18,7 +18,16 @@
 
 ## 〇、修订记录
 
-### 第 3 次修订（本次）
+### 第 4 次修订（本次）
+
+| # | 变更 | 说明 |
+| :--- | :--- | :--- |
+| 1 | **修复 `theme_name` UTF-8 溢出并锁定 ABI** | `pxe_theme_desc_t.theme_name` 由 `char[64]` 扩至 **`char[160]`**（容纳 48 个 3 字节 UTF-8 中文字符 + 终止符），UI/libpxe 校验限制为 `1–48 字符且 ≤ 159 UTF-8 字节`，并在 `scripts/test_kernel_abi.c` 中加入结构体大小与字段偏移断言；同步核实 `files.c` 直传 `argv[1]` 与 `fs/fat.c` 中文 LFN 读写无空格分词或编码问题。 |
+| 2 | **增加只读介质（LiveCD / ISO9660 / 安装器）守卫** | §5.2 内置主题自动恢复、§5.6 主题写盘操作与 §5.8 旧配置迁移生成 `.pth` 均先检测 `settings_get_boot_mode()` 与系统卷 `is_readonly`，只读介质下直接从内存/内置副本加载与运行，不触发写盘报错。 |
+| 3 | **加固关机音并发隔离、非标准 WAV 兼容与预览缓冲保护** | §6.4 进入 `sys_shutdown()` / `sys_reboot()` 立即置 `g_shutting_down = 1` 禁止切回用户态/WM 线程，仅允许硬件 IRQ 续填 DMA；关机音预载缓冲记录源格式或统一转换并按帧边界截断淡出，避免非 44.1 kHz / 单声道 / 8-bit WAV 变调倍速；`THEME_PREVIEW_SET` 不覆盖已提交的关机音常驻缓冲。 |
+| 4 | **「关于本机」新增第二层「鸣谢 / Credits」入口** | §九保持「关于本机」第一层仅显示 `Virtual_Desktop` 与 MIT 协议，底部新增独立按钮 **「鸣谢…」/ `Credits...`**，点击后在第二层展示系统作者、`Tairitsu_tty`（基于工具链开发的内置游戏）与第三方开源组件致谢。 |
+
+### 第 3 次修订
 
 | # | 变更 | 说明 |
 | :--- | :--- | :--- |
@@ -281,6 +290,7 @@ extern wm_theme_metrics_t g_theme;
 - 扫描规则：只解析扩展名为 `.pth` 且文件 ≤ 16 KiB 的文件，最多列出 64 个；解析失败的文件以"损坏的主题"灰色条目列出并提示原因，不会被应用。
 - 排序：内置主题固定在前（Neko Crystal、Neko Basic、Classic），其后为用户主题按名称排序。
 - 内置主题带 `builtin=1` 标记，控制面板中**只读**（不可覆盖、不可删除，只能"另存为"）；即使用户在磁盘上误删，系统在启动时从内置副本自动恢复这三个文件。
+- **只读介质守卫（LiveCD / ISO9660 / 安装器模式）**：恢复前必须检查 `settings_get_boot_mode()`（是否为 `SETTINGS_BOOT_LIVE` / `SETTINGS_BOOT_INSTALLER`）以及系统卷的 `drive->is_readonly`；在只读介质上**跳过写盘恢复**，直接从内核/libpxe 内置的主题描述符副本读取并列出这三个主题，不产生写盘报错日志。
 
 ### 5.3 `.pth` 文件格式（UTF-8 INI 文本）
 
@@ -344,9 +354,11 @@ typedef struct {
     char     wallpaper_path[256];
     char     startup_wav[256];
     char     shutdown_wav[256];
-    char     theme_name[64];
+    char     theme_name[160];        /* 容纳 48 个 UTF-8 中文字符 (≤144B) + NUL，保持 8B 对齐 */
 } pxe_theme_desc_t;
 ```
+
+- **ABI 布局锁定**：`theme_name` 扩充至 `char[160]` 以避免 48 个中文字符（UTF-8 最长 144 字节）被截断；在 `scripts/test_kernel_abi.c` 中补充 `sizeof(pxe_theme_desc_t)` 与各关键字段 `offsetof` 的检查（及 `_Static_assert`），确保内核态与用户态 ABI 严格一致。
 
 ### 5.5 内核主题会话（预览 / 提交 / 还原）
 
@@ -361,7 +373,7 @@ typedef struct {
 | `THEME_APPLY` | 一步到位"应用并提交"（用于双击 `.pth` 与列表中选择已保存主题） |
 
 - **进程退出兜底**：会话所有者进程退出（正常关闭、崩溃、被任务管理器结束）而未 COMMIT 时，内核在进程回收钩子中自动 `REVERT`。
-- **掉电 / 重启兜底**：预览值从不写盘，重启后天然回到最后提交的主题。
+- **掉电 / 重启兜底**：预览值从不写盘，重启后天然回到最后提交的主题；此外 `THEME_PREVIEW_SET` **不覆盖**已提交的关机音常驻 PCM 缓冲（控制面板内试听通过 `pxe_audio_play_file()` 独立完成），仅在启动加载与 `THEME_COMMIT` / `THEME_APPLY` 时重新预载关机音，防止预览未保存期间意外关机或断电时误播预览音。
 - 应用顺序：先算壁纸与模糊缓存（后台分块，期间保持旧画面），再一次性切换度量与层级并整屏重绘，避免闪烁；Crystal 不可用时按 §2.3 回退并通过返回码 `THEME_RC_CRYSTAL_UNAVAILABLE` 通知调用方弹窗。
 
 ### 5.6 控制面板"个性化"页（`apps/cpanel/cpanel_theme.c`）
@@ -394,7 +406,7 @@ typedef struct {
 1. **选择主题卡片**：若当前无未保存修改，立即 `THEME_APPLY` 并提交；若有未保存修改，先弹出 §5.6-5 的保存确认。
 2. **修改任意项**：首次修改时 `THEME_PREVIEW_BEGIN`，之后每次修改 `THEME_PREVIEW_SET` 实时预览；列表出现"未保存的主题 ●"条目并被选中。
 3. **保存主题**：仅当基于用户主题修改时可用，覆盖原 `.pth`（先写 `*.pth.tmp` 再重命名，原子替换）后 `THEME_COMMIT`；基于内置主题修改时该按钮禁用，提示"内置主题只读，请另存为"。
-4. **另存为**：输入主题名（1–48 字符，禁止 `\ / : * ? " < > |`；中文允许），文件名为 `<主题名>.pth`；重名时确认覆盖（内置主题名不可覆盖）；写入成功后 `THEME_COMMIT` 并在列表中选中新主题。
+4. **另存为**：输入主题名（1–48 字符且 ≤ 159 UTF-8 字节，禁止 `\ / : * ? " < > |`；中文允许），文件名为 `<主题名>.pth`；重名时确认覆盖（内置主题名不可覆盖）；写入成功后 `THEME_COMMIT` 并在列表中选中新主题。只读介质（LiveCD）下禁用「保存主题」「另存为」「删除主题」并提示系统盘为只读，仍支持在内存中实时切换内置主题。
 5. **未保存不得退出**：存在未保存修改时，以下操作均被拦截并弹出模态框：关闭控制面板窗口（拦截 `PXE_EV_CLOSE`）、切换到其他控制面板页、选择其他主题卡片。
 
    > **主题尚未保存**
@@ -413,6 +425,7 @@ typedef struct {
 ### 5.7 双击 `.pth` 应用
 
 - `system/assoc.ini` 新增 `pth=cpanel.pxe`；Files 双击 `.pth` 时启动 `cpanel.pxe <path>`。
+  - *代码实测确认*：`apps/files/files.c` 通过 `const char* argv[2] = { app_path, full }; pxe_spawn(app_path, 2, argv);` 直接以数组传递完整路径，不经 shell 按空格分词；且 `fs/fat.c`（`write_lfn_component()` / `decode_lfn_slot_chars()`）已完整支持 UTF-8 ↔ UTF-16LE 长文件名（LFN）读写，因此 `Neko Basic.pth`、`Neko Crystal.pth`、`我的主题 (升级迁移).pth` 等含空格与中文括号的路径可安全直传与读写。
 - `cpanel` 在 `argv[1]` 以 `.pth` 结尾时：解析 → 校验 → `THEME_APPLY` → 打开个性化页并在顶部提示"已应用主题「{name}」"。主题不在 `X:\system\themes\` 时，提示"是否同时复制到主题目录？[复制] [仅应用]"，以便下次出现在列表中。
 - 解析失败：弹窗显示错误行号与原因，系统外观不变。
 - Files 中 `.pth` 显示专用主题图标，右键菜单提供"应用主题"。
@@ -425,6 +438,8 @@ typedef struct {
 | v1/v2 配置，`wallpaper_active == 0` | 自动生成用户主题 `我的主题 (升级迁移).pth`：tier=basic、**灰色纯色背景 `#A8A8A8`**、其余取 Neko Basic 默认，设为当前主题 |
 | v1/v2 配置，`wallpaper_active == 1` | 同上生成迁移主题，背景沿用原壁纸路径与显示模式 |
 | 旧 `pattern` 字段 | 读取后丢弃 |
+
+> **只读介质守卫**：上述旧配置迁移（生成 `我的主题 (升级迁移).pth` 与写入 `PIXEL.pse` v3）仅在**可写已安装系统盘**上执行；若处于 LiveCD / ISO9660 或安装器模式（系统卷 `is_readonly == 1`），仅在内存中应用对应主题描述符，不尝试创建迁移 `.pth` 文件或写盘。
 
 ---
 
@@ -475,19 +490,23 @@ WAV 播放链路需要：① `audio_init()` 完成驱动探测与编解码器初
 
 ```
 sys_shutdown():
-  1. audio_stop()               停止正在播放的音乐/视频音轨
-  2. log_disk_flush(); fat_flush_all()   先落盘，保证数据安全
-  3. 按方案发声：
-     WAV   → 从内存预载缓冲播放 shutdown_wav，屏幕显示"正在关机…"
-             开中断等待 audio_is_playing()==0，超时上限 6 秒
+  1. g_shutting_down = 1        冻结调度器切回用户态/WM 线程，禁止新磁盘写入与外部抢占声卡
+  2. audio_stop()               停止正在播放的音乐/视频音轨
+  3. log_disk_flush(); fat_flush_all()   先落盘，保证数据安全
+  4. 按方案发声：
+     WAV   → 从内存预载缓冲按其记录格式启动播放 shutdown_wav，屏幕显示"正在关机…"
+             显式开中断（仅响应硬件 IRQ 供 APIC 定时器驱动 audio_service_dma_irq 续填 DMA），
+             循环轮询 audio_poll() / audio_is_playing()==0，超时上限 6 秒，结束后立即 cli
      蜂鸣器 → speaker_shutdown_chord()
      静音   → 跳过
-  4. acpi_shutdown()；失败则显示现有 "It is now safe to turn off your computer." 画面
+  5. acpi_shutdown()；失败则显示现有 "It is now safe to turn off your computer." 画面
 ```
 
-- **关机音内存预载**：桌面启动后由后台线程把 `shutdown_wav` 解码为 PCM 常驻内存（上限 1.5 MiB，约 8 秒 44.1 kHz 16-bit 立体声；超限则截断并淡出），关机时直接用 `audio_feed_raw_pcm()` 播放，**落盘后不再访问磁盘**，也避免存储驱动已静默时读文件失败。主题切换声音时重新预载。
-- 确认三个调用点（`wm/wm.c:3082`、`kernel/process/pxe.c:660/1430`、`kernel/process/scheduler.c:665`）进入 `sys_shutdown()` 时中断可开启；若某调用点处于关中断上下文，则在该路径显式 `sti` 后再等待播放结束。
-- `sys_reboot()` 同理改造。
+- **关机阶段并发隔离**：一旦进入 `sys_shutdown()` / `sys_reboot()` 立即置全局标志 `g_shutting_down = 1`，调度器时钟中断检测到该标志后**不再调度任何 Ring 3 进程或桌面/WM 线程**（也不允许再触发磁盘写操作或 `audio_play_file()` 覆盖关机音），`sti` 等待循环仅保留硬件中断（含 APIC 定时器调用 `audio_service_dma_irq()`）并主动轮询 `audio_poll()` / `audio_is_playing()`，播完或达到 6 秒硬超时后立即 `cli` 再断电/重启。
+- **关机音内存预载与非标准 WAV 兼容**：桌面启动后（以及 `THEME_COMMIT` / `THEME_APPLY` 切换声音时）由后台线程通过 `wav_dec` 把 `shutdown_wav` 解码为 PCM 常驻内存（上限 **1.5 MiB**，约 8.9 秒 44.1 kHz 16-bit 立体声；超限则按帧边界截断并做平滑线性淡出），关机时直接从内存喂给音频管线，**落盘后不再访问磁盘**，也避免存储驱动已静默时读文件失败。
+  - **格式兼容**：预载时同时记录或统一归一化源格式（处理 48 kHz / 44.1 kHz / 22.05 kHz、单声道/立体声、8/16/24/32-bit 整数或 32-bit 浮点 WAV）——将样本统一转为 16-bit 立体声 PCM 并保留实际采样率（非 44.1 kHz / 48 kHz 族或硬件不支持的采样率在预载阶段重采样至目标采样率），关机播放前通过 `audio_stream_open(rate, 2, 16, 0)` 匹配硬件速率再调用 `audio_feed_raw_pcm()`，避免用户自选非标准 WAV 出现变调或倍速。
+  - **预览隔离**：`THEME_PREVIEW_SET` 不覆盖已提交的关机音常驻缓冲，防止预览未保存时发生关机或掉电误播预览音。
+- 确认三个调用点（`wm/wm.c:3082`、`kernel/process/pxe.c:660/1430`、`kernel/process/scheduler.c:665`）进入 `sys_shutdown()` 时在置位 `g_shutting_down = 1` 后均可安全进入上述 `sti` 受控等待循环；`sys_reboot()` 同理改造。
 
 ### 6.5 系统音效资产（纯代码合成生成）
 
@@ -678,7 +697,7 @@ text, watermark, signature, frame, border, people, cat
 | 位置 | 现状 | 修改后 |
 | :--- | :--- | :--- |
 | `LICENSE` | `Copyright (c) 2026 harry33333333 / Pixel Neko OS Contributors` | `Copyright (c) 2026 Virtual_Desktop`（MIT 正文不变） |
-| `apps/about/about.c:58` | `(C) 2026 Tairitsu_tty / XNZM` | `Author: Virtual_Desktop` + 下一行 `Released under the MIT License`（中文界面：`作者：Virtual_Desktop` / `基于 MIT 许可证发布`） |
+| `apps/about/about.c` | 第 58 行：`(C) 2026 Tairitsu_tty / XNZM` | **第一层主界面**：`Author: Virtual_Desktop` + 下一行 `Released under the MIT License`（中文界面：`作者：Virtual_Desktop` / `基于 MIT 许可证发布`）；**不展示**游戏作者或第三方详情。<br>**第二层入口**：窗口底部左侧新增独立按钮 **「鸣谢…」**（英文：**`Credits...`**，与右侧「确定 / OK」并列；不使用"法律声明"字样），点击后切换/弹出二级页面展示贡献者与开源致谢（见下方说明）。 |
 | `kernel/splash.c:579` | `(C) 2026 Tairitsu_tty / XNZM` | `Virtual_Desktop · MIT License` |
 | `apps/cmd/cmd.c:1051-1052` | `(C) Pixel Neko OS Project.` | `MIT License · Virtual_Desktop.` |
 | `.pth` 内置主题 | — | `author=Virtual_Desktop` |
@@ -687,8 +706,13 @@ text, watermark, signature, frame, border, people, cat
 说明：
 
 - **`LICENSE` 中保留一行 `Copyright (c)`**：这一行是 MIT 许可证本身的组成部分（指明由谁授予许可），不是"版权所有、保留一切权利"的声明；删掉它反而会让许可证文本不完整。系统界面、启动画面、终端横幅中的版权字样全部去除，改为作者署名 + MIT 声明。
+- **「关于本机」第二层「鸣谢 / Credits」页面内容**：
+  - 入口位于「关于本机」底部左侧的 **「鸣谢…」/ `Credits...`** 按钮（不显示在第一层文字中，按钮文案不使用"法律声明"字样），点击后进入二级视图/子窗口（带「返回 / Back」或「关闭 / Close」按钮），分区列出：
+    1. **系统与工具链**：`Virtual_Desktop`（Pixel Neko OS 内核、桌面环境、SDK 与 PXE 工具链）。
+    2. **内置游戏贡献**：`Tairitsu_tty`（基于 Pixel Neko OS 工具链开发的内置游戏：`2048`、飞行棋 `aerochess`、五子棋 `gomoku`、扫雷 `minesweeper`、黑白棋 `othello`、纸牌接龙 `solitaire` 等）。
+    3. **第三方开源组件**：FreeType、picolibc、mimalloc、libcpuid、Limine 等（完整许可文本见 `docs/THIRD_PARTY_NOTICES.md`）。
 - **第三方版权声明必须保留**：libcpuid（`apps/cpuz/`，含 `cpuz.c` 中的致谢输出）、Limine、picolibc（`sdk/libc/`）、FreeType、mimalloc 等上游文件头与 `docs/THIRD_PARTY_NOTICES.md` 中的版权行由各自 MIT/BSD/FTL 许可证强制要求保留，不在清理范围内。
-- 执行时全仓搜索 `Tairitsu`、`XNZM`、`harry33333333`、`(C)`、`Copyright`、`版权` 复核，仅处理项目自有文件。
+- 执行时全仓搜索 `Tairitsu`、`XNZM`、`harry33333333`、`(C)`、`Copyright`、`版权` 复核：第一层系统界面、启动画面、终端横幅与许可证文件仅保留 `Virtual_Desktop` 与第三方必需声明；`Tairitsu_tty` 仅保留在「关于本机」第二层「鸣谢 / Credits」的内置游戏贡献条目中。
 
 ---
 
@@ -698,9 +722,9 @@ text, watermark, signature, frame, border, people, cat
 
 | 阶段 | 核心目标 | 关键文件 | 验收标准（QEMU + VMware SVGA 3D + 6600LE 实机） |
 | :--- | :--- | :--- | :--- |
-| **Phase 2**<br>署名清理 + 度量抽象 + 桌面背景 | 第九节署名清理；抽出 `wm_theme_metrics_t` 消除几何魔数；删除点阵图案、新增纯色；`PIXEL.pse` v3 骨架；直接接入已完成的 Neko Aurora 默认壁纸。 | `LICENSE`、`apps/about/about.c`、`kernel/splash.c`、`apps/cmd/cmd.c`、`include/wm_theme.h`、`wm/theme.c`、`wm/wm.c`、`wm/wallpaper.c`、`kernel/ui_settings.c`、`sdk/include/pxe/abi.h`、`system/wallpapers/neko_aurora.png` | 1. Classic 像素级还原现有界面（无壁纸为灰色纯色），交互无回归。<br>2. 旧应用调用 `pxe_desktop_set_pattern()` 不崩溃。<br>3. 全仓复核署名仅剩 Virtual_Desktop 与第三方声明。 |
+| **Phase 2**<br>署名清理 + 度量抽象 + 桌面背景 | 第九节署名清理与「关于本机」二级「鸣谢 / Credits」入口；抽出 `wm_theme_metrics_t` 消除几何魔数；删除点阵图案、新增纯色；`PIXEL.pse` v3 骨架；直接接入已完成的 Neko Aurora 默认壁纸。 | `LICENSE`、`apps/about/about.c`、`kernel/splash.c`、`apps/cmd/cmd.c`、`include/wm_theme.h`、`wm/theme.c`、`wm/wm.c`、`wm/wallpaper.c`、`kernel/ui_settings.c`、`sdk/include/pxe/abi.h`、`system/wallpapers/neko_aurora.png` | 1. Classic 像素级还原现有界面（无壁纸为灰色纯色），交互无回归。<br>2. 旧应用调用 `pxe_desktop_set_pattern()` 不崩溃。<br>3. 全仓复核第一层署名仅剩 Virtual_Desktop 与第三方声明；「关于本机」点击「鸣谢…」可查看 `Tairitsu_tty` 内置游戏贡献与开源致谢。 |
 | **Phase 3**<br>Tier 1 — Neko Basic | 透明玻璃顶栏（24px）与标题栏（23px）、玻璃按钮重绘、Win8 式透明取样（§4.4）、离线模糊缓存、玻璃脏区传播与遮挡剔除修正、`libpxe` 现代控件。 | `wm/theme_neko.c`、`wm/theme_assets.c`、`wm/compositor_cpu.c`、`wm/wallpaper.c`、`wm/wm.c`、`sdk/libpxe/gfx.c` | 1. 默认进入 Neko Basic。<br>2. 标题栏在壁纸上方呈模糊着色，在其他窗口上方真实透出下层窗口（无模糊）。<br>3. 1280×1024 拖动 ≥ 60 FPS 无闪烁；下层窗口刷新时上层玻璃同步更新。 |
-| **Phase 4**<br>主题体系 + 个性化页 + 系统声音 | `.pth` 解析/序列化；`SYS_THEME_CTL` 预览/提交/还原与进程退出兜底；主题目录扫描与内置主题自恢复；个性化页全部交互（§5.6）；`pth=cpanel.pxe` 双击应用；旧配置迁移；`sys_sound.c` 开机音（进入桌面后）、关机/重启音（预载 PCM）、蜂鸣器/静音方案；`gen_system_sounds.py` 与两个 WAV。 | `sdk/libpxe/theme.c`、`sdk/include/pxe/abi.h`、`arch/x86_64/syscall.c`、`wm/theme.c`、`kernel/ui_settings.c`、`kernel/sys_sound.c`、`kernel/ui_power.c`、`kernel/splash.c`、`kernel/ui_compat.c`、`apps/cpanel/cpanel_theme.c`、`apps/cpanel/cpanel.c`、`apps/files/files.c`、`system/assoc.ini`、`system/themes/*.pth`、`system/sounds/*.wav`、`scripts/gen_system_sounds.py` | 1. 三个内置主题可切换并持久化；修改后另存为 `.pth` 出现在列表中。<br>2. 有未保存修改时关闭控制面板/切页/选其他主题均被拦截；选择放弃后外观完全还原；任务管理器强杀控制面板后外观自动还原。<br>3. Files 双击 `.pth` 立即应用。<br>4. 选择 Crystal 在 QEMU 上以 Basic 显示并弹出提示。<br>5. 开机进入桌面后播放 WAV；关机播放完 WAV 再断电；蜂鸣器方案保持原时机；无声卡时自动回退蜂鸣器。<br>6. v2 无壁纸旧配置升级后显示灰色纯色。 |
+| **Phase 4**<br>主题体系 + 个性化页 + 系统声音 | `.pth` 解析/序列化；`SYS_THEME_CTL` 预览/提交/还原与进程退出兜底；`scripts/test_kernel_abi.c` 锁定 `pxe_theme_desc_t` 布局；主题目录扫描、内置主题自恢复与只读介质（LiveCD/ISO9660）守卫；个性化页全部交互（§5.6）；`pth=cpanel.pxe` 双击应用；旧配置迁移；`sys_sound.c` 开机音（进入桌面后）、关机/重启音（`g_shutting_down` 隔离 + 预载多格式兼容 PCM）、蜂鸣器/静音方案；`gen_system_sounds.py` 与两个 WAV。 | `sdk/libpxe/theme.c`、`sdk/include/pxe/abi.h`、`scripts/test_kernel_abi.c`、`arch/x86_64/syscall.c`、`wm/theme.c`、`kernel/ui_settings.c`、`kernel/sys_sound.c`、`kernel/ui_power.c`、`kernel/process/scheduler.c`、`kernel/splash.c`、`kernel/ui_compat.c`、`apps/cpanel/cpanel_theme.c`、`apps/cpanel/cpanel.c`、`apps/files/files.c`、`system/assoc.ini`、`system/themes/*.pth`、`system/sounds/*.wav`、`scripts/gen_system_sounds.py` | 1. 三个内置主题可切换并持久化；修改后另存为含 48 个中文字符的 `.pth` 不截断并正常出现在列表中；`test_kernel_abi` 通过。<br>2. 有未保存修改时关闭控制面板/切页/选其他主题均被拦截；选择放弃后外观完全还原；任务管理器强杀控制面板后外观自动还原；预览未保存时关机仍播已提交关机音。<br>3. Files 双击带空格/中文括号的 `.pth` 立即应用；ISO9660 LiveCD 启动无写盘报错。<br>4. 选择 Crystal 在 QEMU 上以 Basic 显示并弹出提示。<br>5. 开机进入桌面后播放 WAV；关机在 `g_shutting_down` 隔离下播完 WAV（含 48 kHz / 单声道 / 8-bit 自定义 WAV）再断电；蜂鸣器方案保持原时机；无声卡时自动回退蜂鸣器。<br>6. v2 无壁纸旧配置升级后显示灰色纯色。 |
 | **Phase 5**<br>DDK DWM 接口 + NV43 / VMware SVGA 3D 基础管线 | `pdv_dwm_ops_t`；**NV43**：VRAM 表面分配器、`NV40_3D` 初始化、线性 NPOT 纹理、VBlank 翻页与 3D 自检；**VMware SVGA 3D**：严格区分 SVGA II / SVGA 3D 设备名与能力、实现 SVGA3D 离屏表面/脏矩形 DMA 上传/Fence 呈现与 3D 回读自检。 | `sdk/ddk/include/pdv/ddk.h`、`drivers/video/gfx_accel.c`、`drivers/pdv/nvg7x/nvg7x.c`、`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/vmwgfx/vmwgfx.c`、`drivers/pdv/vmwgfx/svga3d.inc` | 1. 6600LE 日志 `[NV43] 3D DWM self-test PASS`；VMware 启用 3D 时上报 `VMware SVGA 3D` 且 `[SVGA3D] self-test PASS`，关闭 3D 或 QEMU `-vga vmware` 时上报 `VMware SVGA II` 且自动走 Tier 1。<br>2. 两种 GPU 均能纯 GPU 纹理合成无撕裂渲染桌面与所有窗口。<br>3. 注入 3D 超时故障，均能无感降级至 Neko Basic 并弹出通知。 |
 | **Phase 6**<br>Tier 2 — Neko Crystal（NV43 + SVGA 3D） | NV40 FP30 与 SVGA3D PS 2.0/3.0 两套预汇编分离高斯模糊 + `crystal_glass` 着色器；实时模糊玻璃框/顶栏/菜单；圆角遮罩、投影、晶体高光。 | `drivers/pdv/nvg7x/nv43_shaders.h`、`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/vmwgfx/svga3d_shaders.h`、`drivers/pdv/vmwgfx/svga3d.inc`、`wm/compositor_gpu.c`、`wm/theme_neko.c` | 1. **6600LE 实机**与 **VMware SVGA 3D 虚拟机**上拖动窗口经过其他窗口 / `vplayer` 时均呈 60 FPS 实时动态模糊。<br>2. Basic ↔ Crystal 切换客户区坐标与命中区零变化。 |
 | **Phase 7**<br>打磨与发布 `v26A450a` | 窗口开合 / 按钮悬停动画；全链路切换、分辨率热切换、Direct Scanout 进出、长时间烤机测试；版本号与文档。 | `Makefile`（`PIXEL_NEKO_BUILD_NUMBER ?= 450`、`PIXEL_NEKO_BUILD_SUFFIX ?= a`）、`include/version.h`（生成）、`scripts/build_number.txt`、`README.md`、`docs/THIRD_PARTY_NOTICES.md` | 1. 系统内显示版本 `26A450a`。<br>2. 无 VRAM / PMM 泄漏、无 PGRAPH 挂起。<br>3. 全仓不再出现旧主题名。 |
@@ -713,8 +737,9 @@ text, watermark, signature, frame, border, people, cat
 2. **Win8 式真实透明的合成开销**：玻璃框下方任意变化都需重绘玻璃。*策略*：玻璃区面积小（标题栏 + 2px 边框），span 切分结果缓存；视频窗口位于玻璃框下方时限制玻璃重绘频率 ≤ 视频帧率。
 3. **主题会话残留**：*策略*：预览值永不写盘；进程退出钩子自动还原；同一时刻仅允许一个会话。
 4. **`.pth` 恶意或损坏输入**：*策略*：文件 ≤ 16 KiB、逐行长度上限、路径长度与字符校验在 libpxe 完成；内核再次校验 `pxe_theme_desc_t` 的 `size/version`、枚举范围与字符串终止符。
-5. **关机音阻塞**：*策略*：6 秒硬超时；关机音预载内存，落盘后不访问磁盘；声卡异常时立即改用蜂鸣器。
-6. **默认壁纸内存**：1920×1200 解码 9.2 MiB + 模糊缓存。*策略*：屏幕更小时仅保留按屏幕分辨率预缩放的副本；PMM 不足时跳过模糊缓存。
-7. **浅色壁纸可读性**：*策略*：着色最低 35%，覆盖窗口区域 ≥ 70%；文字深色 + 白色柔光。
-8. **NV43 / VMware SVGA 3D 硬件与版本差异**：*策略*：两套后端均坚持"离屏回读自检通过才宣称能力"；NV43 监控 `PFIFO/PGRAPH` 中断与超时，VMware 兼容 Legacy SVGA3D 与 GBObjects 两种路径并严格校验 `3D_HWVERSION` 与 FIFO Fence 超时，任一异常即热降级至 Neko Basic。
-9. **老应用兼容**：*策略*：ABI 只追加；`PAL8` / `RGB565` 合成时转换；全屏应用绕过玻璃合成。
+5. **关机音阻塞与并发竞态**：*策略*：进入 `sys_shutdown()` / `sys_reboot()` 立即置 `g_shutting_down = 1` 禁止切回用户态与 WM 线程，仅保留硬件 IRQ 续填 DMA；6 秒硬超时；关机音按源格式预载/归一化进内存（预览会话不覆盖），落盘后不访问磁盘；声卡异常时立即改用蜂鸣器。
+6. **只读介质（ISO9660 LiveCD / 安装器）写盘失败**：*策略*：内置主题自恢复、旧配置迁移与控制面板保存操作均先检测 `settings_get_boot_mode()` 与卷只读标记，只读介质直接走内存内置副本。
+7. **默认壁纸内存**：1920×1200 解码 9.2 MiB + 模糊缓存。*策略*：屏幕更小时仅保留按屏幕分辨率预缩放的副本；PMM 不足时跳过模糊缓存。
+8. **浅色壁纸可读性**：*策略*：着色最低 35%，覆盖窗口区域 ≥ 70%；文字深色 + 白色柔光。
+9. **NV43 / VMware SVGA 3D 硬件与版本差异**：*策略*：两套后端均坚持"离屏回读自检通过才宣称能力"；NV43 监控 `PFIFO/PGRAPH` 中断与超时，VMware 兼容 Legacy SVGA3D 与 GBObjects 两种路径并严格校验 `3D_HWVERSION` 与 FIFO Fence 超时，任一异常即热降级至 Neko Basic。
+10. **老应用兼容**：*策略*：ABI 只追加；`PAL8` / `RGB565` 合成时转换；全屏应用绕过玻璃合成。
