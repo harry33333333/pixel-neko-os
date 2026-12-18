@@ -5,7 +5,7 @@
 > **核心目标**：
 >
 > 1. 在已就绪的 ClearType TrueType 字体之上，重塑桌面主题与合成架构，形成 **三层渐进式渲染管线**：
->    - **Tier 2 — Neko Crystal（GPU 实时模糊）**：与 Neko Basic **布局、度量、交互完全相同**，仅将玻璃背板升级为 **GPU 实时动态高斯模糊 + VBlank 无撕裂翻页**。首发 **GeForce 6600LE / NV43**。
+>    - **Tier 2 — Neko Crystal（GPU 实时模糊）**：与 Neko Basic **布局、度量、交互完全相同**，仅将玻璃背板升级为 **GPU 实时动态高斯模糊 + VBlank / Fence 无撕裂呈现**。首发支持 **GeForce 6600LE（NV43 实机）** 与 **VMware SVGA 3D（虚拟机 3D 加速，且与纯 2D 的 VMware SVGA II 严格区分）**。
 >    - **Tier 1 — Neko Basic（纯 CPU，系统默认主题）**：**透明顶栏 + 透明玻璃窗口标题栏 + ClearType 字体 + 离线壁纸模糊 / 纯色着色**，玻璃语义接近 Windows 8：扁平着色、真实透出下方内容、无实时模糊。
 >    - **Tier 0 — Classic（现有经典主题）**：保留现有 Mac Platinum 经典外观与点阵字体，作为 8bpp、安全模式、安装器模式与回归对照的保底基线。
 > 2. 提供 **类 Windows 的统一主题与个性化体系**：内置三个主题，用户可自定义并另存为 `*.pth` 主题文件，主题目录自动扫描，双击 `.pth` 即可应用；系统声音（开机 / 关机）与主题绑定。
@@ -18,7 +18,14 @@
 
 ## 〇、修订记录
 
-### 第 2 次修订（本次）
+### 第 3 次修订（本次）
+
+| # | 变更 | 说明 |
+| :--- | :--- | :--- |
+| 1 | **新增 VMware SVGA 3D 加速支持** | Tier 2 Neko Crystal 首发硬件扩展为 **GeForce 6600LE（NV43）+ VMware SVGA 3D** 双后端，共享同一套 `pdv_dwm_ops_t` 抽象；同时支持在 VMware 虚拟机中直接联调验收 Tier 2 实时模糊合成器。 |
+| 2 | **严格区分 VMware SVGA II 与 SVGA 3D** | 两者共享 PCI ID `0x15AD:0x0405`，驱动改由 `SVGA_CAP_3D` + FIFO `3D_HWVERSION`（≥ WS6.5 / SM2.0+）+ 离屏回读自检进行精确判定：具备 3D 加速上报 **`VMware SVGA 3D`** 并启用 Tier 2；纯 2D（如 QEMU `-vga vmware` 或未勾选 3D 加速）上报 **`VMware SVGA II`** 并回落至 Tier 1。 |
+
+### 第 2 次修订
 
 | # | 变更 | 说明 |
 | :--- | :--- | :--- |
@@ -50,6 +57,7 @@
 | **窗口关闭事件 (`sdk/include/pxe/abi.h`)** | `PXE_EV_CLOSE` 由应用自行处理（记事本已有未保存拦截先例）。 | 控制面板可拦截关闭，实现"未保存不得退出"。 |
 | **音频 (`drivers/audio/audio.c`, `drivers/audio/speaker.c`, `drivers/pdv/{hdaudio,ac97,cmi8738,ct4810}`)** | `audio_init()` 仅在 `ui_desktop_start()` 中调用（splash 之后）；播放依赖 `audio_poll()` 与 APIC 定时器 IRQ 中的 `audio_service_dma_irq()` 填充 DMA；`audio_play_file()` 已支持 WAV。蜂鸣器：`speaker_boot_chord()`（`splash_run()` 内）、`speaker_shutdown_chord()` / `speaker_reboot_chord()`（`kernel/ui_power.c`）。 | 开机 WAV 需要音频驱动 + 中断 + 调度器均已就绪（详见第六节）。 |
 | **NV43 驱动 (`drivers/pdv/nvg7x/`)** | 2D 加速成熟；`pdv_display_driver_t` 预留 `wait_vblank` / `enable_vblank_irq` / `flip_scanout`。 | 尚未实例化 `NV40_3D`（Class `0x4097`），缺 VRAM 表面分配器与 `pdv_dwm_ops_t`。 |
+| **VMware 驱动 (`drivers/pdv/vmwgfx/vmwgfx.c`)** | 已绑定 PCI `0x15AD:0x0405`，具备 FIFO 2D、STDU / GBObjects / MOB / OTable 框架与 `SVGA_CAP_3D` 探测，但名称一律硬编码为 `"VMware SVGA II"` 且未接入 3D 渲染命令。 | 需根据 `SVGA_CAP_3D`、`3D_HWVERSION` 与 3D 自检精确区分 **VMware SVGA II** 与 **VMware SVGA 3D**，并在 `vmwgfx` 中实现 `pdv_dwm_ops_t`（SVGA3D 离屏表面、Pixel Shader 高斯模糊与 Fence 呈现）。 |
 | **署名 (`LICENSE`, `apps/about/about.c`, `kernel/splash.c`, `apps/cmd/cmd.c`)** | `LICENSE`: `Copyright (c) 2026 harry33333333 / Pixel Neko OS Contributors`；关于窗口与 splash：`(C) 2026 Tairitsu_tty / XNZM`；终端横幅：`(C) Pixel Neko OS Project`。 | 见第九节。 |
 
 ---
@@ -86,7 +94,8 @@ flowchart TD
     ThemeCore --> T1
     ThemeCore --> T0
     T2 --> NV43["NV43 6600LE"]
-    T1 --> LFB["任意 16/32bpp LFB"]
+    T2 --> SVGA3D["VMware SVGA 3D"]
+    T1 --> LFB["任意 16/32bpp LFB / VMware SVGA II"]
     T0 --> LFB
 ```
 
@@ -94,7 +103,7 @@ flowchart TD
 
 | 维度 | Tier 2: Neko Crystal | Tier 1: Neko Basic（默认） | Tier 0: Classic |
 | :--- | :--- | :--- | :--- |
-| **硬件依赖** | 支持 `PDV_GFX_CAP_DWM_BLUR` 的 GPU（首发 NV43），32bpp | 零 GPU 依赖，16/32bpp | 零依赖，8–32bpp |
+| **硬件依赖** | 支持 `PDV_GFX_CAP_DWM_BLUR` 的 GPU（首发 **NV43 6600LE**、**VMware SVGA 3D**），32bpp | 零 GPU 依赖，16/32bpp（含纯 2D **VMware SVGA II**） | 零依赖，8–32bpp |
 | **布局与控制** | **与 Neko Basic 完全一致** | 透明顶部菜单栏 + 窗口顶部透明玻璃标题栏；左关闭、右折叠/缩放 | 现有 20px 菜单栏 + 19px 条纹标题栏 |
 | **玻璃材质** | 背后实际内容的**实时高斯模糊** + 着色 + 柔和晶体高光 | **Windows 8 式扁平透明着色**：透出下方真实内容（壁纸部分取离线模糊缓存，窗口部分高浓度着色），无高光渐变 | 不透明 |
 | **帧提交** | VRAM 双缓冲 + VBlank 无撕裂翻页 | backbuffer 脏矩形 + WC 回写 LFB | 现有路径 |
@@ -125,7 +134,7 @@ stateDiagram-v2
 - 弹出提示（控制面板内模态框；双击 `.pth` 应用时同样弹出）：
 
   > **Neko Crystal 当前不可用**
-  > 当前显卡（{gpu_name}）不支持 GPU 实时模糊合成，已改用 Neko Basic 样式显示。主题设置已保留，更换支持的显卡（如 GeForce 6600LE）后将自动启用。
+  > 当前显卡（{gpu_name}）不支持 GPU 实时模糊合成，已改用 Neko Basic 样式显示。主题设置已保留，更换或启用支持的显卡（如 GeForce 6600LE 或 VMware SVGA 3D）后将自动启用。
   > [确定]
 
 - 运行中 3D 故障热降级时，由 WM 弹出系统通知条（不打断当前操作）。
@@ -574,6 +583,41 @@ typedef struct {
 
 5. **自检与故障隔离**：离屏渲染 + CPU 回读校验通过才上报 `PDV_GFX_CAP_DWM_BLUR`；运行期 PFIFO/PGRAPH 异常 → `nv43_3d_fault()`，保留 2D / Scanout / 光标，WM 下一帧降级至 Basic（立即补算壁纸模糊缓存）并弹出通知。
 
+### 7.5 VMware SVGA II 与 VMware SVGA 3D 的精确区分及 3D 加速后端（`drivers/pdv/vmwgfx/`）
+
+VMware 虚拟机无论是否启用 3D 加速，PCI 设备号均为 `0x15AD:0x0405`；QEMU `-vga vmware` 与 VirtualBox（未开 3D）也复用同一 PCI ID。因此**禁止按 PCI ID 一概称作 SVGA II 或假设支持 3D**，必须按硬件能力与自检结果严格分级：
+
+#### 1. SVGA II 与 SVGA 3D 区分规则
+
+| 判定条件 | 识别名称（`vmware_svga_get_name()`） | DWM 能力上报 | 运行层级 |
+| :--- | :--- | :--- | :--- |
+| 无 `SVGA_CAP_3D`、或 FIFO 未就绪、或 `3D_HWVERSION` < `SVGA3D_HWVERSION_WS65_B1`（无 SM2.0+ 可编程着色器） | **`VMware SVGA II`**（Fusion 环境下标注 `(Fusion)`） | `0`（仅 2D FIFO / WC 帧缓冲） | Tier 1（Neko Basic） |
+| 具备 `SVGA_CAP_3D` + FIFO 就绪 + `3D_HWVERSION >= WS65_B1`（优先读取 `SVGA_FIFO_3D_HWVERSION_REVISED` / `SVGA_FIFO_3D_HWVERSION`）+ 离屏 3D 自检 **PASS** | **`VMware SVGA 3D`**（GBObjects 模式下可附加 `(GBObjects)` / `(Fusion)`） | `PDV_GFX_CAP_DWM_COMPOSITE \| PDV_GFX_CAP_DWM_BLUR \| PDV_GFX_CAP_DWM_PAGEFLIP` | Tier 2（Neko Crystal） |
+| 具备 `SVGA_CAP_3D` 但 3D 自检失败或运行中 FIFO 超时故障 | **`VMware SVGA II (3D Fallback)`** | 清零，保留 2D/STDU 显示正常 | 热降级至 Tier 1 并通知 |
+
+- 同步修正 `vmwgfx.c` 中 `g_name` 与 `g_status`：`sysinfo`、控制面板"显卡信息"与 Crystal 不可用提示框均能准确显示当前是 `VMware SVGA II` 还是 `VMware SVGA 3D`。
+- 协议合规：所有 SVGA3D 寄存器、FIFO 命令与结构体定义均采用 VMware 公开的 **MIT 许可** SVGA3D 硬件规范（洁净室实现，严禁引入 GPL 代码）。
+
+#### 2. SVGA 3D `pdv_dwm_ops_t` 加速实现（`drivers/pdv/vmwgfx/svga3d.inc`）
+
+复用与 NV43 完全相同的 `pdv_dwm_ops_t` 接口，同时兼容 **Legacy SVGA3D（GMR2 + `SVGA_3D_CMD_*`）** 与 **GBObjects 模式（`SVGA_CAP_GBOBJECTS` + MOB + STDU，驱动现有已初始化 OTable/STDU 框架）**：
+
+1. **离屏表面管理**：
+   - `surf_create()` / `surf_destroy()`：为 Back RT、1/2 分辨率 Blur Ping-Pong A/B、壁纸、UI 图集及最多 32 个窗口分配 `SVGA3D_X8R8G8B8` / `SVGA3D_A8R8G8B8` 表面（Legacy 走 `SVGA_3D_CMD_SURFACE_DEFINE`，GBObjects 走 `SVGA_3D_CMD_DEFINE_GB_SURFACE` + `BIND_GB_SURFACE`）。
+   - `surf_upload_rect()`：仅将窗口 `present_dirty` 脏矩形通过 GMR2 `SVGA_3D_CMD_SURFACE_DMA`（`SVGA3D_WRITE_HOST_VRAM`）或 GBObjects MOB `UPDATE_GB_IMAGE` 增量上传至宿主机 GPU，避免整帧拷贝。
+2. **四个预汇编 DX9 Pixel Shader 2.0/3.0 微码（`drivers/pdv/vmwgfx/svga3d_shaders.h`）**：
+   - 通过 `SVGA_3D_CMD_SHADER_DEFINE`（`SVGA3D_SHADERTYPE_PS`）在初始化时一次性加载 4 个极简常量 `uint32_t[]` 字节码着色器（共 < 2 KiB，内核零着色器编译器）：
+     - `ps_solid`（纯色填充）
+     - `ps_tex_tint`（线性纹理采样 + 着色）
+     - `ps_blur_separable`（5-tap 双线性等效 9-tap 分离高斯模糊，支持水平/垂直 Uniform 切换）
+     - `ps_crystal_glass`（模糊背板 + 玻璃着色 + 竖向晶体高光 + 圆角遮罩）
+   - 配合一个直通 Vertex Shader（`SVGA3D_SHADERTYPE_VS`）与动态顶点缓冲提交屏幕空间四边形。
+3. **无撕裂呈现与同步**：
+   - 帧末在 Legacy 路径执行 `SVGA_3D_CMD_PRESENT`（或 `BLIT_SURFACE_TO_SCREEN`），在 GBObjects/STDU 路径执行 `SVGA_3D_CMD_UPDATE_GB_SCREENTARGET`；插入 FIFO Fence（`SVGA_FIFO_FENCE`）并有界等待上一帧完成，确保 60 FPS 无撕裂且不堆积命令队列。
+4. **严格的 3D 自检与故障隔离**：
+   - `svga3d_selftest()` 在离屏 32×32 RT 上依次执行：纯色清屏 → 纹理贴图 → 1 次模糊 Pass → `SURFACE_DMA`（`READ_HOST_VRAM`）/ `READBACK_GB_IMAGE` 读回像素校验。
+   - 校验通过后才上报 `PDV_GFX_CAP_DWM_BLUR` 并将设备名升级为 `VMware SVGA 3D`；任何 FIFO 超时或校验失败均执行 `svga3d_fault()`，安全回退为 `VMware SVGA II` 2D 模式并触发 WM 热降级至 Neko Basic。
+
 ---
 
 ## 八、默认壁纸 Neko Aurora 生成规范（执行阶段使用）
@@ -650,13 +694,13 @@ text, watermark, signature, frame, border, people, cat
 
 > Phase 1（TrueType ClearType 字体引擎）已于 `v26A420a/b` 完成，以下阶段编号沿用；全部完成后统一发布 `v26A450a`。
 
-| 阶段 | 核心目标 | 关键文件 | 验收标准（QEMU + 6600LE 实机） |
+| 阶段 | 核心目标 | 关键文件 | 验收标准（QEMU + VMware SVGA 3D + 6600LE 实机） |
 | :--- | :--- | :--- | :--- |
 | **Phase 2**<br>署名清理 + 度量抽象 + 桌面背景 | 第九节署名清理；抽出 `wm_theme_metrics_t` 消除几何魔数；删除点阵图案、新增纯色；`PIXEL.pse` v3 骨架；生成并接入 Neko Aurora。 | `LICENSE`、`apps/about/about.c`、`kernel/splash.c`、`apps/cmd/cmd.c`、`include/wm_theme.h`、`wm/theme.c`、`wm/wm.c`、`wm/wallpaper.c`、`kernel/ui_settings.c`、`sdk/include/pxe/abi.h`、`system/wallpapers/neko_aurora.png` | 1. Classic 像素级还原现有界面（无壁纸为灰色纯色），交互无回归。<br>2. 旧应用调用 `pxe_desktop_set_pattern()` 不崩溃。<br>3. 全仓复核署名仅剩 Virtual_Desktop 与第三方声明。 |
 | **Phase 3**<br>Tier 1 — Neko Basic | 透明玻璃顶栏（24px）与标题栏（23px）、玻璃按钮重绘、Win8 式透明取样（§4.4）、离线模糊缓存、玻璃脏区传播与遮挡剔除修正、`libpxe` 现代控件。 | `wm/theme_neko.c`、`wm/theme_assets.c`、`wm/compositor_cpu.c`、`wm/wallpaper.c`、`wm/wm.c`、`sdk/libpxe/gfx.c` | 1. 默认进入 Neko Basic。<br>2. 标题栏在壁纸上方呈模糊着色，在其他窗口上方真实透出下层窗口（无模糊）。<br>3. 1280×1024 拖动 ≥ 60 FPS 无闪烁；下层窗口刷新时上层玻璃同步更新。 |
 | **Phase 4**<br>主题体系 + 个性化页 + 系统声音 | `.pth` 解析/序列化；`SYS_THEME_CTL` 预览/提交/还原与进程退出兜底；主题目录扫描与内置主题自恢复；个性化页全部交互（§5.6）；`pth=cpanel.pxe` 双击应用；旧配置迁移；`sys_sound.c` 开机音（进入桌面后）、关机/重启音（预载 PCM）、蜂鸣器/静音方案；`gen_system_sounds.py` 与两个 WAV。 | `sdk/libpxe/theme.c`、`sdk/include/pxe/abi.h`、`arch/x86_64/syscall.c`、`wm/theme.c`、`kernel/ui_settings.c`、`kernel/sys_sound.c`、`kernel/ui_power.c`、`kernel/splash.c`、`kernel/ui_compat.c`、`apps/cpanel/cpanel_theme.c`、`apps/cpanel/cpanel.c`、`apps/files/files.c`、`system/assoc.ini`、`system/themes/*.pth`、`system/sounds/*.wav`、`scripts/gen_system_sounds.py` | 1. 三个内置主题可切换并持久化；修改后另存为 `.pth` 出现在列表中。<br>2. 有未保存修改时关闭控制面板/切页/选其他主题均被拦截；选择放弃后外观完全还原；任务管理器强杀控制面板后外观自动还原。<br>3. Files 双击 `.pth` 立即应用。<br>4. 选择 Crystal 在 QEMU 上以 Basic 显示并弹出提示。<br>5. 开机进入桌面后播放 WAV；关机播放完 WAV 再断电；蜂鸣器方案保持原时机；无声卡时自动回退蜂鸣器。<br>6. v2 无壁纸旧配置升级后显示灰色纯色。 |
-| **Phase 5**<br>DDK DWM 接口 + NV43 3D 基础管线 | `pdv_dwm_ops_t`；VRAM 表面分配器；`NV40_3D` 初始化；线性 NPOT 纹理；VBlank 翻页；3D 自检。 | `sdk/ddk/include/pdv/ddk.h`、`drivers/video/gfx_accel.c`、`drivers/pdv/nvg7x/nvg7x.c`、`drivers/pdv/nvg7x/nv43_3d.inc` | 1. 日志 `[NV43] 3D DWM self-test PASS`。<br>2. 纯 GPU 合成 + VBlank 翻页无撕裂。<br>3. 注入 3D 超时，降级至 Basic 并弹出通知。 |
-| **Phase 6**<br>Tier 2 — Neko Crystal | FP30 分离模糊与 `fp_crystal_glass`；实时模糊玻璃框/顶栏/菜单；圆角遮罩、投影、晶体高光。 | `drivers/pdv/nvg7x/nv43_shaders.h`、`drivers/pdv/nvg7x/nv43_3d.inc`、`wm/compositor_gpu.c`、`wm/theme_neko.c` | 1. 6600LE 上拖动窗口经过其他窗口 / `vplayer` 时呈 60 FPS 实时模糊。<br>2. Basic ↔ Crystal 切换客户区坐标与命中区零变化。 |
+| **Phase 5**<br>DDK DWM 接口 + NV43 / VMware SVGA 3D 基础管线 | `pdv_dwm_ops_t`；**NV43**：VRAM 表面分配器、`NV40_3D` 初始化、线性 NPOT 纹理、VBlank 翻页与 3D 自检；**VMware SVGA 3D**：严格区分 SVGA II / SVGA 3D 设备名与能力、实现 SVGA3D 离屏表面/脏矩形 DMA 上传/Fence 呈现与 3D 回读自检。 | `sdk/ddk/include/pdv/ddk.h`、`drivers/video/gfx_accel.c`、`drivers/pdv/nvg7x/nvg7x.c`、`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/vmwgfx/vmwgfx.c`、`drivers/pdv/vmwgfx/svga3d.inc` | 1. 6600LE 日志 `[NV43] 3D DWM self-test PASS`；VMware 启用 3D 时上报 `VMware SVGA 3D` 且 `[SVGA3D] self-test PASS`，关闭 3D 或 QEMU `-vga vmware` 时上报 `VMware SVGA II` 且自动走 Tier 1。<br>2. 两种 GPU 均能纯 GPU 纹理合成无撕裂渲染桌面与所有窗口。<br>3. 注入 3D 超时故障，均能无感降级至 Neko Basic 并弹出通知。 |
+| **Phase 6**<br>Tier 2 — Neko Crystal（NV43 + SVGA 3D） | NV40 FP30 与 SVGA3D PS 2.0/3.0 两套预汇编分离高斯模糊 + `crystal_glass` 着色器；实时模糊玻璃框/顶栏/菜单；圆角遮罩、投影、晶体高光。 | `drivers/pdv/nvg7x/nv43_shaders.h`、`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/vmwgfx/svga3d_shaders.h`、`drivers/pdv/vmwgfx/svga3d.inc`、`wm/compositor_gpu.c`、`wm/theme_neko.c` | 1. **6600LE 实机**与 **VMware SVGA 3D 虚拟机**上拖动窗口经过其他窗口 / `vplayer` 时均呈 60 FPS 实时动态模糊。<br>2. Basic ↔ Crystal 切换客户区坐标与命中区零变化。 |
 | **Phase 7**<br>打磨与发布 `v26A450a` | 窗口开合 / 按钮悬停动画；全链路切换、分辨率热切换、Direct Scanout 进出、长时间烤机测试；版本号与文档。 | `Makefile`（`PIXEL_NEKO_BUILD_NUMBER ?= 450`、`PIXEL_NEKO_BUILD_SUFFIX ?= a`）、`include/version.h`（生成）、`scripts/build_number.txt`、`README.md`、`docs/THIRD_PARTY_NOTICES.md` | 1. 系统内显示版本 `26A450a`。<br>2. 无 VRAM / PMM 泄漏、无 PGRAPH 挂起。<br>3. 全仓不再出现旧主题名。 |
 
 ---
@@ -670,5 +714,5 @@ text, watermark, signature, frame, border, people, cat
 5. **关机音阻塞**：*策略*：6 秒硬超时；关机音预载内存，落盘后不访问磁盘；声卡异常时立即改用蜂鸣器。
 6. **默认壁纸内存**：1920×1200 解码 9.2 MiB + 模糊缓存。*策略*：屏幕更小时仅保留按屏幕分辨率预缩放的副本；PMM 不足时跳过模糊缓存。
 7. **浅色壁纸可读性**：*策略*：着色最低 35%，覆盖窗口区域 ≥ 70%；文字深色 + 白色柔光。
-8. **NV43 3D 实机差异**：*策略*：离屏回读自检后才宣称能力；监控 `NV43_PFIFO_INTR` / `NV43_PGRAPH_INTR` 与有界超时；异常即降级。
+8. **NV43 / VMware SVGA 3D 硬件与版本差异**：*策略*：两套后端均坚持"离屏回读自检通过才宣称能力"；NV43 监控 `PFIFO/PGRAPH` 中断与超时，VMware 兼容 Legacy SVGA3D 与 GBObjects 两种路径并严格校验 `3D_HWVERSION` 与 FIFO Fence 超时，任一异常即热降级至 Neko Basic。
 9. **老应用兼容**：*策略*：ABI 只追加；`PAL8` / `RGB565` 合成时转换；全屏应用绕过玻璃合成。
