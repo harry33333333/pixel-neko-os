@@ -1398,7 +1398,7 @@ int main(int argc, char** argv) {
     desc.h = 410;
     desc.min_w = 540;
     desc.min_h = 410;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_DEFAULT;
     copy_text(desc.title, sizeof(desc.title), app->zh ? "CPU 检测" : APP_NAME);
 

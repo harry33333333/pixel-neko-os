@@ -41,6 +41,11 @@ int neko_fonts_load_file(neko_font_service *fs, const char *family, int weight, 
 int neko_fonts_add_face(neko_font_service *fs, const char *family, int weight, int italic,
                         const uint8_t *data, size_t len, const char *unicode_range);
 
+/* Release all document-scoped (@font-face) faces while keeping system faces
+ * loaded from fonts.ini / fallback paths. Call on navigation after tearing
+ * down the document's litehtml tree and display list. */
+void neko_fonts_clear_document_faces(neko_font_service *fs);
+
 void neko_fonts_add_alias(neko_font_service *fs, const char *alias, const char *family);
 
 /* Convenience: register a TTF fallback under default family + common aliases

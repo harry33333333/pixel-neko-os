@@ -14,11 +14,13 @@
  *   - per-tab allow_insecure for "Continue anyway" on certificate warnings
  */
 #include <pxe/sys.h>
+#include <pxe/mimalloc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../../include/neko_abi.h"
 #include "browser_net.h"
 #include "net/policy.h"
 #include "net/storage.h"
@@ -890,10 +892,89 @@ static int rp_cookie_set(void* user, uint32_t tab_id, const char* url, const cha
 /* ------------------------------------------------------------------------- */
 /* System files (fonts.ini / font files) and thread services                 */
 /* ------------------------------------------------------------------------- */
+extern const void* __pxe_get_ttf_shm(size_t* out_size);
+
+#define RP_FONT_CACHE_MAX 8
+typedef struct rp_font_cache_entry {
+    char     name[64];
+    uint8_t* data;
+    size_t   len;
+} rp_font_cache_entry_t;
+static rp_font_cache_entry_t g_rp_font_cache[RP_FONT_CACHE_MAX];
+
+static const char* rp_basename(const char* path) {
+    if (!path) return "";
+    const char* last = path;
+    for (const char* p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\') last = p + 1;
+    }
+    return last;
+}
+
+static int rp_is_font_filename(const char* base) {
+    if (!base) return 0;
+    const char* dot = strrchr(base, '.');
+    if (!dot) return 0;
+    return rp_ci_eq(dot, ".ttf") || rp_ci_eq(dot, ".otf");
+}
+
+/* Zero-copy lookup against the kernel's read-only shared TrueType font pool
+ * mapped at NEKO_TTF_FONT_R3_VA. Avoids duplicating ~5.2 MiB of system TTFs
+ * per tab in userland heap. */
+static int rp_try_ttf_shm(const char* base, const uint8_t** data, size_t* len) {
+    uint32_t face_id = NEKO_TTF_MAX_FACES;
+    if (rp_ci_eq(base, "NotoSans-Regular.ttf"))          face_id = NEKO_TTF_FACE_SANS_REG;
+    else if (rp_ci_eq(base, "NotoSans-Bold.ttf"))        face_id = NEKO_TTF_FACE_SANS_BOLD;
+    else if (rp_ci_eq(base, "NotoSansMono-Regular.ttf")) face_id = NEKO_TTF_FACE_MONO_REG;
+    else if (rp_ci_eq(base, "NotoSansSC-Regular.ttf"))   face_id = NEKO_TTF_FACE_CJK_REG;
+    else return -1;
+
+    size_t shm_size = 0;
+    rp_lock();
+    const void* shm = __pxe_get_ttf_shm(&shm_size);
+    rp_unlock();
+    if (!shm || shm_size < sizeof(neko_ttf_shm_header_t)) return -1;
+
+    const neko_ttf_shm_header_t* hdr = (const neko_ttf_shm_header_t*)shm;
+    if (hdr->magic != NEKO_TTF_SHM_MAGIC || hdr->version != NEKO_TTF_SHM_VERSION) return -1;
+    if (face_id >= hdr->face_count || face_id >= NEKO_TTF_MAX_FACES) return -1;
+    const neko_ttf_face_entry_t* fe = &hdr->faces[face_id];
+    if (fe->size == 0) return -1;
+    if ((size_t)fe->offset > shm_size || (size_t)fe->size > shm_size - (size_t)fe->offset) return -1;
+
+    *data = (const uint8_t*)shm + fe->offset;
+    *len = (size_t)fe->size;
+    return 0;
+}
+
 static int rp_read_file(void* user, const char* path, const uint8_t** data,
                         size_t* len, void** cookie, void (**release)(void*)) {
     (void)user;
     if (!path || !data || !len) return -1;
+
+    const char* base = rp_basename(path);
+    if (base[0] && rp_try_ttf_shm(base, data, len) == 0) {
+        if (cookie) *cookie = NULL;
+        if (release) *release = NULL;
+        return 0;
+    }
+
+    int cacheable_font = base[0] && rp_is_font_filename(base);
+    if (cacheable_font) {
+        rp_lock();
+        for (int i = 0; i < RP_FONT_CACHE_MAX; ++i) {
+            if (g_rp_font_cache[i].data && rp_ci_eq(g_rp_font_cache[i].name, base)) {
+                *data = g_rp_font_cache[i].data;
+                *len = g_rp_font_cache[i].len;
+                rp_unlock();
+                if (cookie) *cookie = NULL;
+                if (release) *release = NULL;
+                return 0;
+            }
+        }
+        rp_unlock();
+    }
+
     char norm[384];
     size_t o = 0;
     for (const char* p = path; *p && o + 1 < sizeof(norm); ++p)
@@ -908,11 +989,46 @@ static int rp_read_file(void* user, const char* path, const uint8_t** data,
     void* raw = NULL;
     size_t n = 0;
     if (bsys_read_file(full, &raw, &n, 64u * 1024u * 1024u) != 0 || !raw) return -1;
+
+    if (cacheable_font) {
+        rp_lock();
+        for (int i = 0; i < RP_FONT_CACHE_MAX; ++i) {
+            if (g_rp_font_cache[i].data && rp_ci_eq(g_rp_font_cache[i].name, base)) {
+                *data = g_rp_font_cache[i].data;
+                *len = g_rp_font_cache[i].len;
+                rp_unlock();
+                free(raw);
+                if (cookie) *cookie = NULL;
+                if (release) *release = NULL;
+                return 0;
+            }
+        }
+        for (int i = 0; i < RP_FONT_CACHE_MAX; ++i) {
+            if (!g_rp_font_cache[i].data) {
+                snprintf(g_rp_font_cache[i].name, sizeof(g_rp_font_cache[i].name), "%s", base);
+                g_rp_font_cache[i].data = (uint8_t*)raw;
+                g_rp_font_cache[i].len = n;
+                *data = g_rp_font_cache[i].data;
+                *len = g_rp_font_cache[i].len;
+                rp_unlock();
+                if (cookie) *cookie = NULL;
+                if (release) *release = NULL;
+                return 0;
+            }
+        }
+        rp_unlock();
+    }
+
     *data = (const uint8_t*)raw;
     *len = n;
     if (cookie) *cookie = raw;
     if (release) *release = free;
     return 0;
+}
+
+static void rp_trim_memory(void* user) {
+    (void)user;
+    (void)pxe_mimalloc_trim();
 }
 
 static void rp_sleep_ms(void* user, int ms) {
@@ -926,6 +1042,9 @@ static void rp_log(void* user, const char* line) {
 }
 
 void browser_renderer_platform_init(void) {
+    /* Probe kernel TTF SHM once on the main thread before spawning tabs. */
+    (void)__pxe_get_ttf_shm(NULL);
+
     neko_tab_platform platform;
     memset(&platform, 0, sizeof(platform));
     platform.load_resource = rp_load_resource;
@@ -941,5 +1060,6 @@ void browser_renderer_platform_init(void) {
     platform.alert = rp_alert;
     platform.cookie_get = rp_cookie_get;
     platform.cookie_set = rp_cookie_set;
+    platform.trim_memory = rp_trim_memory;
     neko_tab_thread_set_platform(&platform);
 }

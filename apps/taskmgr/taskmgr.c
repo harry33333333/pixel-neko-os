@@ -797,8 +797,17 @@ static void render_taskmgr_into(const pxe_win_surface_t* surf, const taskmgr_sta
             pxe_draw_text(surf, hx + 158, ry, numbuf, fg);
 
             uint64_t mem_kb = (p->mem_bytes_used + 1023ULL) / 1024ULL;
-            if (mem_kb > 999999ULL) mem_kb = 999999ULL;
-            snprintf(numbuf, sizeof(numbuf), "%lluK", (unsigned long long)mem_kb);
+            if (mem_kb >= 1048576ULL) {
+                uint64_t gb10 = (mem_kb * 10ULL) / 1048576ULL;
+                snprintf(numbuf, sizeof(numbuf), "%llu.%uG",
+                         (unsigned long long)(gb10 / 10ULL), (unsigned)(gb10 % 10ULL));
+            } else if (mem_kb >= 10240ULL) {
+                uint64_t mb10 = (mem_kb * 10ULL) / 1024ULL;
+                snprintf(numbuf, sizeof(numbuf), "%llu.%uM",
+                         (unsigned long long)(mb10 / 10ULL), (unsigned)(mb10 % 10ULL));
+            } else {
+                snprintf(numbuf, sizeof(numbuf), "%lluK", (unsigned long long)mem_kb);
+            }
             pxe_draw_text(surf, hx + 214, ry, numbuf, fg);
 
             char nshort[32];
@@ -938,7 +947,8 @@ static void render_taskmgr(taskmgr_state_t* st, const pxe_win_surface_t* surf) {
     pxe_win_surface_t off = *surf;
     off.pixels = st->back_pixels;
     render_taskmgr_into(&off, st);
-    size_t row_bytes = (size_t)surf->width;
+    size_t bpp_bytes = (surf->format == PXE_CANVAS_RGB32) ? 4u : 1u;
+    size_t row_bytes = (size_t)surf->width * bpp_bytes;
     for (int y = 0; y < surf->height; y++) {
         memcpy((uint8_t*)surf->pixels + (size_t)y * (size_t)surf->pitch,
                st->back_pixels + (size_t)y * (size_t)surf->pitch,
@@ -1220,7 +1230,7 @@ int main(int argc, char** argv) {
     desc.h = 380;
     desc.min_w = 440;
     desc.min_h = 260;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_RESIZABLE;
     strcpy(desc.title, st->zh ? "任务管理器" : "Task Manager");
 

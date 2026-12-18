@@ -3,6 +3,8 @@
 
 extern const void* __pxe_get_cjk_font_table(void);
 
+extern int __pxe_ttf_metrics_active;
+
 #define NKFT_MAGIC   0x54464B4Eu /* "NKFT" */
 #define NKFT_VERSION 1u
 
@@ -461,6 +463,11 @@ void pxe_draw_codepoint(const pxe_win_surface_t* surf, int x, int y, uint32_t cp
 
 void pxe_draw_text(const pxe_win_surface_t* surf, int x, int y, const char* text, uint32_t fg) {
     if (!text) return;
+    if (surf && surf->format == PXE_CANVAS_RGB32 && pxe_ttf_available()) {
+        uint32_t rgb32 = (fg <= 255u) ? pxe_palette_to_rgb32((uint8_t)fg) : (fg & 0x00FFFFFFu);
+        pxe_draw_text_ttf(surf, x, y, text, rgb32, 14, PXE_FONT_FLAG_CLEARTYPE);
+        return;
+    }
     int cx = x;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);
@@ -490,6 +497,11 @@ static int pxe_line_has_non_ascii(const char* text) {
 
 void pxe_draw_text_small(const pxe_win_surface_t* surf, int x, int y, const char* text, uint32_t fg) {
     if (!text) return;
+    if (surf && surf->format == PXE_CANVAS_RGB32 && pxe_ttf_available()) {
+        uint32_t rgb32 = (fg <= 255u) ? pxe_palette_to_rgb32((uint8_t)fg) : (fg & 0x00FFFFFFu);
+        pxe_draw_text_ttf(surf, x, y, text, rgb32, 12, PXE_FONT_FLAG_CLEARTYPE);
+        return;
+    }
     int cx = x;
     int row_cjk = pxe_line_has_non_ascii(text);
     while (*text) {
@@ -524,6 +536,9 @@ void pxe_draw_text_small(const pxe_win_surface_t* surf, int x, int y, const char
 
 int pxe_text_width(const char* text) {
     if (!text) return 0;
+    if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
+        return pxe_text_width_ttf(text, 14, PXE_FONT_FLAG_CLEARTYPE);
+    }
     int w = 0;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);
@@ -535,6 +550,9 @@ int pxe_text_width(const char* text) {
 
 int pxe_text_width_small(const char* text) {
     if (!text) return 0;
+    if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
+        return pxe_text_width_ttf(text, 12, PXE_FONT_FLAG_CLEARTYPE);
+    }
     int w = 0;
     while (*text) {
         uint32_t cp = utf8_decode_next(&text);

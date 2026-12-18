@@ -64,6 +64,9 @@ typedef struct neko_tab_platform {
      * and write). cookie_set stores a Set-Cookie style string. Optional. */
     char *(*cookie_get)(void *user, uint32_t tab_id, const char *url); /* malloc'ed */
     int   (*cookie_set)(void *user, uint32_t tab_id, const char *url, const char *cookie_line, size_t len);
+    /* Optional allocator trim hook called after navigation, script burst
+     * completion, or tab discard to return freed physical pages to the OS. */
+    void  (*trim_memory)(void *user);
 } neko_tab_platform;
 
 /* Install the process-wide platform hooks before creating tabs. The struct is

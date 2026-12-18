@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
     desc.h = 80;
     desc.min_w = 140;
     desc.min_h = 70;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_RESIZABLE;
     strcpy(desc.title, zh ? "桌面时钟" : "Clock");
 

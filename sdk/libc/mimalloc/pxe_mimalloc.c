@@ -76,6 +76,11 @@ int pxe_mimalloc_trim(void) {
     return 0;
 }
 
+void pxe_mimalloc_configure_purge(long purge_delay_ms, long arena_purge_mult) {
+    if (purge_delay_ms >= 0) mi_option_set(mi_option_purge_delay, purge_delay_ms);
+    if (arena_purge_mult >= 0) mi_option_set(mi_option_arena_purge_mult, arena_purge_mult);
+}
+
 const char* pxe_mimalloc_version(void) {
     return PXE_MIMALLOC_UPSTREAM_VERSION;
 }

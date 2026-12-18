@@ -741,7 +741,7 @@ int main(int argc, char** argv) {
     desc.h = 360;
     desc.min_w = 500;
     desc.min_h = 360;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_DEFAULT;
     strcpy(desc.title, s->zh ? "系统信息" : "System Information");
 

@@ -349,7 +349,16 @@ static void reset_document_state(neko_renderer *r)
     r->remote_font_fetches = 0;
     r->last_error.clear();
     if(r->images) neko_image_cache_clear(r->images);
-    if(r->dl.cmds) neko_dl_reset(&r->dl);
+    if(r->dl.cmd_cap > 4096 || r->dl.text_cap > 256u * 1024u || r->dl.clip_cap > 1024)
+    {
+        neko_dl_free(&r->dl);
+        neko_dl_init(&r->dl);
+    }
+    else if(r->dl.cmds)
+    {
+        neko_dl_reset(&r->dl);
+    }
+    if(r->fonts) neko_fonts_clear_document_faces(r->fonts);
 }
 
 int neko_renderer_load_begin(neko_renderer *r, const char *content_type, const char *url)

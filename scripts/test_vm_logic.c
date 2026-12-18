@@ -64,6 +64,9 @@ bool vmm_unmap_page(pagetable_t pml4, virt_addr_t virt) {
     }
     return false;
 }
+bool vmm_unmap_page_nosync(pagetable_t pml4, virt_addr_t virt) {
+    return vmm_unmap_page(pml4, virt);
+}
 bool vmm_virt_to_phys(pagetable_t pml4, virt_addr_t virt, phys_addr_t* phys) {
     (void)pml4;
     if (!phys) return false;

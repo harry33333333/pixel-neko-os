@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     desc.h = 180;
     desc.min_w = 420;
     desc.min_h = 180;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_DEFAULT;
     strcpy(desc.title, pxe_is_zh() ? "关于本机" : "About");
 

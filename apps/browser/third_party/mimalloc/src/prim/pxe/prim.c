@@ -158,12 +158,13 @@ int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
     /* Remap the same range so mimalloc can keep using its arena addresses.
      * With the VM lock held, only code that bypasses the PXE posix mmap
      * wrapper from another thread could take the hole; undo that and retry. */
-    for (;;) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
       void* out = NULL;
       int mrc = pxe_vm_map_ex(start, size, PXE_PROT_READ | PXE_PROT_WRITE, &out);
       if (mrc < 0) { rc = mrc; break; }
       if (out == start) { rc = 0; break; }
       (void)pxe_vm_unmap(out, size);
+      rc = -ENOMEM;
       __asm__ volatile("pause" ::: "memory");
     }
   }

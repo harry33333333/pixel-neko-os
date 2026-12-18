@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
     desc.h = 160;
     desc.min_w = 172;
     desc.min_h = 160;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_DEFAULT;
     int zh = pxe_is_zh();
     strcpy(desc.title, zh ? "计算器" : "Calculator");

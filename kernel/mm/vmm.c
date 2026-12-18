@@ -346,7 +346,7 @@ bool vmm_map_range(pagetable_t pml4, virt_addr_t virt, phys_addr_t phys, size_t 
     return true;
 }
 
-bool vmm_unmap_page(pagetable_t pml4, virt_addr_t virt) {
+bool vmm_unmap_page_nosync(pagetable_t pml4, virt_addr_t virt) {
     if (!pml4) return false;
 
     uint64_t irq_flags = spin_lock_irqsave(&g_vmm_lock);
@@ -365,7 +365,13 @@ bool vmm_unmap_page(pagetable_t pml4, virt_addr_t virt) {
     if (!pt) { spin_unlock_irqrestore(&g_vmm_lock, irq_flags); return false; }
 
     pt[pt_idx] = 0;
+    vmm_invlpg(virt);
     spin_unlock_irqrestore(&g_vmm_lock, irq_flags);
+    return true;
+}
+
+bool vmm_unmap_page(pagetable_t pml4, virt_addr_t virt) {
+    if (!vmm_unmap_page_nosync(pml4, virt)) return false;
     vmm_tlb_shootdown(pml4, virt);
     return true;
 }

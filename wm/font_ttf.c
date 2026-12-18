@@ -17,6 +17,7 @@
 #include "string.h"
 #include "log.h"
 #include "neko_abi.h"
+#include "spinlock.h"
 #include "font_ttf_engine.h"
 
 static phys_addr_t      g_ttf_shm_phys  = 0;
@@ -24,8 +25,9 @@ static size_t           g_ttf_shm_pages = 0;
 static size_t           g_ttf_shm_size  = 0;
 static void*            g_ttf_shm_ptr   = NULL;
 static ttf_engine_ctx_t g_ttf_ctx;
+static kmutex_t         g_ttf_lock      = KMUTEX_INIT;
 static font_aa_mode_t   g_ttf_aa_mode   = FONT_AA_CLEARTYPE_RGB;
-static int              g_ttf_legacy_override = 0;
+static int              g_ttf_legacy_override = 1;
 
 static const char* const s_default_face_files[NEKO_TTF_MAX_FACES] = {
     "NotoSans-Regular.ttf",
@@ -370,11 +372,7 @@ static unsigned char rgb32_nearest_pal8(uint32_t rgb32) {
     return (unsigned char)(32u + r + g * 6u + b * 36u);
 }
 
-int font_measure_text_ttf(const char* text, int size_px, uint32_t flags) {
-    if (!text) return 0;
-    if (!g_ttf_ctx.ready || g_ttf_aa_mode == FONT_AA_BITMAP || screen_bpp <= 8) {
-        return (size_px <= 12) ? font_text_width_small(text) : font_text_width(text);
-    }
+static int font_measure_text_ttf_locked(const char* text, int size_px, uint32_t flags) {
     if (size_px <= 0) size_px = 14;
 
     int use_lcd = (screen_bpp >= 24) &&
@@ -414,6 +412,17 @@ int font_measure_text_ttf(const char* text, int size_px, uint32_t flags) {
     return (cur_w > max_w) ? cur_w : max_w;
 }
 
+int font_measure_text_ttf(const char* text, int size_px, uint32_t flags) {
+    if (!text) return 0;
+    if (!g_ttf_ctx.ready || g_ttf_aa_mode == FONT_AA_BITMAP || screen_bpp <= 8) {
+        return (size_px <= 12) ? font_text_width_small(text) : font_text_width(text);
+    }
+    kmutex_lock(&g_ttf_lock);
+    int w = font_measure_text_ttf_locked(text, size_px, flags);
+    kmutex_unlock(&g_ttf_lock);
+    return w;
+}
+
 void font_draw_text_ttf(unsigned char* vga, int x, int y, const char* text,
                         uint32_t rgb32_fg, int size_px, uint32_t flags) {
     if (!vga || !text) return;
@@ -438,8 +447,9 @@ void font_draw_text_ttf(unsigned char* vga, int x, int y, const char* text,
     }
     int use_bgr = (g_ttf_aa_mode == FONT_AA_CLEARTYPE_BGR) || ((flags & FONT_FLAG_BGR) != 0u);
 
+    kmutex_lock(&g_ttf_lock);
     if (flags & FONT_FLAG_GLOW) {
-        int tw = font_measure_text_ttf(text, size_px, flags);
+        int tw = font_measure_text_ttf_locked(text, size_px, flags);
         draw_glow_halo_fb(vga, x, y, tw, size_px + 2);
     }
 
@@ -482,6 +492,7 @@ void font_draw_text_ttf(unsigned char* vga, int x, int y, const char* text,
         prev_gid = g->glyph_idx;
         prev_fid = g->face_id;
     }
+    kmutex_unlock(&g_ttf_lock);
 }
 
 void font_draw_text_ttf_surface(void* pixels, int width, int height, int pitch,
@@ -490,12 +501,14 @@ void font_draw_text_ttf_surface(void* pixels, int width, int height, int pitch,
     if (!pixels || !text || width <= 0 || height <= 0 || pitch <= 0) return;
     if (!g_ttf_ctx.ready || format != PXE_CANVAS_RGB32) return;
     if (size_px <= 0) size_px = 14;
+    rgb32_fg &= 0x00FFFFFFu;
 
     int use_lcd = !(flags & FONT_FLAG_GRAYSCALE) &&
                   (g_ttf_aa_mode == FONT_AA_CLEARTYPE_RGB || g_ttf_aa_mode == FONT_AA_CLEARTYPE_BGR ||
                    (flags & FONT_FLAG_CLEARTYPE));
     int use_bgr = (g_ttf_aa_mode == FONT_AA_CLEARTYPE_BGR) || ((flags & FONT_FLAG_BGR) != 0u);
 
+    kmutex_lock(&g_ttf_lock);
     int ascender = ttf_engine_get_ascender(&g_ttf_ctx, size_px, flags);
     int line_h = size_px + (size_px / 4);
     if (line_h < size_px + 2) line_h = size_px + 2;
@@ -558,4 +571,6 @@ void font_draw_text_ttf_surface(void* pixels, int width, int height, int pitch,
         prev_gid = g->glyph_idx;
         prev_fid = g->face_id;
     }
+    kmutex_unlock(&g_ttf_lock);
 }
+

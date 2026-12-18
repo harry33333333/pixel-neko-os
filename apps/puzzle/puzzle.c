@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
     desc.h = 200;
     desc.min_w = 212;
     desc.min_h = 200;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_DEFAULT;
     strcpy(desc.title, st.zh ? "数字推盘" : "15-Puzzle");
 

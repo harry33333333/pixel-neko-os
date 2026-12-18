@@ -179,7 +179,16 @@ static inline int ttf_engine_ensure_size(ttf_engine_ctx_t* ctx, uint8_t fid, int
 }
 
 static int ttf_engine_get_ascender(ttf_engine_ctx_t* ctx, int size_px, uint32_t flags) {
-    if (!ctx || !ctx->ready) return (size_px * 4) / 5;
+    /*
+     * NotoSans has an unusually tall typographic ascender (~1.07 * em) so
+     * using raw metrics.ascender pushes 12-14px UI text ~2-3px too low inside
+     * classic 16px/19px/20px titlebars, menus, and buttons. Clamp the baseline
+     * offset to ~0.86 * size_px (12px for 14px text, 10px for 12px text) so
+     * Latin caps and CJK ideographs sit cleanly centered within the line box.
+     */
+    int max_asc = (size_px * 6 + 3) / 7;
+    if (max_asc < 1) max_asc = 1;
+    if (!ctx || !ctx->ready) return max_asc;
     uint8_t pref = (flags & TTF_ENG_FLAG_MONO) ? NEKO_TTF_FACE_MONO_REG :
                    (flags & TTF_ENG_FLAG_BOLD) ? NEKO_TTF_FACE_SANS_BOLD :
                                                  NEKO_TTF_FACE_SANS_REG;
@@ -187,9 +196,9 @@ static int ttf_engine_get_ascender(ttf_engine_ctx_t* ctx, int size_px, uint32_t 
     if (!ctx->faces[pref]) pref = NEKO_TTF_FACE_CJK_REG;
     if (ctx->faces[pref] && ttf_engine_ensure_size(ctx, pref, size_px)) {
         int asc = (int)(ctx->faces[pref]->size->metrics.ascender >> 6);
-        if (asc > 0 && asc <= size_px * 2) return asc;
+        if (asc > 0 && asc <= max_asc) return asc;
     }
-    return (size_px * 4) / 5;
+    return max_asc;
 }
 
 static int ttf_engine_get_kerning(ttf_engine_ctx_t* ctx, uint8_t fid, int size_px,
@@ -332,3 +341,4 @@ static const ttf_glyph_entry_t* ttf_engine_get_glyph(ttf_engine_ctx_t* ctx,
 }
 
 #endif /* FONT_TTF_ENGINE_H */
+

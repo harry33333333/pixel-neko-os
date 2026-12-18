@@ -43,14 +43,26 @@ static bool vma_overlaps_locked(process_t* proc, uint64_t start, uint64_t end) {
     return false;
 }
 
-/* Free every present user page in [start, end). Caller holds process->lock. */
-static void vm_free_pages_locked(process_t* proc, uint64_t start, uint64_t end) {
+#define VM_UNMAP_BATCH_PAGES 256u
+
+/* Unmap every present user page in [start, end) without cross-CPU IPIs and
+ * record the physical frames in batch[] for post-shootdown release.
+ * Caller holds process->lock. */
+static void vm_unmap_pages_collect_locked(process_t* proc, uint64_t start,
+                                          uint64_t end, phys_addr_t* batch,
+                                          size_t* batch_n) {
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
         phys_addr_t phys = 0;
         if (!vmm_virt_to_phys(proc->pml4, va, &phys)) continue;
-        vmm_unmap_page(proc->pml4, va);
-        pmm_free_page(phys & ~(phys_addr_t)(PAGE_SIZE - 1));
+        vmm_unmap_page_nosync(proc->pml4, va);
+        phys_addr_t page = phys & ~(phys_addr_t)(PAGE_SIZE - 1);
         if (proc->mem_pages_used > 0) proc->mem_pages_used--;
+        if (*batch_n < VM_UNMAP_BATCH_PAGES) {
+            batch[(*batch_n)++] = page;
+        } else {
+            /* Should never happen since callers chunk at VM_UNMAP_BATCH_PAGES. */
+            pmm_free_page(page);
+        }
     }
 }
 
@@ -105,16 +117,45 @@ int process_vm_map(process_t* proc, uint64_t hint, uint64_t length,
         addr = cand;
     }
 
-    node->start = addr;
-    node->length = len;
-    node->prot = prot;
-    /* Insert sorted by start address. */
-    vm_region_t** link = &proc->vm_regions;
-    while (*link && (*link)->start < addr) link = &(*link)->next;
-    node->next = *link;
-    *link = node;
-    proc->vm_region_count++;
+    /* Insert sorted by start address, coalescing with adjacent identical-prot
+     * regions so repeated unmap+remap cycles (e.g. mimalloc decommit) do not
+     * fragment the VMA list. */
+    vm_region_t* prev = NULL;
+    vm_region_t* curr = proc->vm_regions;
+    while (curr && curr->start < addr) {
+        prev = curr;
+        curr = curr->next;
+    }
+
+    vm_region_t* free_a = NULL;
+    vm_region_t* free_b = NULL;
+    vm_region_t* merged = NULL;
+
+    if (prev && vm_region_end(prev) == addr && prev->prot == prot) {
+        prev->length += len;
+        free_a = node;
+        merged = prev;
+    } else {
+        node->start = addr;
+        node->length = len;
+        node->prot = prot;
+        node->next = curr;
+        if (prev) prev->next = node;
+        else proc->vm_regions = node;
+        proc->vm_region_count++;
+        merged = node;
+    }
+
+    if (curr && vm_region_end(merged) == curr->start && merged->prot == curr->prot) {
+        merged->length += curr->length;
+        merged->next = curr->next;
+        free_b = curr;
+        if (proc->vm_region_count > 0) proc->vm_region_count--;
+    }
+
     spin_unlock_irqrestore(&proc->lock, flags);
+    if (free_a) kfree(free_a);
+    if (free_b) kfree(free_b);
     *out_addr = addr;
     return 0;
 }
@@ -125,56 +166,78 @@ int process_vm_unmap(process_t* proc, uint64_t addr, uint64_t length) {
     if ((addr & (PAGE_SIZE - 1)) != 0) return -NEKO_EINVAL;
     if (!vm_round_length(length, &len)) return -NEKO_EINVAL;
     if (addr < VM_ARENA_BASE || addr > VM_ARENA_END - len) return -NEKO_EINVAL;
-    uint64_t start = addr, end = addr + len;
+    uint64_t total_end = addr + len;
 
-    /* At most one region can contain the start boundary and need a split. */
+    /* Process in bounded 1 MiB (256-page) chunks so we never issue cross-CPU
+     * TLB shootdown IPIs while holding proc->lock with IRQs disabled (which
+     * deadlocks SMP threads spinning on proc->lock) and only do one shootdown
+     * per chunk instead of one per 4 KiB page. */
+    const uint64_t chunk_bytes = (uint64_t)VM_UNMAP_BATCH_PAGES * PAGE_SIZE;
     vm_region_t* spare = (vm_region_t*)kzalloc(sizeof(*spare));
     if (!spare) return -NEKO_ENOMEM;
 
-    uint64_t flags = spin_lock_irqsave(&proc->lock);
-    vm_region_t** link = &proc->vm_regions;
-    while (*link) {
-        vm_region_t* r = *link;
-        uint64_t r_end = vm_region_end(r);
-        if (r_end <= start) { link = &r->next; continue; }
-        if (r->start >= end) break;
-        uint64_t ov_s = r->start > start ? r->start : start;
-        uint64_t ov_e = r_end < end ? r_end : end;
-        vm_free_pages_locked(proc, ov_s, ov_e);
-        if (ov_s == r->start && ov_e == r_end) {
-            /* Whole region removed. */
-            *link = r->next;
-            kfree(r);
-            if (proc->vm_region_count > 0) proc->vm_region_count--;
-            continue;
+    for (uint64_t start = addr; start < total_end; ) {
+        uint64_t end = (total_end - start > chunk_bytes) ? (start + chunk_bytes) : total_end;
+        if (!spare) {
+            spare = (vm_region_t*)kzalloc(sizeof(*spare));
+            if (!spare) return -NEKO_ENOMEM;
         }
-        if (ov_s == r->start) {
-            /* Trim from the front. */
-            r->start = ov_e;
-            r->length = r_end - ov_e;
-            link = &r->next;
-            continue;
-        }
-        if (ov_e == r_end) {
-            /* Trim from the back. */
+        phys_addr_t batch[VM_UNMAP_BATCH_PAGES];
+        size_t batch_n = 0;
+
+        uint64_t flags = spin_lock_irqsave(&proc->lock);
+        vm_region_t** link = &proc->vm_regions;
+        while (*link) {
+            vm_region_t* r = *link;
+            uint64_t r_end = vm_region_end(r);
+            if (r_end <= start) { link = &r->next; continue; }
+            if (r->start >= end) break;
+            uint64_t ov_s = r->start > start ? r->start : start;
+            uint64_t ov_e = r_end < end ? r_end : end;
+            vm_unmap_pages_collect_locked(proc, ov_s, ov_e, batch, &batch_n);
+            if (ov_s == r->start && ov_e == r_end) {
+                /* Whole region removed. */
+                *link = r->next;
+                kfree(r);
+                if (proc->vm_region_count > 0) proc->vm_region_count--;
+                continue;
+            }
+            if (ov_s == r->start) {
+                /* Trim from the front. */
+                r->start = ov_e;
+                r->length = r_end - ov_e;
+                link = &r->next;
+                continue;
+            }
+            if (ov_e == r_end) {
+                /* Trim from the back. */
+                r->length = ov_s - r->start;
+                link = &r->next;
+                continue;
+            }
+            /* Split: keep the left piece in r, add the right piece after it. */
+            vm_region_t* right = spare;
+            spare = NULL;
+            right->start = ov_e;
+            right->length = r_end - ov_e;
+            right->prot = r->prot;
+            right->reserved = 0;
+            right->next = r->next;
             r->length = ov_s - r->start;
-            link = &r->next;
-            continue;
+            r->next = right;
+            proc->vm_region_count++;
+            link = &right->next;
         }
-        /* Split: keep the left piece in r, add the right piece after it. */
-        vm_region_t* right = spare;
-        spare = NULL;
-        right->start = ov_e;
-        right->length = r_end - ov_e;
-        right->prot = r->prot;
-        right->reserved = 0;
-        right->next = r->next;
-        r->length = ov_s - r->start;
-        r->next = right;
-        proc->vm_region_count++;
-        link = &right->next;
+        spin_unlock_irqrestore(&proc->lock, flags);
+
+        if (batch_n > 0) {
+            vmm_tlb_shootdown(proc->pml4, 0);
+            for (size_t i = 0; i < batch_n; ++i) {
+                pmm_free_page(batch[i]);
+            }
+        }
+        start = end;
     }
-    spin_unlock_irqrestore(&proc->lock, flags);
     if (spare) kfree(spare);
     return 0;
 }
@@ -190,18 +253,21 @@ static bool vma_covers_locked(process_t* proc, uint64_t start, uint64_t end) {
     return cur >= end;
 }
 
-/* Rewrite PTEs in [start, end) to match prot. Caller holds process->lock. */
-static void vm_apply_prot_locked(process_t* proc, uint64_t start, uint64_t end,
+/* Rewrite PTEs in [start, end) to match prot (caller shoots down TLB after
+ * releasing process->lock). Returns true if any present PTE was modified. */
+static bool vm_apply_prot_locked(process_t* proc, uint64_t start, uint64_t end,
                                  uint32_t prot) {
     uint64_t flags = pte_flags_for_prot(prot);
+    bool touched = false;
     for (uint64_t va = start; va < end; va += PAGE_SIZE) {
         phys_addr_t phys = 0;
         if (!vmm_virt_to_phys(proc->pml4, va, &phys)) continue;
         phys_addr_t page = phys & ~(phys_addr_t)(PAGE_SIZE - 1);
         if (vmm_map_page(proc->pml4, va, page, flags)) {
-            vmm_tlb_shootdown(proc->pml4, va);
+            touched = true;
         }
     }
+    return touched;
 }
 
 int process_vm_protect(process_t* proc, uint64_t addr, uint64_t length,
@@ -233,6 +299,7 @@ int process_vm_protect(process_t* proc, uint64_t addr, uint64_t length,
         return -NEKO_ENOENT;
     }
 
+    bool need_shootdown = false;
     vm_region_t** link = &proc->vm_regions;
     while (*link) {
         vm_region_t* r = *link;
@@ -241,7 +308,7 @@ int process_vm_protect(process_t* proc, uint64_t addr, uint64_t length,
         if (r->start >= end) break;
         uint64_t ov_s = r->start > start ? r->start : start;
         uint64_t ov_e = r_end < end ? r_end : end;
-        vm_apply_prot_locked(proc, ov_s, ov_e, prot);
+        if (vm_apply_prot_locked(proc, ov_s, ov_e, prot)) need_shootdown = true;
         if (ov_s == r->start && ov_e == r_end) {
             r->prot = prot;
             link = &r->next;
@@ -287,6 +354,9 @@ int process_vm_protect(process_t* proc, uint64_t addr, uint64_t length,
         link = &pieces[npieces - 1]->next;
     }
     spin_unlock_irqrestore(&proc->lock, flags);
+    if (need_shootdown) {
+        vmm_tlb_shootdown(proc->pml4, 0);
+    }
     for (int i = spare_next; i < 4; ++i) kfree(spare[i]);
     return 0;
 }

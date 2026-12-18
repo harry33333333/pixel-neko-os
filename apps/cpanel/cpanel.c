@@ -464,7 +464,9 @@ static void app_update_metrics(cpanel_app_t* app) {
 
 static int app_ensure_fb(cpanel_app_t* app, int w, int h) {
     if (w <= 0 || h <= 0) return 0;
-    size_t need = (size_t)w * (size_t)h;
+    size_t bpp = (app->surf.format == PXE_CANVAS_RGB32) ? 4u : 1u;
+    size_t pitch = (size_t)w * bpp;
+    size_t need = pitch * (size_t)h;
     if (need > app->fb_cap) {
         uint8_t* nb = (uint8_t*)realloc(app->fb, need);
         if (!nb) return 0;
@@ -475,8 +477,8 @@ static int app_ensure_fb(cpanel_app_t* app, int w, int h) {
     app->fbs.width = w;
     app->fbs.height = h;
     app->fbs.stride = w;
-    app->fbs.pitch = w;
-    app->fbs.format = PXE_CANVAS_PAL8;
+    app->fbs.pitch = (int)pitch;
+    app->fbs.format = app->surf.format;
     return 1;
 }
 
@@ -515,11 +517,12 @@ static void app_render(cpanel_app_t* app) {
 
     pxe_fill_rect(&app->fbs, 0, 0, w, content_h, PXE_COL_LIGHT_GRAY);
 
+    size_t bpp = (app->fbs.format == PXE_CANVAS_RGB32) ? 4u : 1u;
     if (app->active_tab == CPANEL_TAB_GENERAL) {
         int ox = (w - CPANEL_GENERAL_PANEL_W) / 2;
         if (ox < 0) ox = 0;
         pxe_win_surface_t panel = app->fbs;
-        panel.pixels = (uint8_t*)app->fbs.pixels + ox;
+        panel.pixels = (uint8_t*)app->fbs.pixels + (size_t)ox * bpp;
         panel.width = CPANEL_GENERAL_PANEL_W;
         cpanel_general_render(&app->gen, &panel);
     } else if (app->active_tab == CPANEL_TAB_NET) {
@@ -529,6 +532,7 @@ static void app_render(cpanel_app_t* app) {
     }
 
     /* Blit the visible body slice from the off-screen canvas. */
+    size_t row_bytes = (size_t)w * bpp;
     for (int row = 0; row < body_h; row++) {
         int sy = row + scroll;
         if (sy < 0 || sy >= content_h) break;
@@ -536,7 +540,7 @@ static void app_render(cpanel_app_t* app) {
                        (size_t)(body_y + row) * (size_t)app->surf.pitch;
         uint8_t* src = (uint8_t*)app->fbs.pixels +
                        (size_t)sy * (size_t)app->fbs.pitch;
-        memcpy(dst, src, (size_t)w);
+        memcpy(dst, src, row_bytes);
     }
 
     if (content_h > body_h && body_h > 32 && w > 24) {
@@ -596,7 +600,7 @@ int main(int argc, char** argv) {
     desc.h = 456;
     desc.min_w = 480;
     desc.min_h = 400;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_CENTERED | PXE_WIN_NO_MAXIMIZE;
     strcpy(desc.title, app.zh ? "控制面板" : "Control Panel");
 
@@ -668,7 +672,7 @@ int main(int argc, char** argv) {
                 memset(&ps, 0, sizeof(ps));
                 ps.width = CPANEL_GENERAL_PANEL_W;
                 ps.height = app.gen.content_h;
-                ps.format = PXE_CANVAS_PAL8;
+                ps.format = app.surf.format;
                 if (cpanel_general_event(&app.gen, &lev, &ps, app.win_id)) {
                     dirty = 1;
                 }

@@ -568,7 +568,7 @@ int main(int argc, char** argv) {
     desc.h = 300;
     desc.min_w = 240;
     desc.min_h = 180;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_RESIZABLE;
     strcpy(desc.title, NP_TR(ed, "记事本 - 未命名", "Notepad - Untitled"));
 

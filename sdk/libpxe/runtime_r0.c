@@ -251,9 +251,15 @@ void free(void* ptr) {
  * GUI & Windowing (<pxe/gui.h>)
  * ========================================================================= */
 
+int __pxe_ttf_metrics_active = 0;
+
 int pxe_win_create(const pxe_win_desc_t* desc, pxe_win_surface_t* out_surface) {
-    return (__pxe_r0_api && __pxe_r0_api->win_create)
+    int rc = (__pxe_r0_api && __pxe_r0_api->win_create)
         ? __pxe_r0_api->win_create(desc, out_surface) : -1;
+    if (rc >= 0 && desc && desc->format == PXE_CANVAS_RGB32) {
+        __pxe_ttf_metrics_active = 1;
+    }
+    return rc;
 }
 
 int pxe_win_destroy(int win_id) {
@@ -347,7 +353,9 @@ const void* __pxe_get_cjk_font_table(void) {
 int pxe_ttf_available(void) {
     if (__pxe_r0_api &&
         __pxe_r0_api->struct_size >= sizeof(pxe_ring0_api_t) &&
-        __pxe_r0_api->get_ttf_shm) {
+        __pxe_r0_api->get_ttf_shm &&
+        __pxe_r0_api->draw_text_ttf &&
+        __pxe_r0_api->measure_text_ttf) {
         size_t sz = 0;
         return (__pxe_r0_api->get_ttf_shm(&sz) != (const void*)0 && sz > 0) ? 1 : 0;
     }

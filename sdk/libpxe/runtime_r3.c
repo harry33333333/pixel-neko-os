@@ -494,8 +494,14 @@ void* realloc(void* ptr, size_t size) {
  * GUI & Windowing (<pxe/gui.h>)
  * ========================================================================= */
 
+int __pxe_ttf_metrics_active = 0;
+
 int pxe_win_create(const pxe_win_desc_t* desc, pxe_win_surface_t* out_surface) {
-    return (int)_pxe_syscall2(NEKO_SYSCALL_WIN_CREATE, (long)desc, (long)out_surface);
+    int rc = (int)_pxe_syscall2(NEKO_SYSCALL_WIN_CREATE, (long)desc, (long)out_surface);
+    if (rc >= 0 && desc && desc->format == PXE_CANVAS_RGB32) {
+        __pxe_ttf_metrics_active = 1;
+    }
+    return rc;
 }
 
 int pxe_win_destroy(int win_id) {

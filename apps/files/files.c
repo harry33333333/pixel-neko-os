@@ -2041,7 +2041,7 @@ int main(int argc, char** argv) {
     desc.h = 340;
     desc.min_w = 380;
     desc.min_h = 220;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_RESIZABLE;
     strcpy(desc.title, FM_TR(fm, "文件管理", "File Manager"));
 

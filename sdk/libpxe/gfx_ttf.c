@@ -16,8 +16,19 @@ extern void  free(void* ptr);
 
 static ttf_engine_ctx_t s_r3_ttf_ctx;
 static int              s_r3_ttf_attempted = 0;
+static volatile uint32_t s_r3_ttf_lock = 0;
 
-static int pxe_ttf_ensure_init(void) {
+static inline void pxe_ttf_lock(void) {
+    while (__atomic_exchange_n(&s_r3_ttf_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+
+static inline void pxe_ttf_unlock(void) {
+    __atomic_store_n(&s_r3_ttf_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static int pxe_ttf_ensure_init_locked(void) {
     if (s_r3_ttf_ctx.ready) return 1;
     if (s_r3_ttf_attempted) return 0;
     s_r3_ttf_attempted = 1;
@@ -31,14 +42,14 @@ static int pxe_ttf_ensure_init(void) {
 }
 
 int pxe_ttf_available(void) {
-    return pxe_ttf_ensure_init();
+    if (__atomic_load_n(&s_r3_ttf_ctx.ready, __ATOMIC_ACQUIRE)) return 1;
+    pxe_ttf_lock();
+    int ok = pxe_ttf_ensure_init_locked();
+    pxe_ttf_unlock();
+    return ok;
 }
 
-int pxe_text_width_ttf(const char* text, int size_px, uint32_t flags) {
-    if (!text) return 0;
-    if (!pxe_ttf_ensure_init()) {
-        return (size_px > 0 && size_px <= 12) ? pxe_text_width_small(text) : pxe_text_width(text);
-    }
+static int pxe_text_width_ttf_locked(const char* text, int size_px, uint32_t flags) {
     if (size_px <= 0) size_px = 14;
     int use_lcd = !(flags & PXE_FONT_FLAG_GRAYSCALE);
 
@@ -73,6 +84,18 @@ int pxe_text_width_ttf(const char* text, int size_px, uint32_t flags) {
         prev_fid = g->face_id;
     }
     return (cur_w > max_w) ? cur_w : max_w;
+}
+
+int pxe_text_width_ttf(const char* text, int size_px, uint32_t flags) {
+    if (!text) return 0;
+    pxe_ttf_lock();
+    if (!pxe_ttf_ensure_init_locked()) {
+        pxe_ttf_unlock();
+        return (size_px > 0 && size_px <= 12) ? pxe_text_width_small(text) : pxe_text_width(text);
+    }
+    int w = pxe_text_width_ttf_locked(text, size_px, flags);
+    pxe_ttf_unlock();
+    return w;
 }
 
 static void pxe_draw_glow_halo(const pxe_win_surface_t* surf, int x, int y, int w, int h) {
@@ -112,18 +135,20 @@ void pxe_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
     if (size_px <= 0) size_px = 14;
 
     /* PAL8 surfaces or unavailable TTF pool fall back cleanly to bitmap rendering */
-    if (surf->format != PXE_CANVAS_RGB32 || !pxe_ttf_ensure_init()) {
+    pxe_ttf_lock();
+    if (surf->format != PXE_CANVAS_RGB32 || !pxe_ttf_ensure_init_locked()) {
+        pxe_ttf_unlock();
         if (size_px <= 12) pxe_draw_text_small(surf, x, y, text, rgb32_fg);
         else               pxe_draw_text(surf, x, y, text, rgb32_fg);
         return;
     }
 
-    uint32_t fg = (rgb32_fg <= 255u) ? pxe_palette_to_rgb32((uint8_t)rgb32_fg) : (rgb32_fg & 0x00FFFFFFu);
+    uint32_t fg = rgb32_fg & 0x00FFFFFFu;
     int use_lcd = !(flags & PXE_FONT_FLAG_GRAYSCALE);
     int use_bgr = ((flags & PXE_FONT_FLAG_BGR) != 0u);
 
     if (flags & PXE_FONT_FLAG_GLOW) {
-        int tw = pxe_text_width_ttf(text, size_px, flags);
+        int tw = pxe_text_width_ttf_locked(text, size_px, flags);
         pxe_draw_glow_halo(surf, x, y, tw, size_px + 2);
     }
 
@@ -193,4 +218,6 @@ void pxe_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
         prev_gid = g->glyph_idx;
         prev_fid = g->face_id;
     }
+    pxe_ttf_unlock();
 }
+

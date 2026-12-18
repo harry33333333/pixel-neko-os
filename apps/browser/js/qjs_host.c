@@ -24,7 +24,7 @@ void neko_js_config_init(neko_js_config_t *cfg)
     cfg->memory_limit = NEKO_JS_DEFAULT_MEMORY_LIMIT;
     cfg->slow_script_ms = NEKO_JS_DEFAULT_SLOW_SCRIPT_MS;
     cfg->hard_script_ms = 0;
-    cfg->gc_threshold_kb = 8192;
+    cfg->gc_threshold_kb = 4096;
     cfg->background = 0;
 }
 
@@ -906,7 +906,7 @@ neko_js_t *neko_js_create(struct lxb_html_document *doc, const char *url,
     if (c.slow_script_ms == 0)
         c.slow_script_ms = NEKO_JS_DEFAULT_SLOW_SCRIPT_MS;
     if (c.gc_threshold_kb == 0)
-        c.gc_threshold_kb = 8192;
+        c.gc_threshold_kb = 4096;
 
     js = (neko_js_t *)calloc(1, sizeof(*js));
     if (!js)

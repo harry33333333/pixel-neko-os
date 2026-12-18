@@ -73,6 +73,10 @@ uint64_t pxe_mimalloc_resident(void);    /* process_resident_bytes (kernel) */
  * does not free live allocations.  Safe to call from any thread; returns 0. */
 int pxe_mimalloc_trim(void);
 
+/* Tune mimalloc page/arena purge delays (in milliseconds and multiplier).
+ * Pass a negative value to leave an option unchanged. */
+void pxe_mimalloc_configure_purge(long purge_delay_ms, long arena_purge_mult);
+
 /* "3.7.2" (same as PXE_MIMALLOC_UPSTREAM_VERSION). */
 const char* pxe_mimalloc_version(void);
 

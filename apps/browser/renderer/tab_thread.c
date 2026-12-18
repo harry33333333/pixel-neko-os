@@ -28,6 +28,12 @@
 
 #define TAB_URL_MAX 1024
 #define TAB_USER_AGENT_MAX 192
+#define TAB_MAX_INFLIGHT_FRAMES 2
+
+typedef struct tab_frame_budget {
+    volatile int inflight;
+    volatile int refs;
+} tab_frame_budget_t;
 
 typedef struct tab_thread {
     bshell_tab_config_t cfg;
@@ -59,6 +65,10 @@ typedef struct tab_thread {
     uint32_t tab_id;
     uint64_t last_work_ms;
     uint64_t last_raf_ms;
+    uint64_t last_paint_ms;
+    int scripts_active;
+    int frame_deferred;
+    tab_frame_budget_t *frame_budget;
     int title_sent;
     char last_hover_url[TAB_URL_MAX];
     char last_title[TAB_URL_MAX];
@@ -666,6 +676,7 @@ static void tab_js_destroy(tab_thread_t *t)
     free(t->js_cookie);
     t->js_cookie = NULL;
     t->js_hover_node = NULL;
+    t->scripts_active = 0;
 }
 
 static void tab_js_reset(tab_thread_t *t)
@@ -733,7 +744,7 @@ static void tab_js_reset(tab_thread_t *t)
     /* Queue document scripts for incremental execution in tab_main() so the
      * first frame displays immediately and user input is never blocked by a
      * long chain of synchronous external script downloads. */
-    (void)neko_js_begin_document_scripts(js);
+    t->scripts_active = (neko_js_begin_document_scripts(js) > 0) ? 1 : 0;
     neko_js_tick(js, tab_now_ms());
 }
 
@@ -790,9 +801,22 @@ static neko_renderer *tab_make_renderer(tab_thread_t *t)
     return r;
 }
 
+static void tab_trim_memory(void)
+{
+    if(g_platform_set && g_platform.trim_memory)
+        g_platform.trim_memory(g_platform.user);
+}
+
 static void frame_release(bframe_t *self)
 {
     if(!self) return;
+    tab_frame_budget_t *b = (tab_frame_budget_t *)self->user;
+    if(b)
+    {
+        __atomic_sub_fetch(&b->inflight, 1, __ATOMIC_RELEASE);
+        if(__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0)
+            free(b);
+    }
     free(self->pixels);
     free(self);
 }
@@ -800,6 +824,12 @@ static void frame_release(bframe_t *self)
 static void tab_render_frame(tab_thread_t *t)
 {
     if(!t || !t->r) return;
+    if(t->frame_budget &&
+       __atomic_load_n(&t->frame_budget->inflight, __ATOMIC_ACQUIRE) >= TAB_MAX_INFLIGHT_FRAMES)
+    {
+        t->frame_deferred = 1;
+        return;
+    }
     if(neko_renderer_layout(t->r) != 0) return;
     int w = 0, h = 0;
     neko_renderer_get_device_size(t->r, &w, &h);
@@ -812,6 +842,12 @@ static void tab_render_frame(tab_thread_t *t)
     fr->width = (uint32_t)w; fr->height = (uint32_t)h; fr->stride = (uint32_t)w;
     fr->seq = ++t->frame_seq;
     fr->release = frame_release;
+    if(t->frame_budget)
+    {
+        __atomic_add_fetch(&t->frame_budget->refs, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&t->frame_budget->inflight, 1, __ATOMIC_ACQ_REL);
+        fr->user = t->frame_budget;
+    }
     neko_renderer_render_into(t->r, fr->pixels, w, w, h, -1, NULL, 0);
     int sx = 0, sy = 0, cw = 0, ch = 0;
     neko_renderer_get_scroll(t->r, &sx, &sy);
@@ -821,6 +857,8 @@ static void tab_render_frame(tab_thread_t *t)
     m.type = BMSG_FRAME;
     m.ptr = fr;
     m.a = sy; m.b = ch; m.c = sx; m.d = cw;
+    t->frame_deferred = 0;
+    t->last_paint_ms = tab_now_ms();
     tab_post(t, &m);
 }
 
@@ -863,6 +901,7 @@ static void tab_load_url(tab_thread_t *t, const char *url, int push, int plain_t
     tab_msg_simple(t, BMSG_PROGRESS, 100, 0, 0, 0);
     int lrc = neko_renderer_load_html(t->r, resp.data, resp.len, ct, final_url);
     if(resp.release) resp.release(&resp);
+    tab_trim_memory();
     if(lrc != 0)
     {
         tab_post_error(t, BNAV_ERR_OTHER, final_url, neko_renderer_last_error(t->r));
@@ -898,6 +937,7 @@ static void tab_discard_renderer(tab_thread_t *t)
         t->r = NULL;
     }
     t->discarded = 1;
+    tab_trim_memory();
 }
 
 /* ---------------- input handling ---------------- */
@@ -1179,6 +1219,7 @@ static void tab_process_pending(tab_thread_t *t, int *did_work)
 #ifdef NEKO_TAB_HAVE_JS
         if(t->js) neko_js_cancel_document_scripts((neko_js_t *)t->js);
 #endif
+        t->scripts_active = 0;
         tab_msg_simple(t, BMSG_LOADING, 0, 0, 0, 0);
     }
     if(do_discard)
@@ -1354,7 +1395,7 @@ static void *tab_main(void *arg)
         {
             /* Step one pending document script per loop iteration when no user
              * input arrived in this cycle so clicks/typing stay responsive. */
-            if(!had_input)
+            if(!had_input && t->scripts_active)
             {
                 int sr = neko_js_step_document_scripts((neko_js_t *)t->js);
                 if(sr < 0)
@@ -1367,6 +1408,12 @@ static void *tab_main(void *arg)
                 else if(sr > 0)
                 {
                     did_work = 1;
+                }
+                else
+                {
+                    t->scripts_active = 0;
+                    neko_js_gc((neko_js_t *)t->js);
+                    tab_trim_memory();
                 }
             }
             uint64_t now = tab_now_ms();
@@ -1386,12 +1433,19 @@ static void *tab_main(void *arg)
             }
         }
 #endif
-        if(t->r && neko_renderer_needs_layout(t->r))
+        if(t->r && (neko_renderer_needs_layout(t->r) || t->frame_deferred))
         {
-            tab_post_title(t);
-            tab_render_frame(t);
-            tab_post_frame_update_time(t);
-            did_work = 1;
+            uint64_t now_p = tab_now_ms();
+            /* While document scripts are actively executing, coalesce DOM
+             * mutations into ~150 ms progressive repaints instead of rebuilding
+             * the full litehtml tree and allocating a 3 MiB frame per script. */
+            if(!t->scripts_active || had_input || now_p >= t->last_paint_ms + 150)
+            {
+                tab_post_title(t);
+                tab_render_frame(t);
+                tab_post_frame_update_time(t);
+                did_work = 1;
+            }
         }
         if(!did_work && !had_input)
             tab_sleep_ms(pending_work ? 4 : 8);
@@ -1415,6 +1469,8 @@ void *neko_tab_thread_create(const bshell_tab_config_t *cfg)
     t->in_q = cfg->in_q;
     t->out_q = cfg->out_q;
     t->tab_id = cfg->tab_id;
+    t->frame_budget = (tab_frame_budget_t *)calloc(1, sizeof(*t->frame_budget));
+    if(t->frame_budget) t->frame_budget->refs = 1;
     pthread_mutex_init(&t->lock, NULL);
     snprintf(t->current_url, sizeof(t->current_url), "%s", cfg->url ? cfg->url : "");
     t->last_work_ms = tab_now_ms();
@@ -1456,6 +1512,8 @@ void neko_tab_thread_destroy(void *handle)
         tab_discard_renderer(t);
     }
     pthread_mutex_destroy(&t->lock);
+    if(t->frame_budget && __atomic_sub_fetch(&t->frame_budget->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        free(t->frame_budget);
     free(t);
 }
 

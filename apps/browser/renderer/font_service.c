@@ -26,6 +26,8 @@ typedef struct neko_face {
     int       italic;
     uint8_t  *data;
     size_t    len;
+    int       owns_data;
+    int       is_system;
     stbtt_fontinfo info;
     int       asc, desc, gap; /* font units */
     int       order;
@@ -126,8 +128,23 @@ static void face_free(neko_face *f)
     if(!f) return;
     free(f->family);
     free(f->family_key);
-    free(f->data);
+    if(f->owns_data) free(f->data);
     free(f);
+}
+
+void neko_fonts_clear_document_faces(neko_font_service *fs)
+{
+    if(!fs) return;
+    size_t out = 0;
+    for(size_t i = 0; i < fs->face_count; i++)
+    {
+        neko_face *f = fs->faces[i];
+        if(f && !f->is_system)
+            face_free(f);
+        else
+            fs->faces[out++] = f;
+    }
+    fs->face_count = out;
 }
 
 void neko_fonts_destroy(neko_font_service *fs)
@@ -296,47 +313,63 @@ static int sfnt_validate(const uint8_t *data, size_t len, int offset)
 }
 
 static int register_face_data(neko_font_service *fs, const char *family, int weight, int italic,
-                              const uint8_t *data, size_t len, const char *unicode_range)
+                              const uint8_t *data, size_t len, const char *unicode_range,
+                              int borrow_data, int is_system)
 {
     if(!fs || !family || !data || len < 12) return -1;
-    uint8_t *copy = (uint8_t *)malloc(len);
-    if(!copy) return -1;
-    memcpy(copy, data, len);
+    uint8_t *buf = NULL;
+    int owns = 0;
 
-    /* WOFF2? decode first. */
-    if(len >= 4 && copy[0] == 'w' && copy[1] == 'O' && copy[2] == 'F' && copy[3] == '2')
+    /* WOFF2? decode first (always produces an owned TTF buffer). */
+    if(len >= 4 && data[0] == 'w' && data[1] == 'O' && data[2] == 'F' && data[3] == '2')
     {
         uint8_t *ttf = NULL; size_t ttf_len = 0;
-        if(neko_woff2_decode(copy, len, &ttf, &ttf_len) == 0 && ttf && ttf_len >= 12)
+        if(neko_woff2_decode(data, len, &ttf, &ttf_len) == 0 && ttf && ttf_len >= 12)
         {
-            free(copy);
-            copy = ttf; len = ttf_len;
+            buf = ttf; len = ttf_len; owns = 1;
         }
         else
         {
             free(ttf);
-            free(copy);
             return -1;
         }
     }
+    else if(borrow_data)
+    {
+        /* Caller guarantees read-only buffer outlives this font service (e.g.
+         * kernel TTF SHM or process-wide font cache). Zero copy. */
+        buf = (uint8_t *)data;
+        owns = 0;
+    }
+    else
+    {
+        buf = (uint8_t *)malloc(len);
+        if(!buf) return -1;
+        memcpy(buf, data, len);
+        owns = 1;
+    }
+
     /* WOFF1 / EOT / non-SFNT data: stbtt_GetFontOffsetForIndex returns -1,
      * which must be rejected before calling stbtt_InitFont. */
-    if(len < 12) { free(copy); return -1; }
-    int font_offset = stbtt_GetFontOffsetForIndex(copy, 0);
-    if(!sfnt_validate(copy, len, font_offset))
+    if(len < 12) { if(owns) free(buf); return -1; }
+    int font_offset = stbtt_GetFontOffsetForIndex(buf, 0);
+    if(!sfnt_validate(buf, len, font_offset))
     {
-        free(copy);
+        if(owns) free(buf);
         return -1;
     }
     neko_face *face = (neko_face *)calloc(1, sizeof(*face));
-    if(!face) { free(copy); return -1; }
-    if(!stbtt_InitFont(&face->info, copy, font_offset))
+    if(!face) { if(owns) free(buf); return -1; }
+    if(!stbtt_InitFont(&face->info, buf, font_offset))
     {
-        free(copy); free(face);
+        if(owns) free(buf);
+        free(face);
         return -1;
     }
     stbtt_GetFontVMetrics(&face->info, &face->asc, &face->desc, &face->gap);
-    face->data = copy; face->len = len;
+    face->data = buf; face->len = len;
+    face->owns_data = owns;
+    face->is_system = is_system ? 1 : 0;
     face->family = xstrdup(family);
     {
         char key[160];
@@ -365,7 +398,7 @@ static int register_face_data(neko_font_service *fs, const char *family, int wei
 int neko_fonts_add_face(neko_font_service *fs, const char *family, int weight, int italic,
                         const uint8_t *data, size_t len, const char *unicode_range)
 {
-    return register_face_data(fs, family, weight, italic, data, len, unicode_range);
+    return register_face_data(fs, family, weight, italic, data, len, unicode_range, 0, 0);
 }
 
 int neko_fonts_load_file(neko_font_service *fs, const char *family, int weight, int italic, const char *path)
@@ -378,7 +411,8 @@ int neko_fonts_load_file(neko_font_service *fs, const char *family, int weight, 
         if(release) release(cookie);
         return -1;
     }
-    int rc = register_face_data(fs, family, weight, italic, data, len, NULL);
+    int borrow = (release == NULL) ? 1 : 0;
+    int rc = register_face_data(fs, family, weight, italic, data, len, NULL, borrow, 1);
     if(release) release(cookie);
     return rc;
 }

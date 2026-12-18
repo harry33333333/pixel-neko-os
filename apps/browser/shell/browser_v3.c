@@ -10,6 +10,7 @@
 #include <pxe/sys.h>
 #include <pxe/str.h>
 #include <pxe/mem.h>
+#include <pxe/mimalloc.h>
 #include <pxe/fs.h>
 #include <pxe/thread.h>
 #include <stdio.h>
@@ -105,6 +106,7 @@ static void ad_tab_destroy(void* backend, void* handle) {
     neko_tab_thread_destroy(handle);
     if (tab_id) browser_renderer_platform_tab_unregister(tab_id);
     ad_forget_handle(handle);
+    (void)pxe_mimalloc_trim();
 }
 static void ad_tab_navigate(void* backend, void* handle, const char* url) {
     (void)backend;
@@ -132,6 +134,7 @@ static void ad_tab_stop(void* backend, void* handle) {
 static void ad_tab_discard(void* backend, void* handle) {
     (void)backend;
     neko_tab_thread_discard(handle);
+    (void)pxe_mimalloc_trim();
 }
 static void ad_tab_view_source(void* backend, void* handle, const char* url) {
     (void)backend;
@@ -249,6 +252,7 @@ static void plat_clear_data(void* user, unsigned mask) {
         bnet_storage_clear_all(bnet_storage_global());
         (void)bnet_storage_flush(bnet_storage_global());
     }
+    (void)pxe_mimalloc_trim();
 }
 
 static int plat_cookie_sites(void* user, bshell_cookie_site_t* out, int max) {
@@ -382,8 +386,6 @@ static void cv_vline(void* user, int x, int y, int h, uint32_t color) {
     if (h > 0) pxe_draw_vline(&g_surf, x, y, h, color);
 }
 
-static int cp_width(uint32_t cp) { return cp < 0x80 ? 8 : 16; }
-
 static size_t utf8_step(const unsigned char* p, uint32_t* out_cp) {
     unsigned char c = p[0];
     size_t n = 1;
@@ -400,14 +402,21 @@ static size_t utf8_step(const unsigned char* p, uint32_t* out_cp) {
 static void cv_text(void* user, int x, int y, int max_w, const char* text, uint32_t fg) {
     (void)user;
     if (!text || !text[0]) return;
-    if (max_w <= 0) { pxe_draw_text(&g_surf, x, y, text, fg); return; }
+    if (max_w <= 0 || pxe_text_width(text) <= max_w) {
+        pxe_draw_text(&g_surf, x, y, text, fg);
+        return;
+    }
     char buf[1024];
     int w = 0, o = 0;
     const unsigned char* p = (const unsigned char*)text;
     while (*p && o < (int)sizeof(buf) - 5) {
         uint32_t cp = 0;
         size_t n = utf8_step(p, &cp);
-        int cw = cp_width(cp);
+        char ch[5];
+        memcpy(ch, p, n);
+        ch[n] = 0;
+        int cw = pxe_text_width(ch);
+        if (cw <= 0) cw = (cp < 0x80u) ? 8 : 14;
         if (w + cw > max_w) break;
         memcpy(buf + o, p, n);
         o += (int)n;
@@ -612,10 +621,16 @@ int main(int argc, char** argv) {
     ops.tab_view_source = ad_tab_view_source;
     ops.shutdown = ad_shutdown;
 
+    /* Tune mimalloc to return freed pages promptly (250 ms page purge, 500 ms
+     * arena purge) and cap the in-memory HTTP cache to 16 MiB so read-only
+     * Live CD sessions do not pin up to 64 MiB of cached network bodies. */
+    pxe_mimalloc_configure_purge(250, 2);
+
     /* Network services: load cookies and flush them on exit. Cache/storage
      * globals self-initialise on first use. */
     (void)bcurl_transport_register();
     (void)bnet_transport_set_active_backend(BNET_BACKEND_CURL);
+    bnet_cache_set_memory_limit(bnet_cache_global(), 16u * 1024u * 1024u);
     (void)bnet_cookies_load();
     browser_renderer_platform_init();
 
@@ -647,6 +662,7 @@ int main(int argc, char** argv) {
         (void)bshell_navigate(&g_shell, url);
     }
 
+    uint64_t last_trim_ms = bnet_mono_ms();
     while (g_running) {
         pxe_event_t ev;
         pxe_event_t pending_mm;
@@ -676,7 +692,8 @@ int main(int argc, char** argv) {
         downloads_poll();
         bshell_tick(&g_shell);
         sync_external_settings();
-        (void)bnet_cookies_autosave_tick(bnet_mono_ms());
+        uint64_t now_ms = bnet_mono_ms();
+        (void)bnet_cookies_autosave_tick(now_ms);
         if (g_shell.quit_requested) break;
 
         if (bshell_take_dirty(&g_shell)) render_frame();
@@ -685,6 +702,11 @@ int main(int argc, char** argv) {
         int busy = (tab && tab->loading) || g_shell.mem_pressure > 0;
         for (int i = 0; i < BSHELL_MAX_DOWNLOADS && !busy; ++i)
             if (g_dl_jobs[i].job) busy = 1;
+        uint64_t trim_interval = g_shell.mem_pressure > 0 ? 2000ULL : 8000ULL;
+        if (now_ms >= last_trim_ms + trim_interval && (!tab || !tab->loading || g_shell.mem_pressure > 0)) {
+            (void)pxe_mimalloc_trim();
+            last_trim_ms = now_ms;
+        }
         pxe_sleep_ms(busy ? 4 : 8);
     }
 

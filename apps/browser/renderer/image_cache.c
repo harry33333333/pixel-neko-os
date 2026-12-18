@@ -19,6 +19,10 @@
 
 enum { IMG_FAILED = 0, IMG_BITMAP = 1, IMG_SVG = 2 };
 
+#define NEKO_IMAGE_MAX_DIM         4096
+#define NEKO_IMAGE_MAX_PIXELS      (8u * 1024u * 1024u)
+#define NEKO_IMAGE_CACHE_MAX_BYTES (24u * 1024u * 1024u)
+
 struct neko_image {
     char     *url;
     int       kind;
@@ -29,6 +33,7 @@ struct neko_image {
     /* cached SVG raster */
     uint32_t *raster;
     int       rw, rh;
+    uint64_t  last_use;
 };
 
 struct neko_image_cache {
@@ -36,6 +41,8 @@ struct neko_image_cache {
     void *user;
     neko_image **items;
     size_t count, cap;
+    size_t pixel_bytes;
+    uint64_t use_seq;
 };
 
 #define NEKO_ERR_STR ""
@@ -54,13 +61,38 @@ static uint32_t word_from_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
-static uint32_t *convert_rgba(const uint8_t *rgba, int w, int h)
+static int image_dims_ok(int w, int h)
 {
-    uint32_t *out = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
-    if(!out) return NULL;
+    return w > 0 && h > 0 && w <= NEKO_IMAGE_MAX_DIM && h <= NEKO_IMAGE_MAX_DIM &&
+           (uint64_t)w * (uint64_t)h <= (uint64_t)NEKO_IMAGE_MAX_PIXELS;
+}
+
+static uint32_t *decode_webp_pixels(const uint8_t *data, size_t len, int *out_w, int *out_h)
+{
+    int w = 0, h = 0;
+    if(!WebPGetInfo(data, len, &w, &h) || !image_dims_ok(w, h)) return NULL;
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    uint32_t *px = (uint32_t *)malloc(bytes);
+    if(!px) return NULL;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if(!WebPDecodeBGRAInto(data, len, (uint8_t *)px, bytes, w * 4))
+    {
+        free(px);
+        return NULL;
+    }
+#else
+    if(!WebPDecodeRGBAInto(data, len, (uint8_t *)px, bytes, w * 4))
+    {
+        free(px);
+        return NULL;
+    }
+    uint8_t *raw = (uint8_t *)px;
     for(size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++)
-        out[i] = word_from_rgba(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
-    return out;
+        px[i] = word_from_rgba(raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]);
+#endif
+    *out_w = w;
+    *out_h = h;
+    return px;
 }
 
 static int looks_like_svg(const uint8_t *data, size_t len)
@@ -104,42 +136,48 @@ neko_image *neko_image_decode(const uint8_t *data, size_t len, const char *url)
     if(len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0)
     {
         int w = 0, h = 0;
-        uint8_t *rgba = WebPDecodeRGBA(data, len, &w, &h);
-        if(rgba && w > 0 && h > 0)
+        uint32_t *px = decode_webp_pixels(data, len, &w, &h);
+        if(px)
         {
-            img->pixels = convert_rgba(rgba, w, h);
+            img->pixels = px;
             img->pxw = w; img->pxh = h; img->width = w; img->height = h;
-            WebPFree(rgba);
-            if(img->pixels) { img->kind = IMG_BITMAP; return img; }
+            img->kind = IMG_BITMAP;
+            return img;
         }
-        else if(rgba) WebPFree(rgba);
     }
 
-    /* PNG/JPEG/GIF via stb_image */
-    int w = 0, h = 0, comp = 0;
-    unsigned char *rgba = stbi_load_from_memory(data, (int)len, &w, &h, &comp, 4);
-    if(!rgba && w == 0 && len > 12)
+    /* PNG/JPEG/GIF/BMP via stb_image (single buffer, converted in-place) */
+    int iw = 0, ih = 0, icomp = 0;
+    int info_ok = stbi_info_from_memory(data, (int)len, &iw, &ih, &icomp);
+    if(!info_ok || image_dims_ok(iw, ih))
     {
-        /* stb_image fails for some WebP streams; try libwebp unconditionally */
-        int ww = 0, hh = 0;
-        uint8_t *wr = WebPDecodeRGBA(data, len, &ww, &hh);
-        if(wr && ww > 0 && hh > 0)
+        int w = 0, h = 0, comp = 0;
+        unsigned char *rgba = stbi_load_from_memory(data, (int)len, &w, &h, &comp, 4);
+        if(!rgba && w == 0 && len > 12)
         {
-            img->pixels = convert_rgba(wr, ww, hh);
-            img->pxw = ww; img->pxh = hh; img->width = ww; img->height = hh;
-            WebPFree(wr);
-            if(img->pixels) { img->kind = IMG_BITMAP; return img; }
+            /* stb_image fails for some WebP streams; try libwebp unconditionally */
+            int ww = 0, hh = 0;
+            uint32_t *px = decode_webp_pixels(data, len, &ww, &hh);
+            if(px)
+            {
+                img->pixels = px;
+                img->pxw = ww; img->pxh = hh; img->width = ww; img->height = hh;
+                img->kind = IMG_BITMAP;
+                return img;
+            }
         }
-        else if(wr) WebPFree(wr);
+        if(rgba && image_dims_ok(w, h))
+        {
+            uint32_t *px = (uint32_t *)(void *)rgba;
+            for(size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++)
+                px[i] = word_from_rgba(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
+            img->pixels = px;
+            img->pxw = w; img->pxh = h; img->width = w; img->height = h;
+            img->kind = IMG_BITMAP;
+            return img;
+        }
+        else if(rgba) stbi_image_free(rgba);
     }
-    if(rgba && w > 0 && h > 0)
-    {
-        img->pixels = convert_rgba(rgba, w, h);
-        img->pxw = w; img->pxh = h; img->width = w; img->height = h;
-        stbi_image_free(rgba);
-        if(img->pixels) { img->kind = IMG_BITMAP; return img; }
-    }
-    else if(rgba) stbi_image_free(rgba);
 
     img->kind = IMG_FAILED;
     return img;
@@ -169,6 +207,7 @@ void neko_image_cache_clear(neko_image_cache *cache)
     if(!cache) return;
     for(size_t i = 0; i < cache->count; i++) neko_image_destroy_decoded(cache->items[i]);
     cache->count = 0;
+    cache->pixel_bytes = 0;
 }
 
 void neko_image_cache_destroy(neko_image_cache *cache)
@@ -282,7 +321,13 @@ neko_image *neko_image_cache_get(neko_image_cache *cache, const char *url, const
 {
     if(!cache || !url || !*url) return NULL;
     for(size_t i = 0; i < cache->count; i++)
-        if(strcmp(cache->items[i]->url, url) == 0) return cache->items[i];
+    {
+        if(strcmp(cache->items[i]->url, url) == 0)
+        {
+            cache->items[i]->last_use = ++cache->use_seq;
+            return cache->items[i];
+        }
+    }
 
     neko_image *img = NULL;
     if((url[0] == 'd' || url[0] == 'D') && (url[1] == 'a' || url[1] == 'A') &&
@@ -319,6 +364,32 @@ neko_image *neko_image_cache_get(neko_image_cache *cache, const char *url, const
         cache->items = ni; cache->cap = ncap;
     }
     cache->items[cache->count++] = img;
+    if(img->kind == IMG_BITMAP && img->pixels && img->pxw > 0 && img->pxh > 0)
+    {
+        size_t img_bytes = (size_t)img->pxw * (size_t)img->pxh * 4u;
+        cache->pixel_bytes += img_bytes;
+        img->last_use = ++cache->use_seq;
+        while(cache->pixel_bytes > NEKO_IMAGE_CACHE_MAX_BYTES)
+        {
+            size_t victim = (size_t)-1;
+            uint64_t oldest = (uint64_t)-1;
+            for(size_t i = 0; i < cache->count; i++)
+            {
+                neko_image *it = cache->items[i];
+                if(it && it != img && it->pixels && it->last_use < oldest)
+                {
+                    oldest = it->last_use;
+                    victim = i;
+                }
+            }
+            if(victim == (size_t)-1) break;
+            neko_image *v = cache->items[victim];
+            size_t vb = (size_t)v->pxw * (size_t)v->pxh * 4u;
+            free(v->pixels);
+            v->pixels = NULL;
+            cache->pixel_bytes = (cache->pixel_bytes > vb) ? (cache->pixel_bytes - vb) : 0;
+        }
+    }
     return img;
 }
 
@@ -426,8 +497,8 @@ void neko_image_draw(neko_image *img, uint32_t *pixels, int stride, int width, i
         int rw = (int)ceilf(dw), rh = (int)ceilf(dh);
         if(rw < 1) rw = 1;
         if(rh < 1) rh = 1;
-        if(rw > 4096) rw = 4096;
-        if(rh > 4096) rh = 4096;
+        if(rw > 2048) rw = 2048;
+        if(rh > 2048) rh = 2048;
         if(!img->raster || img->rw != rw || img->rh != rh)
         {
             uint32_t *raster = NULL;
