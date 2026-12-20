@@ -15,6 +15,7 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
 #include "port.h"
 #include "audio.h"
 #include "wallpaper.h"
+#include "wm_theme.h"
 #include "speaker.h"
 #include "input.h"
 #include "keyboard.h"
@@ -142,13 +143,56 @@ static inline int win_is_fullscreen(const wm_dyn_win_t* dw) {
 static inline int win_is_maximized(const wm_dyn_win_t* dw) {
     return dw && dw->win_state == PXE_WIN_STATE_MAXIMIZED;
 }
+/* ---- Theme-driven window frame geometry (wm_theme_metrics_t) ----
+ * Every window/titlebar/menubar constant below is derived from g_theme so
+ * Classic keeps its historic pixel geometry while Neko Basic / Crystal share
+ * identical client rectangles (Phase 3 switches the default tier). */
+static inline int win_frame_w(int client_w) {
+    return client_w + 2 * g_theme.border_w;
+}
+static inline int win_frame_h(int client_h) {
+    return client_h + g_theme.titlebar_h + g_theme.border_w;
+}
+static inline int win_shaded_h(void) {
+    return win_frame_h(0);
+}
+/* Title-bar buttons: btn_size x btn_size hit boxes inset by btn_margin.
+ * Classic (btn_size 12, btn_margin 4, btn_gap 4) keeps the historic Mac
+ * Platinum positions: close at wx+4, collapse at ww-16, zoom at ww-30. */
+/* Classic boxes keep a 2px inter-box gap inside the btn_gap metric; the
+ * same derivation keeps the pinstripe guard and button boxes in sync. */
+#define WM_TITLE_BTN_GAP_INSET 2
+static inline int win_btn_close_x(int wx) {
+    return wx + g_theme.btn_margin;
+}
+static inline int win_btn_min_x(int wx, int ww) {
+    return wx + ww - g_theme.btn_margin - g_theme.btn_size;
+}
+static inline int win_btn_max_x(int wx, int ww) {
+    /* Gap between the two right-hand hit boxes: btn_gap - 2 (Classic: 14px
+     * pitch -> ww-30 / ww-16). */
+    int gap = g_theme.btn_gap - WM_TITLE_BTN_GAP_INSET;
+    if (gap < 0) gap = 0;
+    return win_btn_min_x(wx, ww) - g_theme.btn_size - gap;
+}
+static inline int win_btn_draw_y(int wy) {
+    int draw_size = g_theme.btn_size - 1;
+    if (draw_size < 1) draw_size = 1;
+    return wy + (g_theme.titlebar_h - draw_size) / 2;
+}
+/* Hit boxes are vertically aligned with the drawn button boxes so the
+ * visible glyph of every title-bar button is fully clickable (Classic: wy+4,
+ * Neko 23/14: wy+5). */
+static inline int win_btn_hit_y(int wy) {
+    return win_btn_draw_y(wy);
+}
 static inline void win_client_origin(const wm_dyn_win_t* dw, int* cx, int* cy) {
     if (win_is_fullscreen(dw)) {
         if (cx) *cx = dw->x;
         if (cy) *cy = dw->y;
     } else {
-        if (cx) *cx = dw->x + 1;
-        if (cy) *cy = dw->y + 19;
+        if (cx) *cx = dw->x + g_theme.border_w;
+        if (cy) *cy = dw->y + g_theme.titlebar_h;
     }
 }
 static inline int win_can_maximize(const wm_dyn_win_t* dw) {
@@ -528,19 +572,21 @@ static void draw_ime_indicator(unsigned char* v) {
     bool zh = ime_is_enabled();
     unsigned char bg = zh ? 1 : 7;
     unsigned char fg = zh ? 15 : 0;
-    for (int yy = 2; yy < 18; yy++) {
+    int ime_y0 = 2;
+    int ime_y1 = g_theme.menubar_h - 3;
+    for (int yy = ime_y0; yy <= ime_y1; yy++) {
         for (int xx = ime_x; xx < ime_x + ime_w; xx++) PUT_PIXEL(v, xx, yy, bg);
     }
     for (int xx = ime_x; xx < ime_x + ime_w; xx++) {
-        PUT_PIXEL(v, xx, 2, 0);
-        PUT_PIXEL(v, xx, 17, 0);
+        PUT_PIXEL(v, xx, ime_y0, 0);
+        PUT_PIXEL(v, xx, ime_y1, 0);
     }
-    for (int yy = 2; yy < 18; yy++) {
+    for (int yy = ime_y0; yy <= ime_y1; yy++) {
         PUT_PIXEL(v, ime_x, yy, 0);
         PUT_PIXEL(v, ime_x + ime_w - 1, yy, 0);
     }
     const char* tag = zh ? "[中]" : "[EN]";
-    font_draw_text(v, ime_x + (ime_w - font_text_width(tag)) / 2, 2, tag, fg);
+    font_draw_text(v, ime_x + (ime_w - font_text_width(tag)) / 2, ime_y0, tag, fg);
     if (!ime_has_full_lexicon()) {
         /* Amber dot warns that full IME.PNY failed to load (fallback core table active) */
         for (int yy = 4; yy < 7; yy++) {
@@ -559,7 +605,7 @@ static void notification_volume_panel(int* out_x, int* out_y,
     if (x + 56 > screen_w) x = screen_w - 56;
     if (x < 2) x = 2;
     if (out_x) *out_x = x;
-    if (out_y) *out_y = 22;
+    if (out_y) *out_y = g_theme.menubar_h + 2;
     if (out_width) *out_width = 56;
     if (out_height) *out_height = 144;
 }
@@ -754,47 +800,61 @@ static void mx_btn(unsigned char* v, int cx, int cy, int p)
 static void window_ex(unsigned char* v, int wx, int wy, const char* t, int ww, int wh,
                       int rs, int active, int no_close, int zm)
 {
-    // 1px black outline + inner background
+    int bw = g_theme.border_w;
+    int tbh = g_theme.titlebar_h;
+    // Outer border (border_w px of black) + inner background
     for(int y=wy;y<wy+wh&&y<screen_h;y++)for(int x=wx;x<wx+ww&&x<screen_w;x++) {
         if (x < 0 || y < 0) continue;
-        if(y==wy||y==wy+wh-1||x==wx||x==wx+ww-1) PUT_PIXEL(v, x, y, 0);
+        if(y < wy + bw || y >= wy + wh - bw || x < wx + bw || x >= wx + ww - bw) PUT_PIXEL(v, x, y, 0);
         else PUT_PIXEL(v, x, y, 7);
     }
     
     // Title bar area (white)
-    for(int y=wy+1;y<wy+18&&y<screen_h;y++)for(int x=wx+1;x<wx+ww-1&&x<screen_w;x++) {
+    for(int y=wy+bw;y<wy+tbh-1&&y<screen_h;y++)for(int x=wx+bw;x<wx+ww-bw&&x<screen_w;x++) {
         if (x >= 0 && y >= 0) PUT_PIXEL(v, x, y, 15);
     }
-    for(int x=wx;x<wx+ww&&x<screen_w;x++) {
-        if (x >= 0 && wy+18 >= 0 && wy+18 < screen_h) PUT_PIXEL(v, x, wy+18, 0);
+    int sep_y = wy + tbh - 1;
+    if (sep_y >= 0 && sep_y < screen_h) {
+        for(int x=wx;x<wx+ww&&x<screen_w;x++) {
+            if (x >= 0) PUT_PIXEL(v, x, sep_y, 0);
+        }
     }
     
     int tw_px = font_text_width(t);
     int tx = wx + (ww - tw_px) / 2;
-    int right_guard = zm ? 32 : 18;
+    int close_x = win_btn_close_x(wx);
+    int min_x = win_btn_min_x(wx, ww);
+    int max_x = win_btn_max_x(wx, ww);
+    int right_guard = zm ? (g_theme.btn_margin + 2 * g_theme.btn_size + g_theme.btn_gap)
+                         : (g_theme.btn_margin + g_theme.btn_size + g_theme.btn_gap - WM_TITLE_BTN_GAP_INSET);
     
     if (active) {
-        // Draw stripes
-        for (int y = wy+3; y <= wy+15; y+=2) {
+        // Draw stripes inside the title bar band
+        int stripe_y0 = wy + 2 + bw;
+        int stripe_y1 = wy + tbh - 2 - bw;
+        for (int y = stripe_y0; y <= stripe_y1; y+=2) {
             if (y < 0 || y >= screen_h) continue;
-            for (int x = wx+2; x < wx+ww-2 && x < screen_w; x++) {
+            for (int x = wx + bw + 1; x < wx + ww - bw - 1 && x < screen_w; x++) {
                 if (x < 0) continue;
-                if ((!no_close && ((x >= wx+4 && x <= wx+16) || (x >= wx+ww-right_guard && x <= wx+ww-6))) ||
+                if ((!no_close && ((x >= close_x && x <= close_x + g_theme.btn_size) ||
+                                   (x >= wx + ww - right_guard &&
+                                    x <= wx + ww - g_theme.btn_margin - WM_TITLE_BTN_GAP_INSET))) ||
                     (x >= tx-4 && x <= tx+tw_px+4)) continue;
                 PUT_PIXEL(v, x, y, 0);
             }
         }
     }
     
+    int btn_y = win_btn_draw_y(wy);
     if (!no_close) {
-        cl_btn(v,wx+4,wy+4,0);
+        cl_btn(v,close_x,btn_y,0);
         if (zm) {
-            mx_btn(v,wx+ww-30,wy+4,0);
+            mx_btn(v,max_x,btn_y,0);
         }
-        mi_btn(v,wx+ww-16,wy+4,0);
+        mi_btn(v,min_x,btn_y,0);
     }
     
-    font_draw_text(v,tx,wy+2,t,0);
+    font_draw_text(v,tx,wy+bw+1,t,0);
     
     if(rs){
         int c=10;
@@ -1302,8 +1362,8 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
                                  int rx0, int ry0, int rw, int rh) {
     if (!v || dw->shaded || !dw->canvas_kvirt) return;
     int fs = win_is_fullscreen(dw);
-    int ww_cur = fs ? dw->client_w : (dw->client_w + 2);
-    int wh_cur = fs ? dw->client_h : (dw->client_h + 20);
+    int ww_cur = fs ? dw->client_w : win_frame_w(dw->client_w);
+    int wh_cur = fs ? dw->client_h : win_frame_h(dw->client_h);
     int is_rs = (!fs && (dw->flags & PXE_WIN_RESIZABLE)) ? 1 : 0;
 
     int cw = dw->client_w;
@@ -1427,8 +1487,8 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
 
 static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active) {
     int fs = win_is_fullscreen(dw);
-    int ww_cur = fs ? dw->client_w : (dw->client_w + 2);
-    int wh_cur = fs ? dw->client_h : (dw->shaded ? 20 : (dw->client_h + 20));
+    int ww_cur = fs ? dw->client_w : win_frame_w(dw->client_w);
+    int wh_cur = fs ? dw->client_h : (dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h));
     int no_cl = (dw->flags & PXE_WIN_NO_CLOSE) ? 1 : 0;
     int is_rs = (!fs && (dw->flags & PXE_WIN_RESIZABLE)) ? 1 : 0;
 
@@ -1739,10 +1799,11 @@ static void draw_net_tooltip(unsigned char* v) {
     if (box_x + box_w > screen_w - 2) box_x = screen_w - box_w - 2;
 
     int box_h = line2[0] ? 42 : 26;
-    draw_menu_popup(v, box_x, 22, box_w, box_h);
-    font_draw_text(v, box_x + 6, 26, line1, 0);
+    int tip_y = g_theme.menubar_h + 2;
+    draw_menu_popup(v, box_x, tip_y, box_w, box_h);
+    font_draw_text(v, box_x + 6, tip_y + 4, line1, 0);
     if (line2[0]) {
-        font_draw_text(v, box_x + 6, 42, line2, 0);
+        font_draw_text(v, box_x + 6, tip_y + 20, line2, 0);
     }
 }
 
@@ -1750,10 +1811,16 @@ static void draw_menubar(unsigned char* v)
 {
     bool install_mode = ui_install_mode_requested();
     wm_dyn_win_t* pxe_mb_win = (!install_mode) ? get_active_pxe_menubar_win() : NULL;
+    int mb_h = g_theme.menubar_h;
+    int popup_y = mb_h;
+    int item_y = popup_y + 4;
+    int hl_y0 = 2;
+    int hl_y1 = mb_h - 3;
 
-    for(int y=0; y<20; y++) for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, y, 15);
-    for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, 20, 0);
-    for(int y=4; y<16; y++) for(int x=10; x<22; x++) PUT_PIXEL(v, x, y, (y/2)%6+1);
+    for(int y=0; y<mb_h; y++) for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, y, 15);
+    for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, mb_h, 0);
+    int logo_y0 = (mb_h - 12) / 2;
+    for(int y=logo_y0; y<logo_y0+12; y++) for(int x=10; x<22; x++) PUT_PIXEL(v, x, y, (y/2)%6+1);
 
     if (menu_open && install_mode && menu_index != 4) {
         menu_open = 0;
@@ -1766,7 +1833,7 @@ static void draw_menubar(unsigned char* v)
             int mx_pos = 0, mw = 0;
             get_pxe_menu_span(mb, m, &mx_pos, &mw);
             if (menu_open && menu_index == m) {
-                for (int y = 2; y < 18; y++) {
+                for (int y = hl_y0; y <= hl_y1; y++) {
                     for (int x = mx_pos - 4; x < mx_pos + mw - 4 && x < screen_w; x++) {
                         PUT_PIXEL(v, x, y, 1);
                     }
@@ -1778,12 +1845,12 @@ static void draw_menubar(unsigned char* v)
         }
         if (menu_open) {
             if (menu_index == 4) {
-                draw_menu_popup(v, 4, 20, 176, 5*18+4);
-                font_draw_text(v, 10, 24, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
-                font_draw_text(v, 10, 24+18, WM_TR("系统信息", "System Information"), 0);
-                font_draw_text(v, 10, 24+36, WM_TR("任务管理器", "Task Manager"), 0);
-                font_draw_text(v, 10, 24+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, 24+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                draw_menu_popup(v, 4, popup_y, 176, 5*18+4);
+                font_draw_text(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
+                font_draw_text(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
+                font_draw_text(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
+                font_draw_text(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                font_draw_text(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             } else if (menu_index >= 0 && menu_index < mb->menu_count && menu_index < PXE_MAX_MENUS) {
                 const pxe_menu_t* pm = &mb->menus[menu_index];
                 int mx_pos = 0, mw = 0;
@@ -1791,12 +1858,12 @@ static void draw_menubar(unsigned char* v)
                 int cnt = pm->item_count;
                 if (cnt < 1) cnt = 1;
                 if (cnt > PXE_MAX_MENU_ITEMS) cnt = PXE_MAX_MENU_ITEMS;
-                draw_menu_popup(v, mx_pos - 4, 20, 176, cnt * 18 + 4);
+                draw_menu_popup(v, mx_pos - 4, popup_y, 176, cnt * 18 + 4);
                 if (pm->item_count <= 0) {
-                    font_draw_text(v, mx_pos + 4, 24, WM_TR("(空)", "(Empty)"), 8);
+                    font_draw_text(v, mx_pos + 4, item_y, WM_TR("(空)", "(Empty)"), 8);
                 } else {
                     for (int it = 0; it < cnt; it++) {
-                        font_draw_text(v, mx_pos + 4, 24 + it * 18,
+                        font_draw_text(v, mx_pos + 4, item_y + it * 18,
                                        pm->items[it].label,
                                        pm->items[it].enabled ? 0 : 8);
                     }
@@ -1807,7 +1874,7 @@ static void draw_menubar(unsigned char* v)
         if (menu_index != 4 && !install_mode) {
             int mx = 30 + menu_index * 40;
             int mw = 40;
-            for(int y=2; y<18; y++) for(int x=mx-4; x<mx+mw; x++) PUT_PIXEL(v, x, y, 1);
+            for(int y=hl_y0; y<=hl_y1; y++) for(int x=mx-4; x<mx+mw; x++) PUT_PIXEL(v, x, y, 1);
         }
         if (!install_mode) {
             font_draw_text(v, 30, 2, WM_TR("文件", "File"), menu_index==0?15:0);
@@ -1817,31 +1884,31 @@ static void draw_menubar(unsigned char* v)
 
         if (menu_index == 4) { // Apple Logo
             if (install_mode) {
-                draw_menu_popup(v, 4, 20, 176, 2*18+4);
-                font_draw_text(v, 10, 24, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, 24+18, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                draw_menu_popup(v, 4, popup_y, 176, 2*18+4);
+                font_draw_text(v, 10, item_y, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                font_draw_text(v, 10, item_y+18, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             } else {
-                draw_menu_popup(v, 4, 20, 176, 5*18+4);
-                font_draw_text(v, 10, 24, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
-                font_draw_text(v, 10, 24+18, WM_TR("系统信息", "System Information"), 0);
-                font_draw_text(v, 10, 24+36, WM_TR("任务管理器", "Task Manager"), 0);
-                font_draw_text(v, 10, 24+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, 24+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                draw_menu_popup(v, 4, popup_y, 176, 5*18+4);
+                font_draw_text(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
+                font_draw_text(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
+                font_draw_text(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
+                font_draw_text(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                font_draw_text(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             }
         } else if (!install_mode && menu_index == 0) { // File
-            draw_menu_popup(v, 30, 20, 110, 1*18+4);
-            font_draw_text(v, 38, 24, WM_TR("(空)", "(Empty)"), 8);
+            draw_menu_popup(v, 30, popup_y, 110, 1*18+4);
+            font_draw_text(v, 38, item_y, WM_TR("(空)", "(Empty)"), 8);
         } else if (!install_mode && menu_index == 1) { // Edit
-            draw_menu_popup(v, 66, 20, 120, 6*18+4);
-            font_draw_text(v, 74, 24, WM_TR("撤销", "Undo"), 8);
-            font_draw_text(v, 74, 24+18, WM_TR("剪切", "Cut"), 8);
-            font_draw_text(v, 74, 24+36, WM_TR("复制", "Copy"), 8);
-            font_draw_text(v, 74, 24+54, WM_TR("粘贴", "Paste"), 8);
-            font_draw_text(v, 74, 24+72, WM_TR("全选", "Select All"), 8);
-            font_draw_text(v, 74, 24+90, WM_TR("清除", "Clear"), 8);
+            draw_menu_popup(v, 66, popup_y, 120, 6*18+4);
+            font_draw_text(v, 74, item_y, WM_TR("撤销", "Undo"), 8);
+            font_draw_text(v, 74, item_y+18, WM_TR("剪切", "Cut"), 8);
+            font_draw_text(v, 74, item_y+36, WM_TR("复制", "Copy"), 8);
+            font_draw_text(v, 74, item_y+54, WM_TR("粘贴", "Paste"), 8);
+            font_draw_text(v, 74, item_y+72, WM_TR("全选", "Select All"), 8);
+            font_draw_text(v, 74, item_y+90, WM_TR("清除", "Clear"), 8);
         } else if (!install_mode && menu_index == 2) { // View
-            draw_menu_popup(v, 106, 20, 160, 1*18+4);
-            font_draw_text(v, 114, 24, WM_TR("重新排列桌面", "Rearrange Desktop"),
+            draw_menu_popup(v, 106, popup_y, 160, 1*18+4);
+            font_draw_text(v, 114, item_y, WM_TR("重新排列桌面", "Rearrange Desktop"),
                            desktop_is_mutable() ? 0 : 8);
         }
     } else if (!install_mode) {
@@ -1871,31 +1938,23 @@ static void draw_menubar(unsigned char* v)
     if (opened_msg[0]) {
         int ox = screen_w / 2 - 40;
         if (ox < 10) ox = 10;
-        font_draw_text(v, ox, 22, opened_msg, 0);
+        font_draw_text(v, ox, mb_h + 2, opened_msg, 0);
     }
     draw_volume_popup(v);
     draw_net_tooltip(v);
 }
 
-extern int g_desktop_pattern;
-static const unsigned char g_patterns[6][8] = {
-    { 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55 }, // 0: Stipple 50%
-    { 0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11 }, // 1: Diagonal
-    { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 }, // 2: Micro Dots
-    { 0xCC, 0xCC, 0x33, 0x33, 0xCC, 0xCC, 0x33, 0x33 }, // 3: Brick Tile
-    { 0xAA, 0x00, 0xAA, 0x00, 0xAA, 0x00, 0xAA, 0x00 }, // 4: Slate Gray
-    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }  // 5: Solid Gray
-};
-
 static void clamp_win_pos(int* x, int* y, int* w, int* h, int min_w, int min_h) {
-    if (*w > screen_w - 8) *w = screen_w - 8;
-    if (*h > screen_h - 28) *h = screen_h - 28;
-    if (*w < min_w && min_w <= screen_w - 8) *w = min_w;
-    if (*h < min_h && min_h <= screen_h - 28) *h = min_h;
+    int max_w = screen_w - 8;
+    int max_h = screen_h - g_theme.menubar_h - 8;
+    if (*w > max_w) *w = max_w;
+    if (*h > max_h) *h = max_h;
+    if (*w < min_w && min_w <= max_w) *w = min_w;
+    if (*h < min_h && min_h <= max_h) *h = min_h;
     if (*x + *w > screen_w) *x = screen_w - *w;
     if (*y + *h > screen_h) *y = screen_h - *h;
     if (*x < 0) *x = 0;
-    if (*y < 20) *y = 20;
+    if (*y < g_theme.menubar_h) *y = g_theme.menubar_h;
 }
 
 static inline uint64_t wm_irq_save(void) {
@@ -2031,8 +2090,8 @@ void wm_on_resolution_change(int w, int h) {
     for (int s = 0; s < WM_DYN_MAX; s++) {
         wm_dyn_win_t* dw = &g_dyn_wins[s];
         if (!dw->used) continue;
-        int ow = dw->client_w + 2;
-        int oh = dw->client_h + 20;
+        int ow = win_frame_w(dw->client_w);
+        int oh = win_frame_h(dw->client_h);
         int old_cw = dw->client_w;
         int old_ch = dw->client_h;
         int grew = 0;
@@ -2057,14 +2116,16 @@ void wm_on_resolution_change(int w, int h) {
             }
             if (dw->win_state == PXE_WIN_STATE_MAXIMIZED) {
                 grew = wm_grow_canvas(dw, screen_w, screen_h);
-                int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
-                int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
+                int ncw = (screen_w > 64) ? (screen_w - 2 * g_theme.border_w) : dw->min_w;
+                int nch = (screen_h > 64)
+                              ? (screen_h - g_theme.menubar_h - g_theme.titlebar_h - g_theme.border_w)
+                              : dw->min_h;
                 if (ncw < dw->min_w) ncw = dw->min_w;
                 if (nch < dw->min_h) nch = dw->min_h;
                 if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
                 if (nch > dw->alloc_h) nch = dw->alloc_h;
                 dw->x = 0;
-                dw->y = 20;
+                dw->y = g_theme.menubar_h;
                 dw->client_w = ncw;
                 dw->client_h = nch;
                 if (ncw != old_cw || nch != old_ch || grew > 0) {
@@ -2076,9 +2137,11 @@ void wm_on_resolution_change(int w, int h) {
                 continue;
             }
             grew = wm_grow_canvas(dw, screen_w, screen_h);
-            clamp_win_pos(&dw->x, &dw->y, &ow, &oh, dw->min_w + 2, dw->min_h + 20);
-            int ncw = ow - 2;
-            int nch = oh - 20;
+            clamp_win_pos(&dw->x, &dw->y, &ow, &oh,
+                          dw->min_w + 2 * g_theme.border_w,
+                          dw->min_h + g_theme.titlebar_h + g_theme.border_w);
+            int ncw = ow - 2 * g_theme.border_w;
+            int nch = oh - g_theme.titlebar_h - g_theme.border_w;
             if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
             if (nch > dw->alloc_h) nch = dw->alloc_h;
             dw->client_w = ncw;
@@ -2091,7 +2154,7 @@ void wm_on_resolution_change(int w, int h) {
             if (dw->x + ow > screen_w) dw->x = screen_w - ow;
             if (dw->y + oh > screen_h) dw->y = screen_h - oh;
             if (dw->x < 0) dw->x = 0;
-            if (dw->y < 20) dw->y = 20;
+            if (dw->y < g_theme.menubar_h) dw->y = g_theme.menubar_h;
         }
     }
     redraw = 1;
@@ -2099,6 +2162,7 @@ void wm_on_resolution_change(int w, int h) {
 }
 
 void wm_init(void){
+    wm_theme_init();
     desktop_init();
     redraw = 1;
 }
@@ -2119,12 +2183,73 @@ static bool dyn_rect_occluded(int z_idx, int sx, int sy, int sw, int sh) {
         int ox = 0, oy = 0, ow = 0, oh = 0, ovis = 0, omin = 0;
         get_win_geom(oid, &ox, &oy, &ow, &oh, &ovis, &omin);
         if (!ovis || omin) continue;
-        /* Include 2px window drop shadow on bottom/right */
-        if (sx < ox + ow + 2 && sx2 > ox && sy < oy + oh + 2 && sy2 > oy) {
+        /* Include the window drop shadow on bottom/right */
+        int sh = g_theme.shadow_size > 0 ? g_theme.shadow_size : (2 * g_theme.border_w);
+        if (sx < ox + ow + sh && sx2 > ox && sy < oy + oh + sh && sy2 > oy) {
             return true;
         }
     }
     return false;
+}
+
+/* Nearest 8bpp palette index for an arbitrary 0x00RRGGBB colour. */
+static uint8_t wm_nearest_palette_index(uint32_t rgb) {
+    int r = (int)((rgb >> 16) & 0xFFu);
+    int g = (int)((rgb >> 8) & 0xFFu);
+    int b = (int)(rgb & 0xFFu);
+    int best = 0;
+    int best_d = 0x7FFFFFFF;
+    for (int i = 0; i < 256; i++) {
+        uint32_t p = palette32[i];
+        int dr = r - (int)((p >> 16) & 0xFFu);
+        int dg = g - (int)((p >> 8) & 0xFFu);
+        int db = b - (int)(p & 0xFFu);
+        int d = dr * dr + dg * dg + db * db;
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+            if (d == 0) break;
+        }
+    }
+    return (uint8_t)best;
+}
+
+/* Solid desktop background fill in native framebuffer format (§4.2). */
+static void wm_fill_desktop_color(unsigned char* v) {
+    uint32_t rgb = g_desktop_color & 0x00FFFFFFu;
+    if (screen_bpp >= 32) {
+        for (int y = 0; y < screen_h; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+            uint32_t* row = (uint32_t*)(v + (size_t)y * (size_t)screen_pitch);
+            for (int x = 0; x < screen_w; x++) row[x] = rgb;
+        }
+    } else if (screen_bpp == 24) {
+        unsigned char b0 = (unsigned char)(rgb & 0xFFu);
+        unsigned char b1 = (unsigned char)((rgb >> 8) & 0xFFu);
+        unsigned char b2 = (unsigned char)((rgb >> 16) & 0xFFu);
+        for (int y = 0; y < screen_h; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+            unsigned char* row = v + (size_t)y * (size_t)screen_pitch;
+            for (int x = 0; x < screen_w; x++) {
+                row[x * 3 + 0] = b0;
+                row[x * 3 + 1] = b1;
+                row[x * 3 + 2] = b2;
+            }
+        }
+    } else if (screen_bpp == 16) {
+        uint16_t c16 = RGB16((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+        for (int y = 0; y < screen_h; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+            uint16_t* row = (uint16_t*)(v + (size_t)y * (size_t)screen_pitch);
+            for (int x = 0; x < screen_w; x++) row[x] = c16;
+        }
+    } else {
+        uint8_t idx = wm_nearest_palette_index(rgb);
+        for (int y = 0; y < screen_h; y++) {
+            if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
+            memset(v + (size_t)y * (size_t)screen_pitch, idx, (size_t)screen_w);
+        }
+    }
 }
 
 void wm_draw(unsigned char* v){
@@ -2135,73 +2260,7 @@ void wm_draw(unsigned char* v){
         if (wallpaper_is_active()) {
             wallpaper_render(v, screen_w, screen_h, screen_bpp, screen_pitch);
         } else {
-            if (g_desktop_pattern < 0 || g_desktop_pattern > 5) g_desktop_pattern = 0;
-            if (screen_bpp == 32) {
-                uint32_t c7 = palette32[7];
-                uint32_t c8 = palette32[8];
-                if (g_desktop_pattern == 5) {
-                    for (int y = 0; y < screen_h; y++) {
-                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                        uint32_t* row = (uint32_t*)(v + (size_t)y * (size_t)screen_pitch);
-                        for (int x = 0; x < screen_w; x++) row[x] = c7;
-                    }
-                } else {
-                    for (int y = 0; y < screen_h; y++) {
-                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                        unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
-                        uint32_t pat8[8];
-                        for (int b = 0; b < 8; b++) {
-                            pat8[b] = (row_pat & (0x80 >> b)) ? c8 : c7;
-                        }
-                        uint32_t* row = (uint32_t*)(v + (size_t)y * (size_t)screen_pitch);
-                        int x = 0;
-                        for (; x + 8 <= screen_w; x += 8) {
-                            row[x + 0] = pat8[0]; row[x + 1] = pat8[1];
-                            row[x + 2] = pat8[2]; row[x + 3] = pat8[3];
-                            row[x + 4] = pat8[4]; row[x + 5] = pat8[5];
-                            row[x + 6] = pat8[6]; row[x + 7] = pat8[7];
-                        }
-                        for (; x < screen_w; x++) row[x] = pat8[x & 7];
-                    }
-                }
-            } else if (screen_bpp == 16) {
-                uint16_t c7 = palette16[7];
-                uint16_t c8 = palette16[8];
-                if (g_desktop_pattern == 5) {
-                    for (int y = 0; y < screen_h; y++) {
-                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                        uint16_t* row = (uint16_t*)(v + (size_t)y * (size_t)screen_pitch);
-                        for (int x = 0; x < screen_w; x++) row[x] = c7;
-                    }
-                } else {
-                    for (int y = 0; y < screen_h; y++) {
-                        if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                        unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
-                        uint16_t pat8[8];
-                        for (int b = 0; b < 8; b++) {
-                            pat8[b] = (row_pat & (0x80 >> b)) ? c8 : c7;
-                        }
-                        uint16_t* row = (uint16_t*)(v + (size_t)y * (size_t)screen_pitch);
-                        for (int x = 0; x < screen_w; x++) row[x] = pat8[x & 7];
-                    }
-                }
-            } else if (g_desktop_pattern == 5) {
-                for (int y = 0; y < screen_h; y++) {
-                    if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                    for (int x = 0; x < screen_w; x++) {
-                        PUT_PIXEL(v, x, y, 7);
-                    }
-                }
-            } else {
-                for (int y = 0; y < screen_h; y++) {
-                    if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
-                    unsigned char row_pat = g_patterns[g_desktop_pattern][y & 7];
-                    for (int x = 0; x < screen_w; x++) {
-                        unsigned char c = (row_pat & (0x80 >> (x & 7))) ? 8 : 7;
-                        PUT_PIXEL(v, x, y, c);
-                    }
-                }
-            }
+            wm_fill_desktop_color(v);
         }
         if (!ui_install_mode_requested() && desktop_shell_is_active()) {
             int num_icons = desktop_count();
@@ -2473,9 +2532,13 @@ static void draw_desktop_context_menu(unsigned char* v) {
     }
 }
 
-static int in_cl(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
-static int in_mi(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
-static int in_mx(int mx, int my, int cx, int cy) { return (mx>=cx && mx<cx+12 && my>=cy && my<cy+12); }
+static int in_title_btn(int mx, int my, int cx, int cy) {
+    return (mx >= cx && mx < cx + g_theme.btn_size &&
+            my >= cy && my < cy + g_theme.btn_size);
+}
+static int in_cl(int mx, int my, int cx, int cy) { return in_title_btn(mx, my, cx, cy); }
+static int in_mi(int mx, int my, int cx, int cy) { return in_title_btn(mx, my, cx, cy); }
+static int in_mx(int mx, int my, int cx, int cy) { return in_title_btn(mx, my, cx, cy); }
 
 static void wm_push_state_change(wm_dyn_win_t* dw) {
     if (!dw || !dw->used) return;
@@ -2540,27 +2603,31 @@ static int wm_apply_win_state(wm_dyn_win_t* dw, int new_state) {
         menu_index = -1;
     } else if (new_state == PXE_WIN_STATE_MAXIMIZED) {
         dw->shaded = 0;
-        int ncw = (screen_w > 64) ? (screen_w - 2) : dw->min_w;
-        int nch = (screen_h > 64) ? (screen_h - 40) : dw->min_h;
+        int ncw = (screen_w > 64) ? (screen_w - 2 * g_theme.border_w) : dw->min_w;
+        int nch = (screen_h > 64)
+                      ? (screen_h - g_theme.menubar_h - g_theme.titlebar_h - g_theme.border_w)
+                      : dw->min_h;
         if (ncw < dw->min_w) ncw = dw->min_w;
         if (nch < dw->min_h) nch = dw->min_h;
         if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
         if (nch > dw->alloc_h) nch = dw->alloc_h;
         dw->x = 0;
-        dw->y = 20;
+        dw->y = g_theme.menubar_h;
         dw->client_w = ncw;
         dw->client_h = nch;
         dw->win_state = PXE_WIN_STATE_MAXIMIZED;
         dw->pre_fs_state = PXE_WIN_STATE_NORMAL;
         if (old_state == PXE_WIN_STATE_FULLSCREEN) g_fs_menubar_reveal = 0;
     } else {
-        int rw = (dw->restore_w >= dw->min_w ? dw->restore_w : dw->min_w) + 2;
-        int rh = (dw->restore_h >= dw->min_h ? dw->restore_h : dw->min_h) + 20;
+        int rw = win_frame_w(dw->restore_w >= dw->min_w ? dw->restore_w : dw->min_w);
+        int rh = win_frame_h(dw->restore_h >= dw->min_h ? dw->restore_h : dw->min_h);
         int rx = dw->restore_x;
         int ry = dw->restore_y;
-        clamp_win_pos(&rx, &ry, &rw, &rh, dw->min_w + 2, dw->min_h + 20);
-        int ncw = rw - 2;
-        int nch = rh - 20;
+        clamp_win_pos(&rx, &ry, &rw, &rh,
+                      dw->min_w + 2 * g_theme.border_w,
+                      dw->min_h + g_theme.titlebar_h + g_theme.border_w);
+        int ncw = rw - 2 * g_theme.border_w;
+        int nch = rh - g_theme.titlebar_h - g_theme.border_w;
         if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
         if (nch > dw->alloc_h) nch = dw->alloc_h;
         dw->x = rx;
@@ -2653,8 +2720,8 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
                 *rw = dw->client_w;
                 *rh = dw->client_h;
             } else {
-                *rw = dw->client_w + 2;
-                *rh = dw->shaded ? 20 : (dw->client_h + 20);
+                *rw = win_frame_w(dw->client_w);
+                *rh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
             }
             *vis = 1;
             *min = win_is_fullscreen(dw) ? 0 : dw->shaded;
@@ -2669,7 +2736,7 @@ void wm_mouse_wheel(int mx, int my, int wheel) {
     notification_volume_span(&volume_x, &volume_width);
     int panel_x = 0, panel_y = 0, panel_w = 0, panel_h = 0;
     notification_volume_panel(&panel_x, &panel_y, &panel_w, &panel_h);
-    int over_volume = (my >= 0 && my < 20 &&
+    int over_volume = (my >= 0 && my < g_theme.menubar_h &&
                        mx >= volume_x && mx < volume_x + volume_width) ||
                       (volume_popup_open && mx >= panel_x &&
                        mx < panel_x + panel_w && my >= panel_y &&
@@ -2774,7 +2841,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     }
     int net_x = 0, net_w = 0;
     notification_net_span(&net_x, &net_w);
-    int net_hover = net_state.present && my >= 0 && my < 20 &&
+    int net_hover = net_state.present && my >= 0 && my < g_theme.menubar_h &&
                     mx >= net_x && mx < net_x + net_w;
     int net_zh = settings_is_language_zh();
     if (net_hover != g_net_hover ||
@@ -2792,13 +2859,13 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     }
 
     /* Fullscreen top-edge menubar reveal with hysteresis: entering the top
-     * row (or clicking it) reveals the bar; moving below y=24 hides it. */
+     * row (or clicking it) reveals the bar; moving below menubar_h+4 hides it. */
     {
         wm_dyn_win_t* fs_top = top_fullscreen_win();
         if (fs_top) {
             int want = g_fs_menubar_reveal;
             if (my <= 0) want = 1;
-            else if (my > 24) want = 0;
+            else if (my > g_theme.menubar_h + 4) want = 0;
             if (menu_open || volume_popup_open) want = 1;
             if (want != g_fs_menubar_reveal) {
                 g_fs_menubar_reveal = want;
@@ -2836,7 +2903,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     int panel_x = 0, panel_y = 0, panel_w = 0, panel_h = 0;
     notification_volume_panel(&panel_x, &panel_y, &panel_w, &panel_h);
     int volume_icon_hit =
-        mx >= volume_x && mx < volume_x + volume_width && my >= 0 && my < 20;
+        mx >= volume_x && mx < volume_x + volume_width && my >= 0 && my < g_theme.menubar_h;
     int volume_slider_hit =
         mx >= panel_x + 14 && mx < panel_x + 43 &&
         my >= panel_y + 24 && my < panel_y + 108;
@@ -3025,7 +3092,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     int cx0 = screen_w - width - 84;
                     if (ime_x - 4 < cx0) cx0 = ime_x - 4;
                     if (cx0 < 24) cx0 = 24;
-                    for (int cy = 0; cy < 20; cy++) {
+                    for (int cy = 0; cy < g_theme.menubar_h; cy++) {
                         for (int cx = cx0; cx < screen_w; cx++) {
                             PUT_PIXEL(v, cx, cy, 15);
                         }
@@ -3036,7 +3103,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                         draw_ime_indicator(v);
                         draw_volume_icon(v, volume_x, 2);
                         font_draw_text(v, tx, 2, next_clock, 0);
-                        wm_push_dirty_rect(cx0, 0, screen_w - cx0, 20);
+                        wm_push_dirty_rect(cx0, 0, screen_w - cx0, g_theme.menubar_h);
                     }
                 } else {
                     redraw = 1;
@@ -3199,10 +3266,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     // Menu bar interaction
     if (desktop_shell_is_active() && menu_open && mb_press) {
         bool inst_mode = ui_install_mode_requested();
+        int mb_h = g_theme.menubar_h;
+        int item_y = mb_h + 4;
         if (menu_index == 4) { // Apple Logo
             int item_count = inst_mode ? 2 : 5;
-            if (mx >= 4 && mx < 4 + 176 && my >= 20 && my < 20 + item_count*18 + 4) {
-                int item = (my - 24) / 18;
+            if (mx >= 4 && mx < 4 + 176 && my >= mb_h && my < mb_h + item_count*18 + 4) {
+                int item = (my - item_y) / 18;
                 if (inst_mode) {
                     if (item == 0) { power_confirm = 1; }
                     if (item == 1) { power_confirm = 2; }
@@ -3223,8 +3292,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 int cnt = pm->item_count;
                 if (cnt > PXE_MAX_MENU_ITEMS) cnt = PXE_MAX_MENU_ITEMS;
                 if (cnt > 0 && mx >= mx_pos - 4 && mx < mx_pos - 4 + 176 &&
-                    my >= 20 && my < 20 + cnt * 18 + 4) {
-                    int item = (my - 24) / 18;
+                    my >= mb_h && my < mb_h + cnt * 18 + 4) {
+                    int item = (my - item_y) / 18;
                     if (item >= 0 && item < cnt && pm->items[item].enabled) {
                         pxe_event_t ev;
                         memset(&ev, 0, sizeof(ev));
@@ -3237,7 +3306,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 }
             }
         } else if (menu_index == 2 && !inst_mode) { // View
-            if (mx >= 106 && mx < 106 + 160 && my >= 20 && my < 20 + 1*18 + 4) {
+            if (mx >= 106 && mx < 106 + 160 && my >= mb_h && my < mb_h + 1*18 + 4) {
                 if (desktop_is_mutable()) {
                     desktop_rearrange();
                     show_opened(WM_TR("已重新排列桌面", "Desktop Rearranged"));
@@ -3252,7 +3321,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         return;
     }
 
-    if (desktop_shell_is_active() && wm_menubar_visible() && mb_press && my < 20) {
+    if (desktop_shell_is_active() && wm_menubar_visible() && mb_press && my < g_theme.menubar_h) {
         bool inst_mode = ui_install_mode_requested();
         int ime_x = 0, ime_width = 0;
         notification_ime_span(&ime_x, &ime_width);
@@ -3782,7 +3851,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             int niy = my - icon_drag_oy;
             if (nix < 0) nix = 0;
             if (nix + 36 > screen_w) nix = screen_w - 36;
-            if (niy < 20) niy = 20;
+            if (niy < g_theme.menubar_h) niy = g_theme.menubar_h;
             if (niy + 70 > screen_h) niy = screen_h - 70;
             icon_drag_bx = nix;
             icon_drag_by = niy;
@@ -3859,10 +3928,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 ry = dw->y;
                 nw = mx - rx;
                 nh = my - ry;
-                if (nw < dw->min_w + 2) nw = dw->min_w + 2;
-                if (nh < dw->min_h + 20) nh = dw->min_h + 20;
-                if (nw > dw->alloc_stride + 2) nw = dw->alloc_stride + 2;
-                if (nh > dw->alloc_h + 20) nh = dw->alloc_h + 20;
+                int min_frame_w = dw->min_w + 2 * g_theme.border_w;
+                int min_frame_h = dw->min_h + g_theme.titlebar_h + g_theme.border_w;
+                if (nw < min_frame_w) nw = min_frame_w;
+                if (nh < min_frame_h) nh = min_frame_h;
+                if (nw > dw->alloc_stride + 2 * g_theme.border_w) nw = dw->alloc_stride + 2 * g_theme.border_w;
+                if (nh > dw->alloc_h + g_theme.titlebar_h + g_theme.border_w) nh = dw->alloc_h + g_theme.titlebar_h + g_theme.border_w;
             }
 
             if (rx + nw > screen_w) nw = screen_w - rx;
@@ -3875,8 +3946,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 if (rs_win_id >= WM_DYN_BASE && rs_win_id < WM_DYN_BASE + WM_DYN_MAX) {
                     wm_dyn_win_t* dw = &g_dyn_wins[rs_win_id - WM_DYN_BASE];
                     if (dw->used) {
-                        int ncw = rs_bw - 2;
-                        int nch = rs_bh - 20;
+                        int ncw = rs_bw - 2 * g_theme.border_w;
+                        int nch = rs_bh - g_theme.titlebar_h - g_theme.border_w;
                         if (ncw < dw->min_w) ncw = dw->min_w;
                         if (nch < dw->min_h) nch = dw->min_h;
                         if (ncw > dw->alloc_stride) ncw = dw->alloc_stride;
@@ -3908,17 +3979,17 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         if (mb & 1) {
             int nwx = mx - dgo;
             int nwy = my - dgoy;
-            int nww = 100, nwh = 20;
+            int nww = 100, nwh = win_shaded_h();
             int win_id = dgw - 1;
             if (win_id >= WM_DYN_BASE && win_id < WM_DYN_BASE + WM_DYN_MAX) {
                 wm_dyn_win_t* dw = &g_dyn_wins[win_id - WM_DYN_BASE];
-                nww = dw->client_w + 2;
-                nwh = dw->shaded ? 20 : (dw->client_h + 20);
+                nww = win_frame_w(dw->client_w);
+                nwh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
             }
             if (nwx + nww > screen_w) nwx = screen_w - nww;
             if (nwy + nwh > screen_h) nwy = screen_h - nwh;
             if (nwx < 0) nwx = 0;
-            if (nwy < 20) nwy = 20;
+            if (nwy < g_theme.menubar_h) nwy = g_theme.menubar_h;
 
             drag_bx = nwx;
             drag_by = nwy;
@@ -3969,8 +4040,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         int win_id = miw - 1;
         if (win_id >= WM_DYN_BASE && win_id < WM_DYN_BASE + WM_DYN_MAX) {
             wm_dyn_win_t* dw = &g_dyn_wins[win_id - WM_DYN_BASE];
-            int mcx = dw->x + (dw->client_w + 2) - 16;
-            int mcy = dw->y + 4;
+            int mcx = win_btn_min_x(dw->x, win_frame_w(dw->client_w));
+            int mcy = win_btn_hit_y(dw->y);
             if (dw->used && in_mi(mx, my, mcx, mcy)) {
                 dw->shaded = !dw->shaded;
             }
@@ -3986,8 +4057,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         int win_id = mxw - 1;
         if (win_id >= WM_DYN_BASE && win_id < WM_DYN_BASE + WM_DYN_MAX) {
             wm_dyn_win_t* dw = &g_dyn_wins[win_id - WM_DYN_BASE];
-            int mxx = dw->x + (dw->client_w + 2) - 30;
-            int mxy = dw->y + 4;
+            int mxx = win_btn_max_x(dw->x, win_frame_w(dw->client_w));
+            int mxy = win_btn_hit_y(dw->y);
             if (dw->used && (dw->flags & PXE_WIN_RESIZABLE) && in_mx(mx, my, mxx, mxy)) {
                 wm_toggle_maximize_dyn(dw);
             }
@@ -4041,33 +4112,37 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
 
             // 1. Check Close, Maximize (resizable only) & Minimize buttons on title bar
             if (!no_close && !top_fs) {
-                int cx = win_x + 4, cy = win_y + 3;
+                int cx = win_btn_close_x(win_x);
+                int cy = win_btn_hit_y(win_y);
                 if (in_cl(mx, my, cx, cy)) {
                     clp = 1; clw = top_id + 1; clcx = cx; clcy = cy;
-                    cl_btn(v, cx, cy, 1);
+                    cl_btn(v, cx, win_btn_draw_y(win_y), 1);
                     need_mr = 1;
                     return;
                 }
                 if (top_dw && win_can_maximize(top_dw)) {
-                    int mxx = win_x + win_w - 30, mxy = win_y + 4;
+                    int mxx = win_btn_max_x(win_x, win_w);
+                    int mxy = win_btn_hit_y(win_y);
                     if (in_mx(mx, my, mxx, mxy)) {
                         mxp = 1; mxw = top_id + 1;
-                        mx_btn(v, mxx, mxy, 1);
+                        mx_btn(v, mxx, win_btn_draw_y(win_y), 1);
                         need_mr = 1;
                         return;
                     }
                 }
-                int mcx = win_x + win_w - 16, mcy = win_y + 4;
+                int mcx = win_btn_min_x(win_x, win_w);
+                int mcy = win_btn_hit_y(win_y);
                 if (in_mi(mx, my, mcx, mcy)) {
                     mip = 1; miw = top_id + 1;
-                    mi_btn(v, mcx, mcy, 1);
+                    mi_btn(v, mcx, win_btn_draw_y(win_y), 1);
                     need_mr = 1;
                     return;
                 }
             }
 
-            // 2. Check Title Bar for Window Dragging (full 19px height)
-            if (!top_fs && top_dw && my >= win_y && my < win_y + 19) {
+            // 2. Check Title Bar for Window Dragging (full titlebar_h height)
+            int title_bottom = win_y + g_theme.titlebar_h;
+            if (!top_fs && top_dw && my >= win_y && my < title_bottom) {
                 int tick = wm_get_input_event_tick();
                 if (g_last_title_click_win == top_id &&
                     tick - g_last_title_click_tick < WM_DOUBLE_CLICK_TICKS) {
@@ -4078,7 +4153,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 g_last_title_click_win = top_id;
                 g_last_title_click_tick = tick;
             }
-            if (!no_drag && !top_fs && my >= win_y && my < win_y + 19) {
+            if (!no_drag && !top_fs && my >= win_y && my < title_bottom) {
                 dragging = 1;
                 drag_active = 0;
                 dgw = top_id + 1;
@@ -4260,8 +4335,10 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
     uint32_t format = PXE_CANVAS_PAL8;
     if (desc->format == PXE_CANVAS_RGB32) format = PXE_CANVAS_RGB32;
     else if (desc->format == PXE_CANVAS_RGB565) format = PXE_CANVAS_RGB565;
-    int max_cw = (screen_w > 64) ? (screen_w - 2) : 638;
-    int max_ch = (screen_h > 64) ? (screen_h - 40) : 440;
+    int max_cw = (screen_w > 64) ? (screen_w - 2 * g_theme.border_w) : 638;
+    int max_ch = (screen_h > 64)
+                     ? (screen_h - g_theme.menubar_h - g_theme.titlebar_h - g_theme.border_w)
+                     : 440;
     int cw = install_locked ? max_cw : desc->w;
     int ch = install_locked ? max_ch : desc->h;
     if (cw < 64) cw = 64;
@@ -4353,16 +4430,16 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
     proc->mem_pages_used += pages;
 
     static int s_cascade = 0;
-    int ow = cw + 2;
-    int oh = ch + 20;
+    int ow = win_frame_w(cw);
+    int oh = win_frame_h(ch);
     int wx_pos = desc->x;
     int wy_pos = desc->y;
     if (install_locked) {
         wx_pos = 0;
-        wy_pos = 20;
+        wy_pos = g_theme.menubar_h;
     } else if (win_flags & PXE_WIN_CENTERED) {
         wx_pos = (screen_w - ow) / 2;
-        wy_pos = 20 + (screen_h - 20 - oh) / 2;
+        wy_pos = g_theme.menubar_h + (screen_h - g_theme.menubar_h - oh) / 2;
     } else if (wx_pos < 0 || wy_pos < 0) {
         int step = s_cascade % 6;
         s_cascade++;
@@ -4372,7 +4449,7 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
     if (wx_pos + ow > screen_w) wx_pos = screen_w - ow;
     if (wy_pos + oh > screen_h) wy_pos = screen_h - oh;
     if (wx_pos < 0) wx_pos = 0;
-    if (wy_pos < 20) wy_pos = 20;
+    if (wy_pos < g_theme.menubar_h) wy_pos = g_theme.menubar_h;
 
     wm_dyn_win_t* dw = &g_dyn_wins[slot];
     dw->x = wx_pos;

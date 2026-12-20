@@ -2,6 +2,7 @@
 #define SETTINGS_H
 
 #include "wallpaper.h"
+#include "wm_theme.h"
 #include <stdbool.h>
 
 typedef enum {
@@ -22,7 +23,13 @@ void settings_set_mouse_speed(int speed);
 void settings_set_resolution(int w, int h, int bpp);
 void settings_set_resolution_ex(int w, int h, int bpp, int refresh_hz);
 int  settings_get_refresh_hz(void);
-void settings_set_pattern(int pattern);
+/* Solid desktop background colour (0x00RRGGBB); replaces removed 8x8 patterns. */
+void settings_set_desktop_color(uint32_t rgb);
+uint32_t settings_get_desktop_color(void);
+/* PIXEL.pse v3 committed theme snapshot + theme file path (Phase 4 session). */
+const pxe_theme_desc_t* settings_get_committed_theme(void);
+void settings_set_committed_theme(const pxe_theme_desc_t* desc, const char* theme_path);
+const char* settings_get_theme_path(void);
 void settings_set_clock_options(bool show_date, bool show_seconds);
 bool settings_get_clock_show_date(void);
 bool settings_get_clock_show_seconds(void);

@@ -240,8 +240,13 @@ int pxe_system_reboot(void) {
 }
 
 int pxe_desktop_set_pattern(int pattern) {
-    return (int)_pxe_syscall4(NEKO_SYSCALL_SYS_CONFIG, PXE_CFG_SET_PATTERN,
-                              (long)pattern, 0, 0);
+    (void)pattern;
+    return 0; /* ABI compat stub: 8x8 desktop patterns were removed */
+}
+
+int pxe_desktop_set_color(uint32_t rgb) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_SYS_CONFIG, PXE_CFG_SET_DESKTOP_COLOR,
+                              (long)(rgb & 0x00FFFFFFu), 0, 0);
 }
 
 int pxe_desktop_set_wallpaper(const char* path, int mode) {

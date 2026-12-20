@@ -159,8 +159,14 @@ int pxe_get_ime_phrase_count(void) {
 }
 
 int pxe_desktop_set_pattern(int pattern) {
+    (void)pattern;
+    return 0; /* ABI compat stub: 8x8 desktop patterns were removed */
+}
+
+int pxe_desktop_set_color(uint32_t rgb) {
     return (__pxe_r0_api && __pxe_r0_api->sys_config)
-        ? __pxe_r0_api->sys_config(PXE_CFG_SET_PATTERN, pattern, 0, (const char*)0) : -1;
+        ? __pxe_r0_api->sys_config(PXE_CFG_SET_DESKTOP_COLOR,
+                                   (int)(rgb & 0x00FFFFFFu), 0, (const char*)0) : -1;
 }
 
 int pxe_desktop_set_wallpaper(const char* path, int mode) {

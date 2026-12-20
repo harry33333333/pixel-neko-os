@@ -1,8 +1,13 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "wallpaper.h"
+#include "wm_theme.h"
 #include "scheduler.h"
 #include "ui_memory.h"
+
+/* Fit / Center letterbox fill uses the solid desktop colour (§4.2) so the
+ * uncovered area matches the no-wallpaper background instead of hard black. */
+extern uint32_t g_desktop_color;
 
 static int g_wp_active = 0;
 static wallpaper_mode_t g_wp_mode = WP_MODE_FILL;
@@ -110,6 +115,7 @@ static inline void put_wp_pixel(unsigned char* backbuf, int x, int y, unsigned i
 
 void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spitch) {
     if (!g_wp_active || !g_wp_pixels || g_wp_width <= 0 || g_wp_height <= 0) return;
+    uint32_t letterbox_color = g_desktop_color & 0x00FFFFFFu;
 
     int iw = g_wp_width;
     int ih = g_wp_height;
@@ -170,7 +176,7 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
             }
         }
     } else if (g_wp_mode == WP_MODE_FIT) {
-        // Fit: maintain aspect ratio, entire image visible, letterbox / black bars
+        // Fit: maintain aspect ratio, entire image visible, letterbox with desktop colour
         int dw, dh, dx, dy;
         if ((unsigned int)iw * (unsigned int)sh > (unsigned int)sw * (unsigned int)ih) {
             // Wider: full width, black bars top/bottom
@@ -189,13 +195,13 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
         for (int y = 0; y < sh; y++) {
             if ((y & 31) == 0) scheduler_compositor_pointer_checkpoint();
             if (y < dy || y >= dy + dh) {
-                for (int x = 0; x < sw; x++) put_wp_pixel(backbuf, x, y, 0xFF000000, sbpp, spitch);
+                for (int x = 0; x < sw; x++) put_wp_pixel(backbuf, x, y, letterbox_color, sbpp, spitch);
             } else {
                 int sy = ((y - dy) * ih) / dh;
                 const unsigned int* src_row = &g_wp_pixels[sy * iw];
                 for (int x = 0; x < sw; x++) {
                     if (x < dx || x >= dx + dw) {
-                        put_wp_pixel(backbuf, x, y, 0xFF000000, sbpp, spitch);
+                        put_wp_pixel(backbuf, x, y, letterbox_color, sbpp, spitch);
                     } else {
                         int sx = ((x - dx) * iw) / dw;
                         put_wp_pixel(backbuf, x, y, src_row[sx], sbpp, spitch);
@@ -212,14 +218,14 @@ void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spit
             int sy = y - dy;
             if (sy < 0 || sy >= ih) {
                 for (int x = 0; x < sw; x++) {
-                    put_wp_pixel(backbuf, x, y, 0xFF000000, sbpp, spitch);
+                    put_wp_pixel(backbuf, x, y, letterbox_color, sbpp, spitch);
                 }
             } else {
                 const unsigned int* src_row = &g_wp_pixels[sy * iw];
                 for (int x = 0; x < sw; x++) {
                     int sx = x - dx;
                     if (sx < 0 || sx >= iw) {
-                        put_wp_pixel(backbuf, x, y, 0xFF000000, sbpp, spitch);
+                        put_wp_pixel(backbuf, x, y, letterbox_color, sbpp, spitch);
                     } else {
                         put_wp_pixel(backbuf, x, y, src_row[sx], sbpp, spitch);
                     }

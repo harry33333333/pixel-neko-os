@@ -5,18 +5,34 @@ static const char* k_bpp_names[4] = {
     "32-bit (TrueCol)", "24-bit (TrueCol)", "16-bit (HighCol)", "8-bit  (256 Col)"
 };
 
-static const char* k_pat_names[6] = {
-    "0: Stipple 50%", "1: Diagonal", "2: Micro Dots",
-    "3: Brick Tile", "4: Slate Gray", "5: Solid Gray"
-};
-
-static const char* k_pat_names_zh[6] = {
-    "0: 50% 网点", "1: 斜纹纹理", "2: 微点阵",
-    "3: 砖格纹理", "4: 石板灰", "5: 纯灰背景"
-};
 static const char* k_bpp_names_zh[4] = {
     "32位 (真彩色)", "24位 (真彩色)", "16位 (增强色)", "8位 (256色)"
 };
+
+/* Phase 2 temporary solid desktop colour presets (Phase 4 replaces this
+ * control with the full Personalization page). */
+#define CPANEL_BG_PRESET_COUNT 12
+static const uint32_t k_bg_presets[CPANEL_BG_PRESET_COUNT] = {
+    0xA8A8A8u, /* Classic gray (default) */
+    0x5A7FA8u, /* Slate blue */
+    0x6E8F6Eu, /* Moss green */
+    0x8F7A5Au, /* Sandstone */
+    0x7D6A9Au, /* Soft violet */
+    0xA86A7Au, /* Rosewood */
+    0x4A6F78u, /* Ocean teal */
+    0x2E3440u, /* Midnight */
+    0xC8C0B0u, /* Warm white */
+    0x3C3C3Cu, /* Charcoal */
+    0x8FA8C8u, /* Sky blue */
+    0xB8A0C8u  /* Lavender */
+};
+
+static int bg_preset_find(uint32_t rgb) {
+    for (int i = 0; i < CPANEL_BG_PRESET_COUNT; i++) {
+        if (k_bg_presets[i] == rgb) return i;
+    }
+    return -1;
+}
 
 static uint8_t bpp_idx_to_mask(int b_idx) {
     if (b_idx == 0) return PXE_DISP_BPP_32;
@@ -289,7 +305,8 @@ void cpanel_general_sync(cpanel_general_t* cp) {
     cp->mouse_speed = (int)cp->info.mouse_speed;
     if (cp->mouse_speed < 1) cp->mouse_speed = 1;
     if (cp->mouse_speed > 5) cp->mouse_speed = 5;
-    cp->pattern = (int)cp->info.desktop_pattern % 6;
+    cp->desktop_color = cp->info.desktop_color & 0x00FFFFFFu;
+    cp->color_preset = bg_preset_find(cp->desktop_color);
     if (!cp->drag_vol) {
         cp->volume = (int)cp->info.volume;
         if (cp->volume < 0) cp->volume = 0;
@@ -436,14 +453,23 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
     snprintf(hz_lbl, sizeof(hz_lbl), "%d Hz", cur_sel_hz);
     draw_combo(surf, 126, 110, 204, 20, hz_lbl);
 
-    /* 4. Desktop Pattern (y=140) */
-    pxe_draw_text(surf, 10, 140, CP_TR(cp, "桌面图案:", "Pattern:"), PXE_COL_BLACK);
+    /* 4. Solid Desktop Background Colour (y=140) */
+    pxe_draw_text(surf, 10, 140, CP_TR(cp, "背景颜色:", "Background:"), PXE_COL_BLACK);
     pxe_draw_button(surf, 126, 138, 22, 20, "<", 0, 1);
     pxe_draw_button(surf, 308, 138, 22, 20, ">", 0, 1);
     pxe_draw_bevel_box(surf, 150, 138, 156, 20, 1, PXE_COL_WHITE);
-    pxe_draw_text_small(surf, 158, 142,
-                        cp->zh ? k_pat_names_zh[cp->pattern] : k_pat_names[cp->pattern],
-                        PXE_COL_BLACK);
+    for (int sy = 0; sy < 12; sy++) {
+        for (int sx = 0; sx < 12; sx++) {
+            pxe_put_rgb32(surf, 156 + sx, 142 + sy, cp->desktop_color);
+        }
+    }
+    pxe_draw_rect(surf, 156, 142, 12, 12, PXE_COL_BLACK);
+    {
+        char bg_hex[16];
+        snprintf(bg_hex, sizeof(bg_hex), "#%06X",
+                 (unsigned)(cp->desktop_color & 0x00FFFFFFu));
+        pxe_draw_text_small(surf, 174, 142, bg_hex, PXE_COL_BLACK);
+    }
 
     /* 5. Wallpaper Mode / Clear / Browse (y=168) */
     pxe_draw_text(surf, 10, 168, CP_TR(cp, "桌面壁纸:", "Wallpaper:"), PXE_COL_BLACK);
@@ -458,7 +484,7 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
         draw_mode_btn(surf, 318, 166, 34, 20, CP_TR(cp, "路径", "Path"), 0);
     } else {
         pxe_draw_text_small(surf, 96, 170,
-                            CP_TR(cp, "无 (当前使用图案)", "None (Pattern Active)"),
+                            CP_TR(cp, "无 (当前使用纯色背景)", "None (Solid Color Active)"),
                             PXE_COL_DARK_GRAY);
         draw_mode_btn(surf, 270, 166, 80, 20, CP_TR(cp, "选择文件..", "Set File.."), 0);
     }
@@ -1255,19 +1281,28 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Pattern arrows (y=138) */
+    /* Solid background colour arrows (y=138) */
     if (pxe_point_in_rect(mx, my, 126, 138, 22, 20)) {
-        g->pattern = (g->pattern + 5) % 6;
-        pxe_desktop_set_pattern(g->pattern);
+        int cur = bg_preset_find(g->desktop_color);
+        int next = (cur < 0) ? (CPANEL_BG_PRESET_COUNT - 1)
+                             : (cur + CPANEL_BG_PRESET_COUNT - 1) % CPANEL_BG_PRESET_COUNT;
+        g->desktop_color = k_bg_presets[next];
+        g->color_preset = next;
+        pxe_desktop_set_color(g->desktop_color);
         pxe_settings_save();
-        snprintf(g->notice, sizeof(g->notice), "Pattern updated.");
+        snprintf(g->notice, sizeof(g->notice),
+                 CP_TR(g, "纯色背景已更新。", "Background colour updated."));
         return 1;
     }
     if (pxe_point_in_rect(mx, my, 308, 138, 22, 20)) {
-        g->pattern = (g->pattern + 1) % 6;
-        pxe_desktop_set_pattern(g->pattern);
+        int cur = bg_preset_find(g->desktop_color);
+        int next = (cur < 0) ? 0 : (cur + 1) % CPANEL_BG_PRESET_COUNT;
+        g->desktop_color = k_bg_presets[next];
+        g->color_preset = next;
+        pxe_desktop_set_color(g->desktop_color);
         pxe_settings_save();
-        snprintf(g->notice, sizeof(g->notice), "Pattern updated.");
+        snprintf(g->notice, sizeof(g->notice),
+                 CP_TR(g, "纯色背景已更新。", "Background colour updated."));
         return 1;
     }
 
@@ -1323,7 +1358,6 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
     /* Default appearance and clock options (y=194) */
     if (pxe_point_in_rect(mx, my, 96, 194, 102, 20)) {
         if (pxe_desktop_restore_default_wallpaper() == 0) {
-            g->pattern = 0;
             pxe_settings_save();
             cpanel_general_sync(g);
             snprintf(g->notice, sizeof(g->notice),
@@ -1461,7 +1495,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
                 tb != g->info.screen_bpp || thz != g->caps.current_refresh_hz) {
                 start_apply_mode(g);
             } else {
-                pxe_desktop_set_pattern(g->pattern);
+                pxe_desktop_set_color(g->desktop_color);
                 pxe_mouse_set_speed(g->mouse_speed);
                 pxe_settings_save();
                 g->want_close = 1;

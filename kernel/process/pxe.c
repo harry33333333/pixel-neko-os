@@ -35,6 +35,7 @@
 #include "vfs.h"
 #include "vmm.h"
 #include "wallpaper.h"
+#include "wm_theme.h"
 #include "wm.h"
 #include "font.h"
 
@@ -43,7 +44,6 @@ extern int screen_h;
 extern int screen_bpp;
 extern int total_ram_mb;
 extern int usable_ram_mb;
-extern int g_desktop_pattern;
 #include "image_dec.h"
 #include "wallpaper.h"
 #include "cpu.h"
@@ -374,7 +374,7 @@ int pxe_kern_get_basic_sysinfo(pxe_basic_sysinfo_t* out) {
     }
     out->system_drive      = settings_get_system_drive();
     out->cdrom_drive       = vfs_get_boot_cdrom_letter();
-    out->desktop_pattern   = (uint8_t)g_desktop_pattern;
+    out->desktop_pattern   = 0; /* legacy 8x8 pattern removed (ABI stub) */
     out->mouse_speed       = (uint8_t)mouse_get_speed();
     out->volume            = (uint8_t)audio_get_volume();
     out->wallpaper_active  = (uint8_t)(wallpaper_is_active() ? 1 : 0);
@@ -388,6 +388,11 @@ int pxe_kern_get_basic_sysinfo(pxe_basic_sysinfo_t* out) {
     out->clock_show_date    = (uint8_t)(settings_get_clock_show_date() ? 1 : 0);
     out->clock_show_seconds = (uint8_t)(settings_get_clock_show_seconds() ? 1 : 0);
     out->ui_lang            = (uint8_t)(settings_is_language_zh() ? PXE_LANG_ZH : PXE_LANG_EN);
+    out->desktop_color      = g_desktop_color & 0x00FFFFFFu;
+    out->ui_theme_pref      = (uint8_t)wm_theme_get_pref_tier();
+    out->ui_theme_active    = (uint8_t)wm_theme_get_active_tier();
+    out->theme_pad[0]       = 0;
+    out->theme_pad[1]       = 0;
     {
         uint32_t online_cpus = smp_get_online_cpus();
         if (online_cpus < 1u) online_cpus = 1u;
@@ -606,7 +611,11 @@ int pxe_kern_sys_config(process_t* proc, int cmd, int arg0, int arg1, const char
         case PXE_CFG_SYSTEM_REBOOT:
             sys_reboot();
         case PXE_CFG_SET_PATTERN:
-            settings_set_pattern(arg0);
+            /* ABI compat stub: 8x8 desktop patterns were removed. */
+            (void)arg0;
+            return 0;
+        case PXE_CFG_SET_DESKTOP_COLOR:
+            settings_set_desktop_color((uint32_t)arg0 & 0x00FFFFFFu);
             wm_request_desktop_redraw();
             return 0;
         case PXE_CFG_SET_WALLPAPER: {

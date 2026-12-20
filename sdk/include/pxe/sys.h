@@ -40,7 +40,10 @@ int      pxe_display_set_mode(int width, int height, int bpp);
 int      pxe_display_apply_mode(int width, int height, int bpp);
 int      pxe_display_set_mode_ex(int width, int height, int bpp, int refresh_hz);
 int      pxe_display_apply_mode_ex(int width, int height, int bpp, int refresh_hz);
+/* ABI compatibility stub: desktop 8x8 patterns were removed in favour of
+ * solid colours; old apps keep compiling and the call safely returns 0. */
 int      pxe_desktop_set_pattern(int pattern);
+int      pxe_desktop_set_color(uint32_t rgb);
 int      pxe_desktop_set_wallpaper(const char* path, int mode);
 int      pxe_desktop_set_wallpaper_mode(int mode);
 int      pxe_desktop_clear_wallpaper(void);

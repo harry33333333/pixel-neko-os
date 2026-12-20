@@ -576,7 +576,7 @@ static void splash_draw_welcome_backdrop(unsigned char* v,
                    zh ? ("版本 " KERNEL_BUILD) : ("Version " KERNEL_BUILD), 0);
     font_draw_text(v, win_x + 68, win_y + 48,
                    zh ? "64位图形操作系统" : "64-Bit Graphical Operating System", 8);
-    font_draw_text(v, win_x + 68, win_y + 64, "(C) 2026 Tairitsu_tty / XNZM", 8);
+    font_draw_text(v, win_x + 68, win_y + 64, "Virtual_Desktop · MIT License", 8);
 
     // Beveled horizontal separator line
     for (int x = win_x + 14; x < win_x + win_w - 14; x++) {

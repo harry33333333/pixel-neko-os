@@ -1048,8 +1048,8 @@ int main(int argc, char** argv) {
             build_str = info.os_build;
         }
         term_printf(st, CMD_TR(st,
-            "Pixel Neko OS [版本 %s]\n(C) Pixel Neko OS Project. 输入 \"help\" 查看命令。\n\n",
-            "Pixel Neko OS [Version %s]\n(C) Pixel Neko OS Project. Type \"help\" for commands.\n\n"),
+            "Pixel Neko OS [版本 %s]\nMIT License · Virtual_Desktop. 输入 \"help\" 查看命令。\n\n",
+            "Pixel Neko OS [Version %s]\nMIT License · Virtual_Desktop. Type \"help\" for commands.\n\n"),
             build_str);
         term_render_now(st);
         pxe_sleep_ms(5);

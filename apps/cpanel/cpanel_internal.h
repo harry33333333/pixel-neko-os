@@ -97,7 +97,8 @@ typedef struct {
     int sel_bpp;
     int sel_hz;
     int res_scroll;
-    int pattern;
+    uint32_t desktop_color; /* 0x00RRGGBB solid desktop background */
+    int color_preset;       /* index into the preset palette, or -1 */
     int mouse_speed; /* 1..5 */
     int volume;      /* 0..100 */
     int res_open;

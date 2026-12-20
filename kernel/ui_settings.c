@@ -12,9 +12,11 @@
 #include "neko_time.h"
 
 #define PSE_MAGIC 0x31455350u /* "PSE1" */
-#define PSE_VERSION 2u
+#define PSE_VERSION 3u
 #define PSE_VERSION_V1 1u
+#define PSE_VERSION_V2 2u
 #define PSE_WALLPAPER_PATH_MAX 256
+#define PSE_THEME_PATH_MAX 256
 #define PSE_TZ_NAME_MAX 24
 #define PSE_CLOCK_HIDE_DATE     0x01u
 #define PSE_CLOCK_HIDE_SECONDS  0x02u
@@ -23,6 +25,36 @@
 #define PSE_FLAG_LANG_EN        0x10u
 #define PSE_BOOT_CONFIG_MAX     32768
 
+/* v3 layout (current): v2 prefix + solid desktop colour + theme path +
+ * committed theme snapshot (Neko Crystal plan §4.5 / §5.4). */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint32_t sequence;
+    uint16_t width;
+    uint16_t height;
+    uint8_t bpp;
+    uint8_t mouse_speed;
+    uint8_t pattern;          /* legacy v1/v2 field; dropped (always 0) */
+    uint8_t wallpaper_mode;
+    uint8_t wallpaper_active;
+    uint8_t reserved[3];
+    char wallpaper_path[PSE_WALLPAPER_PATH_MAX];
+    /* v2: timezone (appended before checksum) */
+    int16_t tz_offset_min;
+    uint8_t tz_valid;
+    uint8_t reserved2;
+    int8_t  reserved3[2];
+    char tz_name[PSE_TZ_NAME_MAX];
+    /* v3 additions */
+    uint32_t desktop_color;
+    char theme_path[PSE_THEME_PATH_MAX];
+    pxe_theme_desc_t committed_theme;
+    uint32_t checksum;
+} __attribute__((packed)) pse_config_t;
+
+/* v2 layout (version 2, size 314) kept for backward compatible reads. */
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -37,14 +69,13 @@ typedef struct {
     uint8_t wallpaper_active;
     uint8_t reserved[3];
     char wallpaper_path[PSE_WALLPAPER_PATH_MAX];
-    /* v2: timezone (appended before checksum) */
     int16_t tz_offset_min;
     uint8_t tz_valid;
     uint8_t reserved2;
     int8_t  reserved3[2];
     char tz_name[PSE_TZ_NAME_MAX];
     uint32_t checksum;
-} __attribute__((packed)) pse_config_t;
+} __attribute__((packed)) pse_config_v2_t;
 
 /* v1 layout (version 1, size 284) kept for backward compatible reads. */
 typedef struct {
@@ -68,7 +99,7 @@ extern volatile struct limine_kernel_file_request kernel_file_request;
 extern int screen_w;
 extern int screen_h;
 extern int screen_bpp;
-int g_desktop_pattern = 0;
+uint32_t g_desktop_color = WM_DESKTOP_COLOR_DEFAULT;
 
 static settings_boot_mode_t g_boot_mode = SETTINGS_BOOT_LIVE;
 static char g_system_drive = 0;
@@ -84,6 +115,8 @@ static int g_saved_height = 0;
 static int g_saved_bpp = 0;
 static int g_saved_refresh_hz = 60;
 static char g_wallpaper_path[PSE_WALLPAPER_PATH_MAX];
+static char g_theme_path[PSE_THEME_PATH_MAX];
+static pxe_theme_desc_t g_committed_theme;
 static bool g_missing_notice_logged = false;
 static bool g_clock_show_date = true;
 static bool g_clock_show_seconds = true;
@@ -247,10 +280,10 @@ static bool pse_valid_v1(const pse_config_v1_t* config) {
     return expected == config->checksum;
 }
 
-static bool pse_valid(const pse_config_t* config) {
+static bool pse_valid_v2(const pse_config_v2_t* config) {
     if (!config ||
         !pse_common_valid(config->magic, config->version, config->size,
-                          PSE_VERSION, sizeof(*config), config->sequence,
+                          PSE_VERSION_V2, sizeof(*config), config->sequence,
                           config->mouse_speed, config->pattern,
                           config->wallpaper_mode, config->wallpaper_active,
                           config->wallpaper_path, sizeof(config->wallpaper_path)) ||
@@ -263,30 +296,114 @@ static bool pse_valid(const pse_config_t* config) {
     return expected == config->checksum;
 }
 
+static bool pse_theme_desc_valid(const pxe_theme_desc_t* desc) {
+    if (!desc) return false;
+    /* An all-zero descriptor means "no committed snapshot yet". */
+    if (desc->size == 0 && desc->version == 0) return true;
+    if (desc->size != (uint16_t)sizeof(pxe_theme_desc_t) ||
+        desc->version != PXE_THEME_DESC_VERSION) {
+        return false;
+    }
+    if (desc->tier > PXE_THEME_TIER_NEKO_CRYSTAL ||
+        desc->glass_opacity > 100u ||
+        desc->desktop_mode > 1u ||
+        desc->wallpaper_mode > WP_MODE_CENTER ||
+        desc->sound_scheme > PXE_THEME_SOUND_SILENT ||
+        desc->sound_volume > 100u ||
+        (desc->glass_color & 0xFF000000u) != 0u ||
+        (desc->desktop_color & 0xFF000000u) != 0u) {
+        return false;
+    }
+    if (!text_has_terminator(desc->wallpaper_path, sizeof(desc->wallpaper_path)) ||
+        !text_has_terminator(desc->startup_wav, sizeof(desc->startup_wav)) ||
+        !text_has_terminator(desc->shutdown_wav, sizeof(desc->shutdown_wav)) ||
+        !text_has_terminator(desc->theme_name, sizeof(desc->theme_name))) {
+        return false;
+    }
+    return true;
+}
+
+static bool pse_valid_v3(const pse_config_t* config) {
+    if (!config ||
+        config->magic != PSE_MAGIC ||
+        config->version != PSE_VERSION ||
+        config->size != (uint16_t)sizeof(*config) ||
+        config->sequence == 0 ||
+        config->mouse_speed < 1 || config->mouse_speed > 5 ||
+        config->wallpaper_mode > WP_MODE_CENTER ||
+        config->wallpaper_active > 1 ||
+        config->tz_valid > 1 ||
+        (config->desktop_color & 0xFF000000u) != 0u ||
+        !text_has_terminator(config->wallpaper_path, sizeof(config->wallpaper_path)) ||
+        !text_has_terminator(config->tz_name, sizeof(config->tz_name)) ||
+        !text_has_terminator(config->theme_path, sizeof(config->theme_path))) {
+        return false;
+    }
+    pxe_theme_desc_t desc;
+    memcpy(&desc, (const void*)&config->committed_theme, sizeof(desc));
+    if (!pse_theme_desc_valid(&desc)) {
+        return false;
+    }
+    uint32_t expected = pse_crc32(
+        (const uint8_t*)config, sizeof(*config) - sizeof(config->checksum));
+    return expected == config->checksum;
+}
+
+static void pse_init_v3_defaults(pse_config_t* config, uint32_t sequence) {
+    memset(config, 0, sizeof(*config));
+    config->magic = PSE_MAGIC;
+    config->version = PSE_VERSION;
+    config->size = (uint16_t)sizeof(*config);
+    config->sequence = sequence;
+    config->desktop_color = WM_DESKTOP_COLOR_DEFAULT;
+    config->theme_path[0] = '\0';
+    config->committed_theme.size = 0;
+    config->committed_theme.version = 0;
+    config->checksum = 0;
+}
+
 static bool read_slot(int slot, pse_config_t* config) {
     if (slot < 0 || slot > 1 || !config) return false;
     pse_config_t buffer;
     memset(&buffer, 0, sizeof(buffer));
     int read = vfs_read_file(g_config_path[slot], (unsigned char*)&buffer,
                              sizeof(buffer));
-    if (read == (int)sizeof(pse_config_t) && pse_valid(&buffer)) {
+    if (read == (int)sizeof(pse_config_t) && pse_valid_v3(&buffer)) {
         *config = buffer;
+        return true;
+    }
+    if (read == (int)sizeof(pse_config_v2_t)) {
+        pse_config_v2_t v2;
+        memcpy(&v2, &buffer, sizeof(v2));
+        if (!pse_valid_v2(&v2)) return false;
+        pse_init_v3_defaults(config, v2.sequence);
+        config->width = v2.width;
+        config->height = v2.height;
+        config->bpp = v2.bpp;
+        config->mouse_speed = v2.mouse_speed;
+        config->pattern = 0; /* legacy pattern field dropped */
+        config->wallpaper_mode = v2.wallpaper_mode;
+        config->wallpaper_active = v2.wallpaper_active;
+        memcpy(config->reserved, v2.reserved, sizeof(config->reserved));
+        memcpy(config->wallpaper_path, v2.wallpaper_path, sizeof(config->wallpaper_path));
+        config->tz_offset_min = v2.tz_offset_min;
+        config->tz_valid = v2.tz_valid;
+        config->reserved2 = v2.reserved2;
+        config->reserved3[0] = v2.reserved3[0];
+        config->reserved3[1] = v2.reserved3[1];
+        memcpy(config->tz_name, v2.tz_name, sizeof(config->tz_name));
         return true;
     }
     if (read == (int)sizeof(pse_config_v1_t)) {
         pse_config_v1_t v1;
         memcpy(&v1, &buffer, sizeof(v1));
         if (!pse_valid_v1(&v1)) return false;
-        memset(config, 0, sizeof(*config));
-        config->magic = v1.magic;
-        config->version = PSE_VERSION;
-        config->size = sizeof(*config);
-        config->sequence = v1.sequence;
+        pse_init_v3_defaults(config, v1.sequence);
         config->width = v1.width;
         config->height = v1.height;
         config->bpp = v1.bpp;
         config->mouse_speed = v1.mouse_speed;
-        config->pattern = v1.pattern;
+        config->pattern = 0; /* legacy pattern field dropped */
         config->wallpaper_mode = v1.wallpaper_mode;
         config->wallpaper_active = v1.wallpaper_active;
         memcpy(config->reserved, v1.reserved, sizeof(config->reserved));
@@ -294,7 +411,6 @@ static bool read_slot(int slot, pse_config_t* config) {
         config->tz_offset_min = 0;
         config->tz_valid = 0;
         config->tz_name[0] = '\0';
-        config->checksum = 0;
         return true;
     }
     return false;
@@ -555,6 +671,9 @@ void settings_init(void) {
     g_saved_height = 0;
     g_saved_bpp = 0;
     g_wallpaper_path[0] = '\0';
+    g_theme_path[0] = '\0';
+    g_desktop_color = WM_DESKTOP_COLOR_DEFAULT;
+    memset(&g_committed_theme, 0, sizeof(g_committed_theme));
     g_missing_notice_logged = false;
     g_clock_show_date = true;
     g_clock_show_seconds = true;
@@ -633,7 +752,10 @@ bool settings_load(void) {
         log_printf("[SETTINGS] recovered valid .pse slot %d\n", selected + 1);
     }
     mouse_set_speed(records[selected].mouse_speed);
-    g_desktop_pattern = records[selected].pattern;
+    g_desktop_color = records[selected].desktop_color & 0x00FFFFFFu;
+    g_committed_theme = records[selected].committed_theme;
+    g_theme_path[0] = '\0';
+    copy_text(g_theme_path, sizeof(g_theme_path), records[selected].theme_path);
     g_clock_show_date =
         (records[selected].reserved[0] & PSE_CLOCK_HIDE_DATE) == 0;
     g_clock_show_seconds =
@@ -657,9 +779,12 @@ bool settings_load(void) {
     if (!apply_wallpaper(&records[selected])) {
         g_wallpaper_path[0] = '\0';
     }
-    log_printf("[SETTINGS] loaded slot=%d seq=%u mouse=%d wallpaper=%s\n",
-               selected + 1, g_sequence, mouse_get_speed(),
-               wallpaper_is_active() ? "on" : "fallback");
+    log_printf("[SETTINGS] loaded slot=%d seq=%u v%u mouse=%d wallpaper=%s "
+               "desktop_color=0x%06x tier=%u\n",
+               selected + 1, g_sequence, (unsigned)records[selected].version,
+               mouse_get_speed(),
+               wallpaper_is_active() ? "on" : "fallback",
+               g_desktop_color, (unsigned)g_committed_theme.tier);
     return true;
 }
 
@@ -685,8 +810,32 @@ int settings_get_refresh_hz(void) {
     return g_saved_refresh_hz > 0 ? g_saved_refresh_hz : 60;
 }
 
-void settings_set_pattern(int pattern) {
-    if (pattern >= 0 && pattern <= 5) g_desktop_pattern = pattern;
+void settings_set_desktop_color(uint32_t rgb) {
+    g_desktop_color = rgb & 0x00FFFFFFu;
+}
+
+uint32_t settings_get_desktop_color(void) {
+    return g_desktop_color;
+}
+
+const pxe_theme_desc_t* settings_get_committed_theme(void) {
+    return &g_committed_theme;
+}
+
+const char* settings_get_theme_path(void) {
+    return g_theme_path;
+}
+
+void settings_set_committed_theme(const pxe_theme_desc_t* desc, const char* theme_path) {
+    if (desc) {
+        g_committed_theme = *desc;
+    } else {
+        memset(&g_committed_theme, 0, sizeof(g_committed_theme));
+    }
+    g_theme_path[0] = '\0';
+    if (theme_path) {
+        copy_text(g_theme_path, sizeof(g_theme_path), theme_path);
+    }
 }
 
 void settings_set_clock_options(bool show_date, bool show_seconds) {
@@ -713,7 +862,7 @@ bool settings_is_language_zh(void) {
 void settings_restore_default_wallpaper(void) {
     wallpaper_clear();
     g_wallpaper_path[0] = '\0';
-    g_desktop_pattern = 0;
+    g_desktop_color = WM_DESKTOP_COLOR_DEFAULT;
 }
 
 void settings_set_wallpaper(const char* path, wallpaper_mode_t mode) {
@@ -753,7 +902,7 @@ bool settings_save(void) {
     config.height = (uint16_t)g_saved_height;
     config.bpp = (uint8_t)g_saved_bpp;
     config.mouse_speed = (uint8_t)mouse_get_speed();
-    config.pattern = (uint8_t)g_desktop_pattern;
+    config.pattern = 0; /* removed legacy 8x8 pattern field */
     config.wallpaper_mode = (uint8_t)wallpaper_get_mode();
     config.wallpaper_active =
         (uint8_t)(wallpaper_is_active() && g_wallpaper_path[0]);
@@ -778,6 +927,9 @@ bool settings_save(void) {
     }
     copy_text(config.wallpaper_path, sizeof(config.wallpaper_path),
               g_wallpaper_path);
+    config.desktop_color = g_desktop_color & 0x00FFFFFFu;
+    copy_text(config.theme_path, sizeof(config.theme_path), g_theme_path);
+    config.committed_theme = g_committed_theme;
     config.checksum = pse_crc32(
         (const uint8_t*)&config, sizeof(config) - sizeof(config.checksum));
 
@@ -799,8 +951,9 @@ bool settings_save(void) {
     }
 
     g_active_slot = target;
-    log_printf("[SETTINGS] saved slot=%d seq=%u res=%dx%d@%d mouse=%d\n",
+    log_printf("[SETTINGS] saved slot=%d seq=%u res=%dx%d@%d mouse=%d "
+               "desktop_color=0x%06x\n",
                target + 1, g_sequence, g_saved_width, g_saved_height,
-               g_saved_bpp, mouse_get_speed());
+               g_saved_bpp, mouse_get_speed(), g_desktop_color);
     return true;
 }

@@ -198,7 +198,7 @@ typedef struct {
     int32_t  screen_bpp;
     int32_t  boot_mode;       /* 0=Live, 1=Installer, 2=Local */
     char     system_drive;    /* 'C'..'Z' or 0 */
-    uint8_t  desktop_pattern; /* 0..5 */
+    uint8_t  desktop_pattern; /* legacy 8x8 pattern removed; always 0 */
     uint8_t  mouse_speed;     /* 1..5 */
     uint8_t  volume;          /* 0..100 */
     char     gfx_backend[48];
@@ -224,6 +224,11 @@ typedef struct {
     uint8_t  clock_show_seconds; /* 1 = show seconds */
     uint8_t  ui_lang;            /* PXE_LANG_ZH (1) or PXE_LANG_EN (0) */
     uint8_t  logical_cpus;       /* online logical CPU count (1..128) */
+    /* Theme & desktop background fields (appended for ABI backward compatibility) */
+    uint32_t desktop_color;      /* solid desktop colour 0x00RRGGBB */
+    uint8_t  ui_theme_pref;      /* preferred theme tier (0 classic, 1 basic, 2 crystal) */
+    uint8_t  ui_theme_active;    /* effective theme tier currently driving the WM */
+    uint8_t  theme_pad[2];
 } pxe_basic_sysinfo_t;
 
 /* Display mode & capability query ABI */
@@ -285,6 +290,43 @@ typedef struct {
 #define PXE_CFG_SET_IME_POS        17
 #define PXE_CFG_NOTIFY_DESKTOP     18
 #define PXE_CFG_IME_STATUS         19
+#define PXE_CFG_SET_DESKTOP_COLOR  20
+
+/* Theme descriptor ABI (Neko Crystal plan §5.4) */
+#define PXE_THEME_DESC_VERSION     1u
+#define PXE_THEME_TIER_CLASSIC     0u
+#define PXE_THEME_TIER_NEKO_BASIC  1u
+#define PXE_THEME_TIER_NEKO_CRYSTAL 2u
+#define PXE_THEME_DESKTOP_COLOR    0u
+#define PXE_THEME_DESKTOP_WALLPAPER 1u
+#define PXE_THEME_SOUND_WAV        0u
+#define PXE_THEME_SOUND_BEEPER     1u
+#define PXE_THEME_SOUND_SILENT     2u
+
+typedef struct {
+    uint16_t size;                   /* sizeof(pxe_theme_desc_t) */
+    uint16_t version;                /* PXE_THEME_DESC_VERSION */
+    uint8_t  tier;                   /* 0 classic, 1 basic, 2 crystal */
+    uint8_t  font_aa;
+    uint8_t  glass_opacity;          /* 0..100 */
+    uint8_t  desktop_mode;           /* 0 color, 1 wallpaper */
+    uint32_t glass_color;            /* 0x00RRGGBB */
+    uint32_t desktop_color;          /* 0x00RRGGBB */
+    uint8_t  wallpaper_mode;         /* 0 Fill .. 4 Center */
+    uint8_t  sound_scheme;           /* 0 wav, 1 beeper, 2 silent */
+    uint8_t  sound_volume;           /* 0..100 */
+    uint8_t  reserved0;
+    char     wallpaper_path[256];
+    char     startup_wav[256];
+    char     shutdown_wav[256];
+    /* 160 bytes hold up to 48 UTF-8 Chinese characters (<=144B) + NUL, and
+     * 8-byte alignment keeps the name at offset 792 (sizeof 952). */
+#ifdef __cplusplus
+    alignas(8) char theme_name[160];
+#else
+    _Alignas(8) char theme_name[160];
+#endif
+} pxe_theme_desc_t;
 
 /* Filesystem directory & drive structures */
 typedef struct {

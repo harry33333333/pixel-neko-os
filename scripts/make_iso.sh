@@ -157,6 +157,15 @@ cp -r system/fonts/. iso_root/payload/system/fonts/
 mkdir -p iso_root/system/licenses iso_root/payload/system/licenses
 cp -r system/licenses/. iso_root/system/licenses/
 cp -r system/licenses/. iso_root/payload/system/licenses/
+# Default Neko Aurora wallpaper (system/wallpapers/neko_aurora.png) shipped
+# in the live system and the offline install payload.
+if [ ! -f "system/wallpapers/neko_aurora.png" ]; then
+    echo "Error: system/wallpapers/neko_aurora.png is missing! Restore the committed default wallpaper." >&2
+    exit 1
+fi
+mkdir -p iso_root/system/wallpapers iso_root/payload/system/wallpapers
+cp system/wallpapers/neko_aurora.png iso_root/system/wallpapers/neko_aurora.png
+cp system/wallpapers/neko_aurora.png iso_root/payload/system/wallpapers/neko_aurora.png
 if [ -d "system/firmware" ]; then
     mkdir -p iso_root/system/firmware iso_root/payload/system/firmware
     cp -r system/firmware/. iso_root/system/firmware/
@@ -177,6 +186,7 @@ Legacy compatibility configuration: boot/limine/limine.conf
 Installed-system configuration: system/limine-installed.conf
 System fonts: system/fonts/ (Noto Sans SC Regular/Bold, Noto Sans Regular/Bold, Noto Sans Mono Regular, fonts.ini, OFL texts)
 Third-party licenses: system/licenses/ (MANIFEST.tsv index and full license texts)
+Default wallpaper: system/wallpapers/neko_aurora.png (Neko Aurora 1920x1200 PNG)
 Notices: system/LICENSE.TXT, system/THIRDPARTY.TXT, system/README.TXT
 
 Loadable PDV drivers in PDEVICE/:

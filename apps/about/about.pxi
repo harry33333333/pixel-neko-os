@@ -9,9 +9,9 @@ flags          = SINGLE_INST
 stack_size     = 64K
 heap_init_size = 64K
 def_w          = 420
-def_h          = 200
+def_h          = 220
 min_w          = 420
-min_h          = 200
+min_h          = 220
 
 [icon]
 row00 = bbbbbbbbbbbbbbb1
