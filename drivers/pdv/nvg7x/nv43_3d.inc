@@ -8,23 +8,31 @@
  * ring, the PRAMIN instance helpers, the DMA/VRAM instance descriptor that
  * nv43_init_objects() built, and the CRTC scanout helpers.
  *
- * Ring 0 rule (-mgeneral-regs-only): there is no float/double anywhere in this
- * file.  Every IEEE-754 single precision word that is pushed to the 3D pipe
- * (vertices, UVs, colors, viewport transforms) is produced by integer bit
- * arithmetic (nv43_f32_from_i32 / nv43_f32_from_q16 / nv43_f32_from_u8_norm).
+ * Ring 0 rule (-mgeneral-regs-only): there is no floating-point type, literal or
+ * operation anywhere in this file.  Every IEEE-754 single precision word that
+ * is pushed to the 3D pipe (vertices, UVs, colors, viewport transforms) or
+ * embedded into the FP30 microcode is produced by integer bit arithmetic.
  *
- * Phase 5 scope (Neko_Crystal_plan.md 7.3 / 7.4):
- *   - 64B aligned VRAM layout: Front FB @0, Back RT, blur ping-pong A/B,
- *     fixed 1 MiB Shader & UI Atlas pool, dynamic surface heap to work_off.
+ * Phase 6 scope (Neko_Crystal_plan.md 7.3 / 7.4): Tier 2 Neko Crystal.
+ *   - 64B aligned VRAM layout: Front FB @0, Back RT, 1/2-resolution blur
+ *     ping-pong A/B, fixed 1 MiB Shader & UI Atlas pool (4 FP30 programs +
+ *     64x64 crystal glass mask/highlight atlas + vertex slots), dynamic
+ *     surface heap to work_off.
  *   - NV40_3D object (handle 0x80000020, instance 0x1210, class 0x02084097,
- *     subchannel 7) with a minimal 2D-in-3D pipeline: linear NPOT RECT
- *     A8R8G8B8 textures, bilinear filtering, depth/stencil/cull disabled.
- *   - Two pre-assembled FP30 micro programs (fp_solid, fp_tex_tint) plus one
- *     pass-through vertex program (Phase 6 extends this with the separable
- *     blur and fp_crystal_glass in nv43_shaders.h).
- *   - Full pdv_dwm_ops_t implementation, VBlank page flip, off-screen
- *     readback self-test and PFIFO/PGRAPH fault isolation that keeps 2D,
- *     scanout and the hardware cursor alive. */
+ *     subchannel 7) with a 2D-in-3D pipeline: linear NPOT RECT textures,
+ *     bilinear filtering, depth/stencil/cull disabled.
+ *   - Four pre-assembled FP30 programs from nv43_shaders.h (fp_solid,
+ *     fp_tex_tint, fp_blur_separable, fp_crystal_glass) plus one 8-output
+ *     pass-through vertex program.
+ *   - draw_crystal_glass() = real-time 4-pass pipeline restricted to the
+ *     (expanded) glass rect: 1/2 downsample -> H blur -> V blur ->
+ *     fp_crystal_glass composite back into the Back RT.
+ *   - Full pdv_dwm_ops_t, VBlank page flip, off-screen readback self-test
+ *     (solid + texture + blur + crystal glass) that only advertises
+ *     PDV_GFX_CAP_DWM_BLUR once every pass verified, and PFIFO/PGRAPH fault
+ *     isolation that keeps 2D, scanout and the hardware cursor alive. */
+
+#include "nv43_shaders.h"
 
 /* ------------------------------------------------------------------------- */
 /* NV40_3D object identity (plan 7.4-1)                                       */
@@ -67,7 +75,7 @@
 #define NV43_3D_M_SHADE_MODEL         0x0368U
 #define NV43_3D_M_MRT_BLEND_ENABLE    0x036CU
 #define NV43_3D_M_MRT_COLOR_MASK      0x0370U
-#define NV43_3D_M_COLOR_LOGIC_OP_EN    0x0374U
+#define NV43_3D_M_COLOR_LOGIC_OP_EN   0x0374U
 #define NV43_3D_M_NORMALIZE_ENABLE    0x037CU
 #define NV43_3D_M_DEPTH_RANGE_NEAR    0x0394U
 #define NV43_3D_M_LINE_SMOOTH_ENABLE  0x03BCU
@@ -117,6 +125,10 @@
 #define NV43_3D_M_VP_ATTRIB_EN        0x1FF0U
 #define NV43_3D_M_VP_RESULT_EN        0x1FF4U
 
+/* Per-unit texture method strides: TEX_*0 + 0x20 * unit, TEX_SIZE1 is
+ * 0x1840 + 4 * unit, TEX_FILTER_OPTIMIZATION is 0x0B00 + 4 * unit. */
+#define NV43_3D_M_TEX_UNIT_STRIDE     0x20U
+
 /* Field encodings (public NV40 3D bitfield layout). */
 #define NV43_3D_RT_FMT_COLOR_X8R8G8B8   0x00000005U
 #define NV43_3D_RT_FMT_COLOR_A8R8G8B8   0x00000008U
@@ -138,9 +150,15 @@
 #define NV43_3D_BEGIN_END_STOP          0x0000U
 
 #define NV43_3D_VTXFMT_V32_FLOAT        0x00000002U
-#define NV43_3D_VERT_STRIDE             48U  /* pos(16) + color(16) + uv(16) */
+/* Unified 8-stream vertex layout (plan 7.4-3 / 4-pass glass):
+ *   a0 pos, a1 COL0 (tint), a2 COL1 (highlight alpha),
+ *   a3..a7 f[TEX0..TEX4] (centre + the four blur taps).
+ * Each stream is a float4, 128 byte stride. */
+#define NV43_3D_VERT_STRIDE             128U
+#define NV43_3D_VERT_STREAMS            8U
 #define NV43_3D_VTXFMT_F32X4 \
     (NV43_3D_VTXFMT_V32_FLOAT | (4U << 4) | (NV43_3D_VERT_STRIDE << 8))
+#define NV43_3D_VP_ATTRIB_MASK          0x000000FFU
 
 /* Linear NPOT A8R8G8B8 RECT texture (plan 7.4-2). */
 #define NV43_3D_TEXFMT_FORMAT_A8R8G8B8  0x00000500U
@@ -158,16 +176,19 @@
 /* S0 selects S1 for all components, S1 writes identity swizzle. */
 #define NV43_3D_TEXSWZ_IDENTITY         0x0000AAE4U
 
-/* FP_ACTIVE_PROGRAM DMA selector bits and mode. */
+/* FP_ACTIVE_PROGRAM DMA selector bit and mode. */
 #define NV43_3D_FP_DMA0                 0x00000001U
-#define NV43_3D_FP_DMA1                 0x00000002U
-/* NV40 FP_CONTROL: bits 31:24 hold the temp register count (min 2). */
-#define NV43_3D_FP_CONTROL_VAL          (2U << 24)
 #define NV43_3D_ENGINE_FP_VP            0x00000103U
-/* VP_RESULT_EN bits as emitted by the reference NV40 stack: COL0 -> bit0,
- * TEX0 (o[7]) -> bit14.  HPOS (o[0]) is always written. */
+/* VP_RESULT_EN: COL0 -> bit0, COL1 -> bit2, TEXn (o[7+n]) -> bit(14+n).
+ * HPOS (o[0]) is always written. */
 #define NV43_3D_VP_RESULT_COL0          0x00000001U
-#define NV43_3D_VP_RESULT_TEX0          0x00004000U
+#define NV43_3D_VP_RESULT_COL1          0x00000004U
+#define NV43_3D_VP_RESULT_TEX(n)        (0x00004000U << (n))
+#define NV43_3D_VP_RESULT_ALL \
+    (NV43_3D_VP_RESULT_COL0 | NV43_3D_VP_RESULT_COL1 | \
+     NV43_3D_VP_RESULT_TEX(0) | NV43_3D_VP_RESULT_TEX(1) | \
+     NV43_3D_VP_RESULT_TEX(2) | NV43_3D_VP_RESULT_TEX(3) | \
+     NV43_3D_VP_RESULT_TEX(4))
 
 /* ------------------------------------------------------------------------- */
 /* VRAM layout & dynamic surface heap (plan 7.3)                              */
@@ -176,16 +197,28 @@
 #define NV43_3D_BLOCK_MAX     128
 #define NV43_3D_ATLAS_BYTES   (1024U * 1024U)  /* fixed Shader & UI Atlas pool */
 #define NV43_3D_ALIGN          64U
+#define NV43_3D_TEX_UNITS      2
 
 /* Offsets inside the Shader & UI Atlas pool. */
-#define NV43_3D_AT_FP_SOLID   0x0000U  /* fp_solid      8 dwords */
-#define NV43_3D_AT_FP_TEX     0x0040U  /* fp_tex_tint  12 dwords */
-#define NV43_3D_AT_FP_BLUR    0x0080U  /* Phase 6: fp_blur_separable */
-#define NV43_3D_AT_FP_GLASS   0x00C0U  /* Phase 6: fp_crystal_glass */
-#define NV43_3D_AT_MASK       0x0100U  /* Phase 6: corner/shadow/highlight atlases */
-#define NV43_3D_AT_VERT       0x1000U  /* per-quad vertex slots */
-#define NV43_3D_AT_VERT_SZ    256U
-#define NV43_3D_AT_VERT_SLOTS 96U      /* 0x1000..0x7000 */
+#define NV43_3D_AT_FP_SOLID   0x0000U  /* fp_solid            4 dwords */
+#define NV43_3D_AT_FP_TEX     0x0040U  /* fp_tex_tint         8 dwords */
+#define NV43_3D_AT_FP_BLUR    0x0080U  /* fp_blur_separable  64 dwords (0x80..0x180) */
+#define NV43_3D_AT_FP_GLASS   0x0180U  /* fp_crystal_glass   36 dwords (0x180..0x210) */
+#define NV43_3D_AT_GLASS_TEX  0x1000U  /* 64x64 crystal mask/highlight atlas (16 KiB) */
+#define NV43_3D_AT_GLASS_TEX_BYTES (64U * 64U * 4U)
+#define NV43_3D_AT_VERT       0x5000U  /* per-quad vertex slots */
+#define NV43_3D_AT_VERT_SZ    512U     /* 4 vertices x 128 byte stride */
+#define NV43_3D_AT_VERT_SLOTS 96U      /* 0x5000..0x11000 */
+
+/* Crystal glass mask / highlight atlas geometry (plan 7.4-3). */
+#define NV43_GLASS_TEX_SIDE   64
+#define NV43_GLASS_TEX_PITCH  (NV43_GLASS_TEX_SIDE * 4)
+#define NV43_GLASS_CAP        8    /* corner cap block in atlas texels */
+#define NV43_GLASS_CORNER_R   5    /* rounded radius in atlas texels (= 5 px) */
+#define NV43_GLASS_SOLID_X    16   /* flat "solid + highlight" block */
+#define NV43_GLASS_SOLID_W    32
+#define NV43_GLASS_SOLID_Y    16
+#define NV43_GLASS_SOLID_H    48
 
 #define NV43_3D_FRONT_OFF     0x00000000U  /* DWM Front Scanout FB */
 
@@ -195,11 +228,20 @@
 #define NV43_3D_SELF_DEST_X   8
 #define NV43_3D_SELF_DEST_Y   8
 #define NV43_3D_SELF_SOLID    0xFF2A6CD0U
+#define NV43_3D_SELF_BG       0xFF203040U  /* blur / glass stage background */
+#define NV43_3D_SELF_TINT     0xFF0000FFU  /* opaque tint used by the glass checks */
 
 #define NV43_3D_WAIT_SPIN     100000U
 
 /* Cached 3D state flags. */
 #define NV43_3D_F_STATIC      0x01U  /* object bound + static pipeline state valid */
+
+/* Fragment program ids (index into g_nv43_fp_tbl + 1). */
+#define NV43_3D_FP_NONE       0U
+#define NV43_3D_FP_SOLID_P    1U
+#define NV43_3D_FP_TEX_P      2U
+#define NV43_3D_FP_BLUR_P     3U
+#define NV43_3D_FP_GLASS_P    4U
 
 typedef struct {
     uint16_t used;
@@ -209,6 +251,7 @@ typedef struct {
     uint32_t size;
     uint32_t pitch;
     uint32_t format;
+    uint32_t fixed;   /* 1 = handle aliases the fixed Back RT, not heap backed */
 } nv43_3d_surf_t;
 
 typedef struct {
@@ -223,33 +266,38 @@ typedef struct {
     int      faulted;        /* sticky 3D fault (DWM caps forced to 0) */
     int      obj_ready;      /* NV40_3D object registered in RAMHT/PRAMIN */
     int      selftest_done;  /* off-screen readback self-test passed */
-    int      blur_ready;     /* Phase 6 hook (nv43_shaders.h) for CAP_DWM_BLUR */
+    int      blur_ready;     /* blur + crystal glass passes verified */
+    int      back_handle_issued; /* fixed Back RT handle handed out */
     int      frame_open;
     int      draws_pending;
     uint32_t flags;
-    uint32_t cur_fp;         /* 0 none, 1 fp_solid, 2 fp_tex_tint */
+    uint32_t cur_fp;         /* NV43_3D_FP_* */
     uint32_t cur_blend;      /* cached blend enable */
-    int      cur_tex_valid;
-    uint32_t cur_tex_off;
-    uint32_t cur_tex_pitch;
-    uint32_t cur_tex_npot;
-    uint32_t cur_tex_filter;
+    int      tex_valid[NV43_3D_TEX_UNITS];
+    uint32_t tex_off[NV43_3D_TEX_UNITS];
+    uint32_t tex_pitch[NV43_3D_TEX_UNITS];
+    uint32_t tex_npot[NV43_3D_TEX_UNITS];
+    uint32_t tex_filter[NV43_3D_TEX_UNITS];
     /* VRAM partition (64B aligned, all inside [0..work_off)). */
     uint32_t front_off;
     uint32_t back_off;
     uint32_t blur_a_off;
     uint32_t blur_b_off;
     uint32_t blur_bytes;
+    uint32_t blur_w;
+    uint32_t blur_h;
+    uint32_t blur_pitch;
     uint32_t atlas_off;
     uint32_t heap_start;
     uint32_t heap_end;
     uint32_t mode_w;      /* desktop mode the layout was built for */
     uint32_t mode_h;
     uint32_t mode_pitch;
-    uint32_t rt_w;        /* current render target (Back RT or off-screen) */
+    uint32_t rt_w;        /* current render target (Back RT / blur / off-screen) */
     uint32_t rt_h;
     uint32_t rt_pitch;
     uint32_t rt_off;
+    uint32_t rt_fmt;
     uint32_t vert_slot;
     nv43_3d_surf_t  surf[NV43_3D_SURF_MAX];
     nv43_3d_block_t block[NV43_3D_BLOCK_MAX];
@@ -258,12 +306,12 @@ typedef struct {
 
 static nv43_3d_state_t g_nv43_3d;
 
-#define NV43_3D_FP_NONE 0U
-#define NV43_3D_FP_SOLID_P 1U
-#define NV43_3D_FP_TEX_P   2U
+typedef struct {
+    int32_t u0, v0, u1, v1; /* Q16.16 texture coordinates at the quad corners */
+} nv43_3d_uv_t;
 
 /* ------------------------------------------------------------------------- */
-/* Integer IEEE-754 single precision construction (no float/double in Ring 0) */
+/* Integer IEEE-754 single precision construction (no floating-point in Ring 0) */
 /* ------------------------------------------------------------------------- */
 static int nv43_f32_msb32(uint32_t v) {
     int b = 0;
@@ -280,7 +328,7 @@ static uint32_t nv43_f32_from_scaled(uint32_t mag, int exp2, int negative) {
     int shift = 23 - msb;
     uint32_t q;
     if (shift >= 0) {
-        q = mag << shift; /* exact: mag < 2^(msb+1) (msb <= 23) */
+        q = mag << shift; /* exact: mag < 2^(msb+1) */
     } else {
         int r = -shift;
         q = mag >> r;
@@ -299,14 +347,14 @@ static uint32_t nv43_f32_from_scaled(uint32_t mag, int exp2, int negative) {
     return sign | ((uint32_t)biased << 23) | (q & 0x7FFFFFU);
 }
 
-/* int32 -> IEEE-754 single (e.g. screen coordinates). */
+/* int32 -> IEEE-754 single (screen coordinates). */
 static uint32_t nv43_f32_from_i32(int32_t v) {
     int negative = v < 0;
     uint32_t mag = negative ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
     return nv43_f32_from_scaled(mag, 0, negative);
 }
 
-/* Q16.16 fixed point -> IEEE-754 single (e.g. sub-pixel texture coords). */
+/* Q16.16 fixed point -> IEEE-754 single (sub-pixel texture coords). */
 static uint32_t nv43_f32_from_q16(int32_t q16) {
     int negative = q16 < 0;
     uint32_t mag = negative ? (uint32_t)(-(int64_t)q16) : (uint32_t)q16;
@@ -319,7 +367,6 @@ static uint32_t nv43_f32_from_u8_norm(uint8_t c) {
     if (c == 255U) return 0x3F800000U;
     int msb = nv43_f32_msb32((uint32_t)c);  /* 0..7 */
     int exp = msb - 8;
-    /* q = round((c / 255) * 2^(23 - exp)) = round(c * 2^(31 - msb) / 255) */
     uint64_t num = (uint64_t)c << (31 - msb);
     uint64_t q = num / 255U;
     uint64_t rem = num % 255U;
@@ -401,8 +448,8 @@ static void nv43_3d_status_text(void) {
         g_status = g_nv43.cursor_ready ? "NV43 2D + HW Cursor active (3D DWM fault)"
                                        : "NV43 2D active (3D DWM fault)";
     } else if (g_nv43_3d.active && g_nv43_3d.selftest_done) {
-        g_status = g_nv43.cursor_ready ? "NV43 2D + 3D DWM + HW Cursor active"
-                                       : "NV43 2D + 3D DWM active";
+        g_status = g_nv43.cursor_ready ? "NV43 2D + 3D DWM Crystal + HW Cursor active"
+                                       : "NV43 2D + 3D DWM Crystal active";
     }
 }
 
@@ -415,7 +462,9 @@ static void nv43_3d_layout_clear(void) {
     g_nv43_3d.layout_ready = 0;
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
-    g_nv43_3d.cur_tex_valid = 0;
+    for (int u = 0; u < NV43_3D_TEX_UNITS; ++u) g_nv43_3d.tex_valid[u] = 0;
+    g_nv43_3d.blur_ready = 0;
+    g_nv43_3d.back_handle_issued = 0;
     g_nv43_3d.flags &= ~NV43_3D_F_STATIC;
 }
 
@@ -526,51 +575,13 @@ static void nv43_3d_heap_free(uint32_t off) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Pre-assembled shader microcode                                             */
+/* Pass-through vertex program (NV40 VP, 4 dwords per instruction)            */
 /* ------------------------------------------------------------------------- */
-/* NV40 FP30 instruction word layout (4 dwords per instruction):
- *   w0 = opcode<<24 | outmask<<9 | out_reg<<1 | OUT_REG_HALF(bit7)
- *        | input_src<<13 | tex_unit<<17 | sat(bit31) | program_end(bit0)
- *   w1/w2/w3 = source 0/1/2 selection:
- *        type(bits0-1) | index<<2 | swizzle<<9 | negate(bit17)
- * Swizzle identity (x,y,z,w) = 0xE4; packed at bit 9 -> 0x0001C800.
- * Source types: 0 temp, 1 input, 2 constant. */
-#define NV43_FP_W_SWZ      0x0001C800U
-#define NV43_FP_W_INPUT    (NV43_FP_W_SWZ | 1U)
-#define NV43_FP_W_TEMP0    (NV43_FP_W_SWZ | 0U)
-#define NV43_FP_W_CONST    (NV43_FP_W_SWZ | 2U)
-#define NV43_FP_OUT_MASK   0x00001E00U  /* write x,y,z,w */
-#define NV43_FP_OUT_HALF   0x00000080U  /* result color / half-register flag */
-#define NV43_FP_SRC_COL0   (0x1U << 13) /* fragment input: primary color */
-#define NV43_FP_SRC_TC0    (0x4U << 13) /* fragment input: texcoord 0 */
-#define NV43_FP_OP_MOV     0x01000000U
-#define NV43_FP_OP_MUL     0x02000000U
-#define NV43_FP_OP_TEX     0x17000000U
-#define NV43_FP_PROG_END   0x00000001U
-
-/* fp_solid: result.color = fragment.color (per-vertex tint, no constants). */
-static const uint32_t g_nv43_fp_solid[8] = {
-    NV43_FP_OP_MOV | NV43_FP_OUT_MASK | NV43_FP_OUT_HALF | NV43_FP_SRC_COL0,
-    NV43_FP_W_INPUT, NV43_FP_W_INPUT, NV43_FP_W_INPUT,
-    NV43_FP_PROG_END, 0U, 0U, 0U,
-};
-
-/* fp_tex_tint: r0 = TEX(texture0, v[TC0]); result.color = r0 * fragment.color */
-static const uint32_t g_nv43_fp_tex_tint[12] = {
-    NV43_FP_OP_TEX | NV43_FP_OUT_MASK | NV43_FP_SRC_TC0,
-    NV43_FP_W_INPUT, NV43_FP_W_INPUT, NV43_FP_W_INPUT,
-    NV43_FP_OP_MUL | NV43_FP_OUT_MASK | NV43_FP_OUT_HALF | NV43_FP_SRC_COL0,
-    NV43_FP_W_TEMP0, NV43_FP_W_INPUT, NV43_FP_W_INPUT,
-    NV43_FP_PROG_END, 0U, 0U, 0U,
-};
-_Static_assert(sizeof(g_nv43_fp_solid) <= NV43_3D_AT_FP_TEX - NV43_3D_AT_FP_SOLID,
-               "fp_solid must fit before fp_tex_tint in the atlas pool");
-_Static_assert(sizeof(g_nv43_fp_tex_tint) <= NV43_3D_AT_FP_BLUR - NV43_3D_AT_FP_TEX,
-               "fp_tex_tint must fit before the Phase 6 blur slot");
-
-/* Pass-through NV40 vertex program: one MOV per incoming vertex attribute:
- *   a0 -> o0 (HPOS), a1 -> o1 (COL0), a2 -> o7 (TEX0).  The last instruction
- * carries the VP "last instruction" bit (bit 0 of word 3). */
+/* One MOV per incoming vertex attribute:
+ *   a0 -> o0  (HPOS)   a1 -> o1  (COL0)   a2 -> o3  (COL1)
+ *   a3 -> o7  (TEX0)   a4 -> o8  (TEX1)   a5 -> o9  (TEX2)
+ *   a6 -> o10 (TEX3)   a7 -> o11 (TEX4)
+ * The last instruction carries the VP "last instruction" bit (bit 0 of w3). */
 #define NV43_VP_MOV_W0        0x401F9C6CU
 #define NV43_VP_MOV_W1(attr)  (0x0040000DU | ((uint32_t)(attr) << 8))
 #define NV43_VP_MOV_W2        0x8106C083U
@@ -578,14 +589,89 @@ _Static_assert(sizeof(g_nv43_fp_tex_tint) <= NV43_3D_AT_FP_BLUR - NV43_3D_AT_FP_
 #define NV43_VP_MOV_LAST      0x00000001U
 #define NV43_3D_VP_OUT_HPOS   0U
 #define NV43_3D_VP_OUT_COL0   1U
-#define NV43_3D_VP_OUT_TEX0   7U
+#define NV43_3D_VP_OUT_COL1   3U
+#define NV43_3D_VP_OUT_TEX(n) (7U + (uint32_t)(n))
 
-static const uint32_t g_nv43_vp_pass[12] = {
-    NV43_VP_MOV_W0, NV43_VP_MOV_W1(0), NV43_VP_MOV_W2, NV43_VP_MOV_W3(NV43_3D_VP_OUT_HPOS),
-    NV43_VP_MOV_W0, NV43_VP_MOV_W1(1), NV43_VP_MOV_W2, NV43_VP_MOV_W3(NV43_3D_VP_OUT_COL0),
-    NV43_VP_MOV_W0, NV43_VP_MOV_W1(2), NV43_VP_MOV_W2,
-    NV43_VP_MOV_W3(NV43_3D_VP_OUT_TEX0) | NV43_VP_MOV_LAST,
+#define NV43_VP_INSTR(attr, dst) \
+    NV43_VP_MOV_W0, NV43_VP_MOV_W1(attr), NV43_VP_MOV_W2, NV43_VP_MOV_W3(dst)
+
+static const uint32_t g_nv43_vp_pass[32] = {
+    NV43_VP_INSTR(0, NV43_3D_VP_OUT_HPOS),
+    NV43_VP_INSTR(1, NV43_3D_VP_OUT_COL0),
+    NV43_VP_INSTR(2, NV43_3D_VP_OUT_COL1),
+    NV43_VP_INSTR(3, NV43_3D_VP_OUT_TEX(0)),
+    NV43_VP_INSTR(4, NV43_3D_VP_OUT_TEX(1)),
+    NV43_VP_INSTR(5, NV43_3D_VP_OUT_TEX(2)),
+    NV43_VP_INSTR(6, NV43_3D_VP_OUT_TEX(3)),
+    NV43_VP_MOV_W0, NV43_VP_MOV_W1(7), NV43_VP_MOV_W2,
+    NV43_VP_MOV_W3(NV43_3D_VP_OUT_TEX(4)) | NV43_VP_MOV_LAST,
 };
+
+/* FP30 program table: atlas offset + FP_CONTROL (temporary register count). */
+static const struct { uint32_t off, ctrl; } g_nv43_fp_tbl[4] = {
+    {NV43_3D_AT_FP_SOLID, NV43_FP_CTRL_SOLID},
+    {NV43_3D_AT_FP_TEX,   NV43_FP_CTRL_TEX},
+    {NV43_3D_AT_FP_BLUR,  NV43_FP_CTRL_BLUR},
+    {NV43_3D_AT_FP_GLASS, NV43_FP_CTRL_GLASS},
+};
+
+/* ------------------------------------------------------------------------- */
+/* Crystal glass mask + vertical highlight atlas (64x64, pure integer)        */
+/* ------------------------------------------------------------------------- */
+/* R channel = crystal highlight intensity, A channel = corner coverage mask.
+ *   TL cap block  [0,8) x [0,8)   : 5 px quarter-disc coverage, AA 4x4
+ *   TR cap block  [56,64) x [0,8) : mirrored top-right corner
+ *   solid block   [16,48) x [16,64): mask = 255, vertical highlight gradient
+ * The highlight phase of the cap rows matches the top rows of the solid
+ * block (cap row j == solid row 16 + j), so the top strip and the body quads
+ * produce one continuous crystal highlight. */
+static uint32_t nv43_glass_atlas_pixel(int x, int y) {
+    int hl = 0;
+    uint32_t alpha = 0xFFU;
+    int lx = -1;
+    if (y < NV43_GLASS_CAP) {
+        if (x < NV43_GLASS_CAP) lx = x;
+        else if (x >= NV43_GLASS_TEX_SIDE - NV43_GLASS_CAP)
+            lx = NV43_GLASS_TEX_SIDE - 1 - x;
+    }
+    if (lx >= 0) {
+        /* 4x4 sub-sample coverage of the 5 px quarter disc centred at (5,5). */
+        int cov = 0;
+        const int centre = NV43_GLASS_CORNER_R * 8;
+        for (int sy = 0; sy < 4; ++sy) {
+            for (int sx = 0; sx < 4; ++sx) {
+                int fx = lx * 8 + sx * 2 + 1;
+                int fy = y * 8 + sy * 2 + 1;
+                int dx = fx - centre, dy = fy - centre;
+                int outside = (dx < 0 && dy < 0 &&
+                               dx * dx + dy * dy > centre * centre);
+                if (!outside) cov++;
+            }
+        }
+        alpha = (uint32_t)(cov * 255 / 16);
+        hl = (NV43_GLASS_SOLID_H - y) * 255 / NV43_GLASS_SOLID_H;
+    } else if (x >= NV43_GLASS_SOLID_X &&
+               x < NV43_GLASS_SOLID_X + NV43_GLASS_SOLID_W &&
+               y >= NV43_GLASS_SOLID_Y) {
+        hl = (NV43_GLASS_TEX_SIDE - y) * 255 / NV43_GLASS_SOLID_H;
+    }
+    if (hl < 0) hl = 0;
+    if (hl > 255) hl = 255;
+    return (alpha << 24) | ((uint32_t)hl << 16);
+}
+
+static int nv43_3d_upload_glass_atlas(uint32_t off) {
+    volatile uint32_t* dst = (volatile uint32_t*)g_kapi->mmio_map_wc(
+        g_bar1 + off, NV43_3D_AT_GLASS_TEX_BYTES);
+    if (!dst) return 0;
+    for (int y = 0; y < NV43_GLASS_TEX_SIDE; ++y)
+        for (int x = 0; x < NV43_GLASS_TEX_SIDE; ++x)
+            dst[(uint32_t)y * (uint32_t)NV43_GLASS_TEX_SIDE + (uint32_t)x] =
+                nv43_glass_atlas_pixel(x, y);
+    __asm__ __volatile__("" ::: "memory");
+    g_kapi->fb_flush();
+    return 1;
+}
 
 /* ------------------------------------------------------------------------- */
 /* NV40_3D object registration + static 2D-in-3D state                        */
@@ -613,8 +699,8 @@ static int nv43_3d_init_object(void) {
     return 1;
 }
 
-/* Program a render target (Back RT during composition, off-screen surface
- * during the self-test).  Mirrors the public NV40 RT setup sequence. */
+/* Program a render target (Back RT during composition, the 1/2 resolution
+ * blur ping-pong targets, or an off-screen surface during the self-test). */
 static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
                            uint32_t pitch, uint32_t format) {
     if (!w || !h || (off & 63U) || (pitch & 63U) || pitch < w * 4U) return 0;
@@ -633,22 +719,22 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
             NV43_3D_P(NV43_3D_M_RT_ENABLE, 1U), NV43_3D_RT_ENABLE_COLOR0,
             NV43_3D_P(NV43_3D_M_COORD_CONVENTIONS, 1U), h))
         return 0;
+    g_nv43_3d.rt_off = off;
     g_nv43_3d.rt_w = w;
     g_nv43_3d.rt_h = h;
     g_nv43_3d.rt_pitch = pitch;
-    g_nv43_3d.rt_off = off;
+    g_nv43_3d.rt_fmt = format;
     return 1;
 }
 
 static int nv43_3d_bind_fp(uint32_t which) {
+    if (which == NV43_3D_FP_NONE || which > 4U) return 0;
     if (g_nv43_3d.cur_fp == which) return 1;
-    uint32_t prog = g_nv43_3d.atlas_off +
-                    (which == NV43_3D_FP_TEX_P ? NV43_3D_AT_FP_TEX
-                                               : NV43_3D_AT_FP_SOLID);
+    uint32_t prog = g_nv43_3d.atlas_off + g_nv43_fp_tbl[which - 1U].off;
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_FP_ACTIVE_PROGRAM, 1U),
             prog | NV43_3D_FP_DMA0,
-            NV43_3D_P(NV43_3D_M_FP_CONTROL, 1U), NV43_3D_FP_CONTROL_VAL,
+            NV43_3D_P(NV43_3D_M_FP_CONTROL, 1U), g_nv43_fp_tbl[which - 1U].ctrl,
             NV43_3D_P(NV43_3D_M_UNK_0B40, 1U), 0U))
         return 0;
     g_nv43_3d.cur_fp = which;
@@ -671,13 +757,16 @@ static int nv43_3d_bind_blend(int on) {
     return 1;
 }
 
-/* Bind a linear NPOT A8R8G8B8 + LN + PITCH RECT texture on unit 0. */
-static int nv43_3d_bind_tex(uint32_t off, uint32_t w, uint32_t h, uint32_t pitch,
-                            uint32_t filter) {
+/* Bind a linear NPOT A8R8G8B8 + LN + PITCH RECT texture on texture unit
+ * 0 or 1.  The crystal glass pass samples the blurred background on unit 0
+ * and the 64x64 mask/highlight atlas on unit 1. */
+static int nv43_3d_bind_tex(int unit, uint32_t off, uint32_t w, uint32_t h,
+                            uint32_t pitch, uint32_t filter) {
+    if (unit < 0 || unit >= NV43_3D_TEX_UNITS) return 0;
     uint32_t npot = (w << 16) | h;
-    if (g_nv43_3d.cur_tex_valid && g_nv43_3d.cur_tex_off == off &&
-        g_nv43_3d.cur_tex_pitch == pitch && g_nv43_3d.cur_tex_npot == npot &&
-        g_nv43_3d.cur_tex_filter == filter)
+    if (g_nv43_3d.tex_valid[unit] && g_nv43_3d.tex_off[unit] == off &&
+        g_nv43_3d.tex_pitch[unit] == pitch && g_nv43_3d.tex_npot[unit] == npot &&
+        g_nv43_3d.tex_filter[unit] == filter)
         return 1;
     uint32_t lw = (uint32_t)nv43_f32_msb32(w), lh = (uint32_t)nv43_f32_msb32(h);
     uint32_t fmt = NV43_3D_TEXFMT_FORMAT_A8R8G8B8 | NV43_3D_TEXFMT_LINEAR |
@@ -686,32 +775,38 @@ static int nv43_3d_bind_tex(uint32_t off, uint32_t w, uint32_t h, uint32_t pitch
                    NV43_3D_TEXFMT_UNK15 | NV43_3D_TEXFMT_MIP_COUNT_1 |
                    (lw << 20) | (lh << 24);
     uint32_t swz = (pitch << 16) | NV43_3D_TEXSWZ_IDENTITY;
+    uint32_t base = NV43_3D_M_TEX_OFFSET0 + (uint32_t)unit * NV43_3D_M_TEX_UNIT_STRIDE;
     if (!NV43_3D_SUBMIT(
-            NV43_3D_P(NV43_3D_M_TEX_OFFSET0, 8U), off, fmt,
+            NV43_3D_P(base, 8U), off, fmt,
             NV43_3D_TEXWRAP_CLAMP_U, NV43_3D_TEXEN_ENABLE, swz, filter, npot, 0U,
-            NV43_3D_P(NV43_3D_M_TEX_SIZE1_0, 1U), (1U << 20) | pitch,
-            NV43_3D_P(NV43_3D_M_TEX_FILTER_OPT0, 1U), 0U,
+            NV43_3D_P(NV43_3D_M_TEX_SIZE1_0 + 4U * (uint32_t)unit, 1U),
+            (1U << 20) | pitch,
+            NV43_3D_P(NV43_3D_M_TEX_FILTER_OPT0 + 4U * (uint32_t)unit, 1U), 0U,
             NV43_3D_P(NV43_3D_M_TEX_CACHE_CTL, 1U), 2U,
             NV43_3D_P(NV43_3D_M_TEX_CACHE_CTL, 1U), 1U))
         return 0;
-    g_nv43_3d.cur_tex_valid = 1;
-    g_nv43_3d.cur_tex_off = off;
-    g_nv43_3d.cur_tex_pitch = pitch;
-    g_nv43_3d.cur_tex_npot = npot;
-    g_nv43_3d.cur_tex_filter = filter;
+    g_nv43_3d.tex_valid[unit] = 1;
+    g_nv43_3d.tex_off[unit] = off;
+    g_nv43_3d.tex_pitch[unit] = pitch;
+    g_nv43_3d.tex_npot[unit] = npot;
+    g_nv43_3d.tex_filter[unit] = filter;
     return 1;
 }
 
-/* Upload the shaders + pass-through VP into the atlas pool and program the
- * complete 2D-in-3D state (depth/stencil/cull off, identity viewport). */
+/* Upload the four FP30 programs + the 64x64 crystal atlas into the Shader &
+ * UI Atlas pool and program the complete 2D-in-3D state (depth/stencil/cull
+ * off, identity viewport, 8-stream vertex layout, pass-through VP). */
 static int nv43_3d_emit_static(void) {
     if (!g_nv43_3d.atlas_off) return 0;
     if (!nv43_3d_vram_write(g_nv43_3d.atlas_off + NV43_3D_AT_FP_SOLID,
-                            g_nv43_fp_solid,
-                            (uint32_t)(sizeof(g_nv43_fp_solid) / 4U)) ||
+                            nv43_fp_solid, (uint32_t)NV43_FP_SOLID_DWORDS) ||
         !nv43_3d_vram_write(g_nv43_3d.atlas_off + NV43_3D_AT_FP_TEX,
-                            g_nv43_fp_tex_tint,
-                            (uint32_t)(sizeof(g_nv43_fp_tex_tint) / 4U)))
+                            nv43_fp_tex_tint, (uint32_t)NV43_FP_TEX_DWORDS) ||
+        !nv43_3d_vram_write(g_nv43_3d.atlas_off + NV43_3D_AT_FP_BLUR,
+                            nv43_fp_blur_separable, (uint32_t)NV43_FP_BLUR_DWORDS) ||
+        !nv43_3d_vram_write(g_nv43_3d.atlas_off + NV43_3D_AT_FP_GLASS,
+                            nv43_fp_crystal_glass, (uint32_t)NV43_FP_GLASS_DWORDS) ||
+        !nv43_3d_upload_glass_atlas(g_nv43_3d.atlas_off + NV43_3D_AT_GLASS_TEX))
         return 0;
 
     /* Select the NV40_3D object on subchannel 7 and bind every DMA slot to
@@ -785,28 +880,41 @@ static int nv43_3d_emit_static(void) {
             g_nv43_vp_pass[4], g_nv43_vp_pass[5], g_nv43_vp_pass[6], g_nv43_vp_pass[7],
             NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
             g_nv43_vp_pass[8], g_nv43_vp_pass[9], g_nv43_vp_pass[10], g_nv43_vp_pass[11],
+            NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
+            g_nv43_vp_pass[12], g_nv43_vp_pass[13], g_nv43_vp_pass[14], g_nv43_vp_pass[15],
+            NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
+            g_nv43_vp_pass[16], g_nv43_vp_pass[17], g_nv43_vp_pass[18], g_nv43_vp_pass[19],
+            NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
+            g_nv43_vp_pass[20], g_nv43_vp_pass[21], g_nv43_vp_pass[22], g_nv43_vp_pass[23],
+            NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
+            g_nv43_vp_pass[24], g_nv43_vp_pass[25], g_nv43_vp_pass[26], g_nv43_vp_pass[27],
+            NV43_3D_P(NV43_3D_M_VP_UPLOAD_INST0, 4U),
+            g_nv43_vp_pass[28], g_nv43_vp_pass[29], g_nv43_vp_pass[30], g_nv43_vp_pass[31],
             NV43_3D_P(NV43_3D_M_VP_START_FROM_ID, 1U), 0U,
-            NV43_3D_P(NV43_3D_M_VP_ATTRIB_EN, 2U), 0x00000007U,
-            NV43_3D_VP_RESULT_COL0 | NV43_3D_VP_RESULT_TEX0))
+            NV43_3D_P(NV43_3D_M_VP_ATTRIB_EN, 2U), NV43_3D_VP_ATTRIB_MASK,
+            NV43_3D_VP_RESULT_ALL))
         return 0;
 
-    /* Three float4 vertex streams with a 48 byte interleaved stride. */
+    /* Eight float4 vertex streams (pos, COL0, COL1, TEX0..TEX4) with a 128
+     * byte interleaved stride. */
     if (!NV43_3D_SUBMIT(
-            NV43_3D_P(NV43_3D_M_VTXFMT0, 3U), NV43_3D_VTXFMT_F32X4,
-            NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4))
+            NV43_3D_P(NV43_3D_M_VTXFMT0, 8U), NV43_3D_VTXFMT_F32X4,
+            NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4,
+            NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4,
+            NV43_3D_VTXFMT_F32X4))
         return 0;
 
     /* Activate fp_solid so the cached program state matches the hardware. */
     g_nv43_3d.cur_fp = NV43_3D_FP_NONE;
     if (!nv43_3d_bind_fp(NV43_3D_FP_SOLID_P)) return 0;
     g_nv43_3d.cur_blend = 0;
-    g_nv43_3d.cur_tex_valid = 0;
+    for (int u = 0; u < NV43_3D_TEX_UNITS; ++u) g_nv43_3d.tex_valid[u] = 0;
     g_nv43_3d.flags |= NV43_3D_F_STATIC;
     return 1;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Vertex slot + quad submission                                              */
+/* Vertex slot + quad submission (unified 8-stream layout)                    */
 /* ------------------------------------------------------------------------- */
 static uint32_t nv43_3d_vert_slot(void) {
     if (g_nv43_3d.vert_slot >= NV43_3D_AT_VERT_SLOTS) {
@@ -841,43 +949,76 @@ static int nv43_3d_clip_axis(int* s, int* sl, int* d, int* dl, int limit) {
     return 1;
 }
 
-/* Write the four triangle-strip vertices (pos, color, uv) into a VRAM slot.
- * All IEEE-754 patterns come from the pure integer helpers above. */
-static int nv43_3d_upload_quad(uint32_t slot, int dx, int dy, int dw, int dh,
-                               uint32_t argb, int sx, int sy, int sw, int sh) {
+/* Write four triangle-strip vertices in the unified 8-stream layout:
+ *   a0 pos, a1 COL0, a2 COL1, a3..a7 = TC0..TC4 (q16 -> IEEE-754).
+ * Every IEEE-754 pattern comes from the pure integer helpers above. */
+static int nv43_3d_upload_quad8(uint32_t slot, int dx0, int dy0, int dx1, int dy1,
+                                uint32_t col0, uint32_t col1,
+                                const nv43_3d_uv_t tc[5]) {
     volatile uint32_t* v =
         (volatile uint32_t*)g_kapi->mmio_map_wc(g_bar1 + slot, NV43_3D_AT_VERT_SZ);
     if (!v) return 0;
     uint32_t fz = nv43_f32_from_i32(0);
     uint32_t fw = nv43_f32_from_i32(1);
-    uint32_t cr = nv43_f32_from_u8_norm((uint8_t)(argb >> 16));
-    uint32_t cg = nv43_f32_from_u8_norm((uint8_t)(argb >> 8));
-    uint32_t cb = nv43_f32_from_u8_norm((uint8_t)argb);
-    uint32_t ca = nv43_f32_from_u8_norm((uint8_t)(argb >> 24));
-    int px[4] = {dx, dx + dw, dx, dx + dw};
-    int py[4] = {dy, dy, dy + dh, dy + dh};
-    int ux[4] = {sx, sx + sw, sx, sx + sw};
-    int uy[4] = {sy, sy, sy + sh, sy + sh};
+    uint32_t c0[4], c1[4];
+    c0[0] = nv43_f32_from_u8_norm((uint8_t)(col0 >> 16));
+    c0[1] = nv43_f32_from_u8_norm((uint8_t)(col0 >> 8));
+    c0[2] = nv43_f32_from_u8_norm((uint8_t)col0);
+    c0[3] = nv43_f32_from_u8_norm((uint8_t)(col0 >> 24));
+    c1[0] = nv43_f32_from_u8_norm((uint8_t)(col1 >> 16));
+    c1[1] = nv43_f32_from_u8_norm((uint8_t)(col1 >> 8));
+    c1[2] = nv43_f32_from_u8_norm((uint8_t)col1);
+    c1[3] = nv43_f32_from_u8_norm((uint8_t)(col1 >> 24));
+    int px[4] = {dx0, dx1, dx0, dx1};
+    int py[4] = {dy0, dy0, dy1, dy1};
     for (int i = 0; i < 4; ++i) {
         uint32_t b = (uint32_t)i * (NV43_3D_VERT_STRIDE / 4U);
+        int ud = (i == 1 || i == 3) ? 1 : 0; /* right edge */
+        int vd = (i >= 2) ? 1 : 0;           /* bottom edge */
         v[b + 0U] = nv43_f32_from_i32(px[i]);
         v[b + 1U] = nv43_f32_from_i32(py[i]);
         v[b + 2U] = fz;
         v[b + 3U] = fw;
-        v[b + 4U] = cr;
-        v[b + 5U] = cg;
-        v[b + 6U] = cb;
-        v[b + 7U] = ca;
-        v[b + 8U] = nv43_f32_from_q16(ux[i] << 16);
-        v[b + 9U] = nv43_f32_from_q16(uy[i] << 16);
-        v[b + 10U] = fz;
-        v[b + 11U] = fw;
+        for (int k = 0; k < 4; ++k) v[b + 4U + (uint32_t)k] = c0[k];
+        for (int k = 0; k < 4; ++k) v[b + 8U + (uint32_t)k] = c1[k];
+        for (int t = 0; t < 5; ++t) {
+            uint32_t tb = b + 12U + 4U * (uint32_t)t;
+            int32_t u = ud ? tc[t].u1 : tc[t].u0;
+            int32_t w = vd ? tc[t].v1 : tc[t].v0;
+            v[tb + 0U] = nv43_f32_from_q16(u);
+            v[tb + 1U] = nv43_f32_from_q16(w);
+            v[tb + 2U] = fz;
+            v[tb + 3U] = fw;
+        }
     }
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
     return 1;
 }
 
+/* Emit one quad in the unified layout with already-resolved geometry. */
+static int nv43_3d_emit_quad8(int dx0, int dy0, int dx1, int dy1,
+                              uint32_t col0, uint32_t col1,
+                              const nv43_3d_uv_t tc[5],
+                              uint32_t fp_prog, int blend) {
+    if (g_nv43_3d.faulted || !g_nv43_3d.layout_ready) return 0;
+    if (dx1 <= dx0 || dy1 <= dy0) return 1;
+    uint32_t slot = nv43_3d_vert_slot();
+    if (slot == 0xFFFFFFFFU) return 0;
+    if (!nv43_3d_upload_quad8(slot, dx0, dy0, dx1, dy1, col0, col1, tc))
+        return 0;
+    if (!nv43_3d_bind_blend(blend)) return 0;
+    if (!nv43_3d_bind_fp(fp_prog)) return 0;
+    return NV43_3D_SUBMIT(
+        NV43_3D_P(NV43_3D_M_VTXBUF0, 8U), slot, slot + 16U, slot + 32U,
+        slot + 48U, slot + 64U, slot + 80U, slot + 96U, slot + 112U,
+        NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_TRI_STRIP,
+        NV43_3D_P(NV43_3D_M_VB_VERTEX_BATCH, 1U), (3U << 24) | 0U,
+        NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_STOP);
+}
+
+/* Simple quad path (solid fill or 1-texture copy) with proportional clipping
+ * of the destination rect and its source rectangle. */
 static int nv43_3d_emit_quad(int textured, int dx, int dy, int dw, int dh,
                              int sx, int sy, int sw, int sh, uint32_t argb,
                              int blend) {
@@ -891,18 +1032,15 @@ static int nv43_3d_emit_quad(int textured, int dx, int dy, int dw, int dh,
         sw = dw;
         sh = dh;
     }
-    uint32_t slot = nv43_3d_vert_slot();
-    if (slot == 0xFFFFFFFFU) return 0;
-    if (!nv43_3d_upload_quad(slot, dx, dy, dw, dh, argb, sx, sy, sw, sh))
-        return 0;
-    if (!nv43_3d_bind_blend(blend)) return 0;
-    if (!nv43_3d_bind_fp(textured ? NV43_3D_FP_TEX_P : NV43_3D_FP_SOLID_P))
-        return 0;
-    return NV43_3D_SUBMIT(
-        NV43_3D_P(NV43_3D_M_VTXBUF0, 3U), slot, slot + 16U, slot + 32U,
-        NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_TRI_STRIP,
-        NV43_3D_P(NV43_3D_M_VB_VERTEX_BATCH, 1U), (3U << 24) | 0U,
-        NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_STOP);
+    nv43_3d_uv_t tc[5];
+    tc[0].u0 = sx << 16;
+    tc[0].v0 = sy << 16;
+    tc[0].u1 = (sx + sw) << 16;
+    tc[0].v1 = (sy + sh) << 16;
+    for (int i = 1; i < 5; ++i) tc[i] = tc[0];
+    return nv43_3d_emit_quad8(dx, dy, dx + dw, dy + dh, argb, 0xFFFFFFFFU, tc,
+                              textured ? NV43_3D_FP_TEX_P : NV43_3D_FP_SOLID_P,
+                              blend);
 }
 
 static int nv43_3d_draw_solid_impl(int x, int y, int w, int h, uint32_t argb) {
@@ -915,8 +1053,187 @@ static int nv43_3d_draw_tex_impl(uint32_t off, uint32_t tw, uint32_t th,
                                  int sx, int sy, int sw, int sh,
                                  int dx, int dy, int dw, int dh,
                                  uint32_t tint, int blend) {
-    if (!nv43_3d_bind_tex(off, tw, th, tpitch, filter)) return 0;
+    if (!nv43_3d_bind_tex(0, off, tw, th, tpitch, filter)) return 0;
     return nv43_3d_emit_quad(1, dx, dy, dw, dh, sx, sy, sw, sh, tint, blend);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Real-time 4-pass crystal glass pipeline (plan 7.4-3 / 7.4-4)               */
+/* ------------------------------------------------------------------------- */
+/* Composite one sub-quad of the crystal glass pass: samples the blurred
+ * background (unit 0, half-resolution coords) and the 64x64 mask/highlight
+ * atlas (unit 1, atlas pixel coords). */
+static int nv43_3d_glass_quad(int dx0, int dy0, int dx1, int dy1,
+                              int ax0, int ay0, int ax1, int ay1,
+                              uint32_t tint, uint32_t hl) {
+    if (dx1 <= dx0 || dy1 <= dy0) return 1;
+    nv43_3d_uv_t tc[5];
+    tc[0].u0 = dx0 << 15; /* full-res pixel -> half-res coordinate (Q16.16) */
+    tc[0].v0 = dy0 << 15;
+    tc[0].u1 = dx1 << 15;
+    tc[0].v1 = dy1 << 15;
+    tc[1].u0 = ax0 << 16;
+    tc[1].v0 = ay0 << 16;
+    tc[1].u1 = ax1 << 16;
+    tc[1].v1 = ay1 << 16;
+    tc[2] = tc[1];
+    tc[3] = tc[1];
+    tc[4] = tc[1];
+    return nv43_3d_emit_quad8(dx0, dy0, dx1, dy1, tint, hl, tc,
+                              NV43_3D_FP_GLASS_P, 1);
+}
+
+static int nv43_3d_glass_impl(int x, int y, int w, int h, int corner_radius,
+                              uint32_t tint, uint8_t highlight_alpha,
+                              uint8_t blur_radius) {
+    if (g_nv43_3d.faulted || !g_nv43_3d.layout_ready) return 0;
+    if (w <= 0 || h <= 0 || !g_nv43_3d.blur_w || !g_nv43_3d.blur_h) return 0;
+
+    /* Clip the panel against the current render target (Back RT / off-screen). */
+    int64_t cx0 = x, cy0 = y, cx1 = (int64_t)x + w, cy1 = (int64_t)y + h;
+    if (cx0 < 0) cx0 = 0;
+    if (cy0 < 0) cy0 = 0;
+    if (cx1 > (int64_t)g_nv43_3d.rt_w) cx1 = (int64_t)g_nv43_3d.rt_w;
+    if (cy1 > (int64_t)g_nv43_3d.rt_h) cy1 = (int64_t)g_nv43_3d.rt_h;
+    if (cx1 <= cx0 || cy1 <= cy0) return 1;
+    int px0 = (int)cx0, py0 = (int)cy0, px1 = (int)cx1, py1 = (int)cy1;
+
+    uint32_t save_off = g_nv43_3d.rt_off;
+    uint32_t save_w = g_nv43_3d.rt_w, save_h = g_nv43_3d.rt_h;
+    uint32_t save_pitch = g_nv43_3d.rt_pitch, save_fmt = g_nv43_3d.rt_fmt;
+
+    /* The blur kernel is canonical at radius 6 (half-res pixels); the caller's
+     * blur_radius scales the tap offsets while the weights stay constant. */
+    int radius = blur_radius ? (int)blur_radius : NV43_BLUR_REF_RADIUS;
+    int32_t off1 = (int32_t)(((int64_t)NV43_BLUR_OFF1_Q16 * radius) /
+                             NV43_BLUR_REF_RADIUS);
+    int32_t off2 = (int32_t)(((int64_t)NV43_BLUR_OFF2_Q16 * radius) /
+                             NV43_BLUR_REF_RADIUS);
+
+    /* Half-resolution window covering the clipped panel, expanded by the
+     * outermost tap radius so the blur never samples stale ping-pong data. */
+    int margin = (int)(((int64_t)off2 + 65535) >> 16) + 1;
+    int hx = (px0 >> 1) - margin, hy = (py0 >> 1) - margin;
+    int hx1 = ((px1 + 1) >> 1) + margin, hy1 = ((py1 + 1) >> 1) + margin;
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx1 > (int)g_nv43_3d.blur_w) hx1 = (int)g_nv43_3d.blur_w;
+    if (hy1 > (int)g_nv43_3d.blur_h) hy1 = (int)g_nv43_3d.blur_h;
+    if (hx1 <= hx || hy1 <= hy) return 1;
+
+    nv43_3d_uv_t tc[5];
+    /* ---- Pass 1: 1/2 downsample of the panel region into ping-pong A ---- */
+    if (!nv43_3d_emit_rt(g_nv43_3d.blur_a_off, g_nv43_3d.blur_w, g_nv43_3d.blur_h,
+                         g_nv43_3d.blur_pitch, PDV_DWM_FMT_ARGB8888))
+        return 0;
+    if (!nv43_3d_bind_tex(0, save_off, save_w, save_h, save_pitch,
+                          NV43_3D_TEXFILTER_LINEAR))
+        return 0;
+    tc[0].u0 = (hx << 1) << 16;
+    tc[0].v0 = (hy << 1) << 16;
+    tc[0].u1 = (hx1 << 1) << 16;
+    tc[0].v1 = (hy1 << 1) << 16;
+    for (int i = 1; i < 5; ++i) tc[i] = tc[0];
+    if (!nv43_3d_emit_quad8(hx, hy, hx1, hy1, 0xFFFFFFFFU, 0xFFFFFFFFU, tc,
+                            NV43_3D_FP_TEX_P, 0))
+        return 0;
+
+    /* ---- Pass 2: horizontal separable blur A -> B ---- */
+    if (!nv43_3d_emit_rt(g_nv43_3d.blur_b_off, g_nv43_3d.blur_w, g_nv43_3d.blur_h,
+                         g_nv43_3d.blur_pitch, PDV_DWM_FMT_ARGB8888))
+        return 0;
+    if (!nv43_3d_bind_tex(0, g_nv43_3d.blur_a_off, g_nv43_3d.blur_w,
+                          g_nv43_3d.blur_h, g_nv43_3d.blur_pitch,
+                          NV43_3D_TEXFILTER_LINEAR))
+        return 0;
+    nv43_3d_uv_t base;
+    base.u0 = hx << 16;
+    base.v0 = hy << 16;
+    base.u1 = hx1 << 16;
+    base.v1 = hy1 << 16;
+    tc[0] = base;
+    tc[1] = (nv43_3d_uv_t){base.u0 + off1, base.v0, base.u1 + off1, base.v1};
+    tc[2] = (nv43_3d_uv_t){base.u0 - off1, base.v0, base.u1 - off1, base.v1};
+    tc[3] = (nv43_3d_uv_t){base.u0 + off2, base.v0, base.u1 + off2, base.v1};
+    tc[4] = (nv43_3d_uv_t){base.u0 - off2, base.v0, base.u1 - off2, base.v1};
+    if (!nv43_3d_emit_quad8(hx, hy, hx1, hy1, 0xFFFFFFFFU, 0xFFFFFFFFU, tc,
+                            NV43_3D_FP_BLUR_P, 0))
+        return 0;
+
+    /* ---- Pass 3: vertical separable blur B -> A (same microcode) ---- */
+    if (!nv43_3d_emit_rt(g_nv43_3d.blur_a_off, g_nv43_3d.blur_w, g_nv43_3d.blur_h,
+                         g_nv43_3d.blur_pitch, PDV_DWM_FMT_ARGB8888))
+        return 0;
+    if (!nv43_3d_bind_tex(0, g_nv43_3d.blur_b_off, g_nv43_3d.blur_w,
+                          g_nv43_3d.blur_h, g_nv43_3d.blur_pitch,
+                          NV43_3D_TEXFILTER_LINEAR))
+        return 0;
+    tc[0] = base;
+    tc[1] = (nv43_3d_uv_t){base.u0, base.v0 + off1, base.u1, base.v1 + off1};
+    tc[2] = (nv43_3d_uv_t){base.u0, base.v0 - off1, base.u1, base.v1 - off1};
+    tc[3] = (nv43_3d_uv_t){base.u0, base.v0 + off2, base.u1, base.v1 + off2};
+    tc[4] = (nv43_3d_uv_t){base.u0, base.v0 - off2, base.u1, base.v1 - off2};
+    if (!nv43_3d_emit_quad8(hx, hy, hx1, hy1, 0xFFFFFFFFU, 0xFFFFFFFFU, tc,
+                            NV43_3D_FP_BLUR_P, 0))
+        return 0;
+
+    /* ---- Pass 4: fp_crystal_glass composite back into the saved target ---- */
+    if (!nv43_3d_emit_rt(save_off, save_w, save_h, save_pitch, save_fmt))
+        return 0;
+    if (!nv43_3d_bind_tex(0, g_nv43_3d.blur_a_off, g_nv43_3d.blur_w,
+                          g_nv43_3d.blur_h, g_nv43_3d.blur_pitch,
+                          NV43_3D_TEXFILTER_LINEAR) ||
+        !nv43_3d_bind_tex(1, g_nv43_3d.atlas_off + NV43_3D_AT_GLASS_TEX,
+                          NV43_GLASS_TEX_SIDE, NV43_GLASS_TEX_SIDE,
+                          NV43_GLASS_TEX_PITCH, NV43_3D_TEXFILTER_LINEAR))
+        return 0;
+    uint32_t col0 = tint;
+    uint32_t col1 = (uint32_t)highlight_alpha << 16; /* f[COL1].x = hl_a */
+
+    int rounded = (corner_radius > 0) &&
+                  (px1 - px0 >= 2 * NV43_GLASS_CAP) &&
+                  (py1 - py0 >= NV43_GLASS_CAP);
+    if (!rounded) {
+        /* Rect / top-bar mode: one quad over the whole panel. */
+        if (!nv43_3d_glass_quad(px0, py0, px1, py1,
+                                NV43_GLASS_SOLID_X, NV43_GLASS_SOLID_Y,
+                                NV43_GLASS_SOLID_X + NV43_GLASS_SOLID_W,
+                                NV43_GLASS_SOLID_Y + NV43_GLASS_SOLID_H,
+                                col0, col1))
+            return 0;
+    } else {
+        /* Rounded top corners (5 px, bottom corners stay square, matching the
+         * theme_neko window chrome):
+         *   TL cap 8x8 + TR cap 8x8 sampled 1:1 from the atlas corner blocks,
+         *   a top strip between them and the body below the caps.  Corners
+         *   that were clipped away by the panel clip are not capped. */
+        int left_cap = (px0 == x);
+        int right_cap = (px1 == x + w);
+        if (left_cap &&
+            !nv43_3d_glass_quad(px0, py0, px0 + NV43_GLASS_CAP, py0 + NV43_GLASS_CAP,
+                                0, 0, NV43_GLASS_CAP, NV43_GLASS_CAP, col0, col1))
+            return 0;
+        if (right_cap &&
+            !nv43_3d_glass_quad(px1 - NV43_GLASS_CAP, py0, px1, py0 + NV43_GLASS_CAP,
+                                NV43_GLASS_TEX_SIDE - NV43_GLASS_CAP, 0,
+                                NV43_GLASS_TEX_SIDE, NV43_GLASS_CAP, col0, col1))
+            return 0;
+        if (!nv43_3d_glass_quad(px0 + (left_cap ? NV43_GLASS_CAP : 0), py0,
+                                px1 - (right_cap ? NV43_GLASS_CAP : 0),
+                                py0 + NV43_GLASS_CAP,
+                                NV43_GLASS_SOLID_X, NV43_GLASS_SOLID_Y,
+                                NV43_GLASS_SOLID_X + NV43_GLASS_SOLID_W,
+                                NV43_GLASS_SOLID_Y + NV43_GLASS_CAP, col0, col1))
+            return 0;
+        if (!nv43_3d_glass_quad(px0, py0 + NV43_GLASS_CAP, px1, py1,
+                                NV43_GLASS_SOLID_X,
+                                NV43_GLASS_SOLID_Y + NV43_GLASS_CAP,
+                                NV43_GLASS_SOLID_X + NV43_GLASS_SOLID_W,
+                                NV43_GLASS_SOLID_Y + NV43_GLASS_SOLID_H,
+                                col0, col1))
+            return 0;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -940,18 +1257,26 @@ static uint32_t nv43_3d_self_expected(int x, int y) {
     return NV43_3D_SELF_SOLID;
 }
 
+/* Per-channel comparison with a tolerance (the GPU blends and the
+ * floating-point kernel round trip keep 8 bit UNORM results within +/-1 LSB). */
+static int nv43_3d_argb_near(uint32_t got, uint32_t want, int tol) {
+    for (int sh = 0; sh < 32; sh += 8) {
+        int a = (int)((got >> sh) & 0xFFU);
+        int b = (int)((want >> sh) & 0xFFU);
+        if (a - b > tol || b - a > tol) return 0;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------------- */
 /* pdv_dwm_ops_t implementation                                               */
 /* ------------------------------------------------------------------------- */
 static uint32_t nv43_3d_get_caps(void) {
     if (g_nv43_3d.faulted || g_nv43.faulted || !g_nv43.engine_ready ||
-        !g_nv43_3d.selftest_done || !g_nv43_3d.active)
+        !g_nv43_3d.selftest_done || !g_nv43_3d.blur_ready || !g_nv43_3d.active)
         return 0U;
-    uint32_t caps = PDV_GFX_CAP_DWM_COMPOSITE | PDV_GFX_CAP_DWM_PAGEFLIP;
-    /* Phase 6 hook: nv43_shaders.h raises blur_ready once the separable blur
-     * and fp_crystal_glass programs pass their own off-screen check. */
-    if (g_nv43_3d.blur_ready) caps |= PDV_GFX_CAP_DWM_BLUR;
-    return caps;
+    return PDV_GFX_CAP_DWM_COMPOSITE | PDV_GFX_CAP_DWM_BLUR |
+           PDV_GFX_CAP_DWM_PAGEFLIP;
 }
 
 static int nv43_3d_has_faulted(void) { return g_nv43_3d.faulted ? 1 : 0; }
@@ -960,6 +1285,31 @@ static pdv_gpu_surf_t nv43_3d_surf_create(int w, int h, uint32_t format) {
     if (g_nv43_3d.faulted || !g_nv43_3d.layout_ready) return 0U;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0U;
     if (format != PDV_DWM_FMT_XRGB8888 && format != PDV_DWM_FMT_ARGB8888) return 0U;
+    /* WM GPU compositor convention (Phase 6): the first mode-sized public
+     * surf_create returns a handle aliasing the fixed Back RT instead of
+     * burning another screen-sized block out of the dynamic heap.  The handle
+     * follows the Back RT across front/back page flips, is never texture
+     * bound by the compositor and is not heap backed (surf_destroy only
+     * releases the handle slot). */
+    if (!g_nv43_3d.back_handle_issued && g_nv43_3d.active &&
+        w == (int)g_nv43_3d.mode_w && h == (int)g_nv43_3d.mode_h) {
+        int slot = -1;
+        for (int i = 0; i < NV43_3D_SURF_MAX; ++i)
+            if (!g_nv43_3d.surf[i].used) { slot = i; break; }
+        if (slot < 0) return 0U;
+        g_nv43_3d.surf[slot] = (nv43_3d_surf_t){
+            .used = 1,
+            .w = (uint16_t)w,
+            .h = (uint16_t)h,
+            .off = g_nv43_3d.back_off,
+            .size = g_nv43_3d.mode_pitch * g_nv43_3d.mode_h,
+            .pitch = g_nv43_3d.mode_pitch,
+            .format = format,
+            .fixed = 1,
+        };
+        g_nv43_3d.back_handle_issued = 1;
+        return (pdv_gpu_surf_t)(slot + 1);
+    }
     uint32_t pitch = nv43_3d_align64((uint32_t)w * 4U);
     uint64_t bytes = (uint64_t)pitch * (uint64_t)(uint32_t)h;
     if (bytes > 0x04000000ULL) return 0U;
@@ -985,9 +1335,16 @@ static void nv43_3d_surf_destroy(pdv_gpu_surf_t s) {
     if (!s || s > NV43_3D_SURF_MAX) return;
     nv43_3d_surf_t* e = &g_nv43_3d.surf[s - 1U];
     if (!e->used) return;
+    if (e->fixed) {
+        /* Back RT handle: just release the handle slot. */
+        g_nv43_3d.back_handle_issued = 0;
+        *e = (nv43_3d_surf_t){0};
+        return;
+    }
     if (!g_nv43_3d.faulted && g_nv43_3d.draws_pending) (void)nv43_3d_wait_idle();
-    if (g_nv43_3d.cur_tex_valid && g_nv43_3d.cur_tex_off == e->off)
-        g_nv43_3d.cur_tex_valid = 0; /* the slot may be reallocated later */
+    for (int u = 0; u < NV43_3D_TEX_UNITS; ++u)
+        if (g_nv43_3d.tex_valid[u] && g_nv43_3d.tex_off[u] == e->off)
+            g_nv43_3d.tex_valid[u] = 0; /* the slot may be reallocated later */
     nv43_3d_heap_free(e->off);
     *e = (nv43_3d_surf_t){0};
 }
@@ -1055,20 +1412,18 @@ static void nv43_3d_draw_quad_tex(pdv_gpu_surf_t src, int sx, int sy, int sw, in
                                 sx, sy, sw, sh, dx, dy, dw, dh, tint_argb, blend);
 }
 
-/* Phase 5 placeholder: tinted glass panel + 1px crystal highlight band.
- * Phase 6 replaces the body with Downsample -> Blur H -> Blur V ->
- * fp_crystal_glass using the blur ping-pong buffers and the FP30 blur/glass
- * programs (nv43_shaders.h), advertising PDV_GFX_CAP_DWM_BLUR. */
+/* Real-time crystal glass (plan 7.4-3): Back RT -> 1/2 downsample -> H blur ->
+ * V blur -> fp_crystal_glass, only over the (expanded) glass rect.  The
+ * render target is left pointing at the surface it was called on, so ordinary
+ * 2D-in-3D draws can continue right after it.
+ *   corner_radius == 0 : rectangular glass (top bar / menus).
+ *   corner_radius  > 0 : 5 px rounded top corners. */
 static void nv43_3d_draw_crystal_glass(int x, int y, int w, int h,
                                        int corner_radius, uint32_t tint_argb,
                                        uint8_t blur_radius, uint8_t highlight_alpha) {
-    (void)corner_radius;
-    (void)blur_radius;
     if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) return;
-    (void)nv43_3d_draw_solid_impl(x, y, w, h, tint_argb);
-    if (highlight_alpha && w > 2 && h > 2)
-        (void)nv43_3d_draw_solid_impl(x + 1, y + 1, w - 2, 2,
-                                      ((uint32_t)highlight_alpha << 24) | 0x00FFFFFFU);
+    (void)nv43_3d_glass_impl(x, y, w, h, corner_radius, tint_argb,
+                             highlight_alpha, blur_radius);
 }
 
 static int nv43_3d_frame_present(int wait_vblank) {
@@ -1082,6 +1437,13 @@ static int nv43_3d_frame_present(int wait_vblank) {
     uint32_t presented = g_nv43_3d.back_off;
     g_nv43_3d.back_off = g_nv43_3d.front_off;
     g_nv43_3d.front_off = presented;
+    /* Keep the Back RT handle (if handed out) pointing at the buffer the next
+     * frame_begin() renders into. */
+    if (g_nv43_3d.back_handle_issued) {
+        for (int i = 0; i < NV43_3D_SURF_MAX; ++i)
+            if (g_nv43_3d.surf[i].used && g_nv43_3d.surf[i].fixed)
+                g_nv43_3d.surf[i].off = g_nv43_3d.back_off;
+    }
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
     return 1;
@@ -1108,6 +1470,39 @@ static const pdv_dwm_ops_t* nv43_3d_get_ops(void) {
 /* ------------------------------------------------------------------------- */
 /* Off-screen readback self-test (plan 7.4-5)                                 */
 /* ------------------------------------------------------------------------- */
+/* Map the self-test render target after the GPU drained, or fault cleanly. */
+static int nv43_3d_rt_readback(const nv43_3d_surf_t* rte,
+                               const volatile uint32_t** out) {
+    if (!nv43_3d_wait_idle() || g_nv43_3d.faulted) return 0;
+    g_kapi->fb_flush();
+    const volatile uint32_t* px = (const volatile uint32_t*)
+        g_kapi->mmio_map_wc(g_bar1 + rte->off,
+                            (size_t)rte->pitch * NV43_3D_SELF_SIZE);
+    if (!px) return 0;
+    *out = px;
+    return 1;
+}
+
+static int nv43_3d_selftest_fail(int stage, int x, int y, uint32_t got, uint32_t want) {
+    if (stage == 1)
+        klog_info("[NV43] 3D DWM self-test FAIL(stage1) at (%d,%d): got %08x expected %08x",
+                  x, y, got, want);
+    else if (stage == 2)
+        klog_info("[NV43] 3D DWM self-test FAIL(blur) at (%d,%d): got %08x expected %08x",
+                  x, y, got, want);
+    else if (stage == 3)
+        klog_info("[NV43] 3D DWM self-test FAIL(tint) at (%d,%d): got %08x expected %08x",
+                  x, y, got, want);
+    else if (stage == 4)
+        klog_info("[NV43] 3D DWM self-test FAIL(highlight) at (%d,%d): got %08x",
+                  x, y, got);
+    else
+        klog_info("[NV43] 3D DWM self-test FAIL(corner mask) at (%d,%d): got %08x",
+                  x, y, got);
+    nv43_3d_fault("3D self-test readback mismatch");
+    return 0;
+}
+
 static int nv43_3d_selftest(void) {
     if (!g_nv43_3d.layout_ready) return 0;
     pdv_gpu_surf_t rt = nv43_3d_surf_create(NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
@@ -1132,11 +1527,12 @@ static int nv43_3d_selftest(void) {
                                       NV43_3D_SELF_TEX, 1);
     }
     nv43_3d_surf_t* rte = &g_nv43_3d.surf[rt - 1U];
+    uint32_t stride = rte->pitch >> 2;
     if (ok) ok = nv43_3d_emit_static();
     if (ok) ok = nv43_3d_emit_rt(rte->off, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
                                  rte->pitch, PDV_DWM_FMT_ARGB8888);
+    /* Stage 1: solid fill of the whole 32x32 RT + 16x16 textured quad. */
     if (ok) {
-        /* 1) solid fill of the whole 32x32 RT, 2) 16x16 textured quad. */
         ok = nv43_3d_draw_solid_impl(0, 0, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
                                      NV43_3D_SELF_SOLID) &&
              nv43_3d_draw_tex_impl(g_nv43_3d.surf[tex - 1U].off,
@@ -1168,21 +1564,103 @@ static int nv43_3d_selftest(void) {
         nv43_3d_surf_destroy(tex);
         return 0;
     }
-    uint32_t stride = rte->pitch >> 2;
     for (int y = 0; y < NV43_3D_SELF_SIZE; ++y) {
         for (int x = 0; x < NV43_3D_SELF_SIZE; ++x) {
             uint32_t got = px[(uint32_t)y * stride + (uint32_t)x];
             uint32_t want = nv43_3d_self_expected(x, y);
-            if (got != want) {
-                klog_info("[NV43] 3D DWM self-test FAIL at (%d,%d): got %08x expected %08x",
-                          x, y, got, want);
-                nv43_3d_fault("3D self-test readback mismatch");
-                nv43_3d_surf_destroy(rt);
-                nv43_3d_surf_destroy(tex);
-                return 0;
-            }
+            if (got != want)
+                return nv43_3d_selftest_fail(1, x, y, got, want);
         }
     }
+
+    /* ---------------- Stage 2: real-time blur + crystal glass ---------------- */
+    /* (a) Blur identity: a uniform source, tint_a = 0 and no highlight must
+     *     reproduce the background everywhere (+/-1 for the kernel round trip). */
+    if (ok) ok = nv43_3d_draw_solid_impl(0, 0, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
+                                         NV43_3D_SELF_BG);
+    if (ok) ok = nv43_3d_glass_impl(4, 4, 24, 24, 0, 0x00000000U, 0,
+                                    NV43_BLUR_REF_RADIUS);
+    if (ok) ok = nv43_3d_rt_readback(rte, &px);
+    if (!ok) {
+        if (!g_nv43_3d.faulted) nv43_3d_fault("self-test blur command stream failed");
+        nv43_3d_surf_destroy(rt);
+        nv43_3d_surf_destroy(tex);
+        return 0;
+    }
+    for (int y = 0; y < NV43_3D_SELF_SIZE; ++y)
+        for (int x = 0; x < NV43_3D_SELF_SIZE; ++x) {
+            uint32_t got = px[(uint32_t)y * stride + (uint32_t)x];
+            if (!nv43_3d_argb_near(got, NV43_3D_SELF_BG, 1))
+                return nv43_3d_selftest_fail(2, x, y, got, NV43_3D_SELF_BG);
+        }
+
+    /* (b) Tint blend: tint_a = 1.0 must replace RGB with the tint inside the
+     *     panel while leaving the outside untouched. */
+    if (!nv43_3d_glass_impl(4, 4, 24, 24, 0, NV43_3D_SELF_TINT, 0,
+                            NV43_BLUR_REF_RADIUS) ||
+        !nv43_3d_rt_readback(rte, &px)) {
+        if (!g_nv43_3d.faulted) nv43_3d_fault("self-test tint command stream failed");
+        nv43_3d_surf_destroy(rt);
+        nv43_3d_surf_destroy(tex);
+        return 0;
+    }
+    for (int y = 0; y < NV43_3D_SELF_SIZE; ++y)
+        for (int x = 0; x < NV43_3D_SELF_SIZE; ++x) {
+            int inside = (x >= 4 && x < 28 && y >= 4 && y < 28);
+            uint32_t want = inside ? NV43_3D_SELF_TINT : NV43_3D_SELF_BG;
+            uint32_t got = px[(uint32_t)y * stride + (uint32_t)x];
+            if (!nv43_3d_argb_near(got, want, 1))
+                return nv43_3d_selftest_fail(3, x, y, got, want);
+        }
+
+    /* (c) Atlas highlight: tint_a = 0 with hl_a = 1.0 makes the top row of the
+     *     panel saturate to white while the bottom stays close to the
+     *     background; the rect mask must stay fully opaque. */
+    if (!nv43_3d_glass_impl(4, 4, 24, 24, 0, 0x00000000U, 255,
+                            NV43_BLUR_REF_RADIUS) ||
+        !nv43_3d_rt_readback(rte, &px)) {
+        if (!g_nv43_3d.faulted) nv43_3d_fault("self-test highlight command stream failed");
+        nv43_3d_surf_destroy(rt);
+        nv43_3d_surf_destroy(tex);
+        return 0;
+    }
+    for (int x = 4; x < 28; ++x) {
+        uint32_t top = px[4U * stride + (uint32_t)x];
+        uint32_t bot = px[27U * stride + (uint32_t)x];
+        if (((top >> 16) & 0xFFU) < 254U || ((top >> 8) & 0xFFU) < 254U ||
+            (top & 0xFFU) < 254U || ((top >> 24) & 0xFFU) != 0xFFU)
+            return nv43_3d_selftest_fail(4, x, 4, top, 0xFFFFFFFFU);
+        if (((bot >> 16) & 0xFFU) >= 200U || ((bot >> 24) & 0xFFU) != 0xFFU)
+            return nv43_3d_selftest_fail(4, x, 27, bot, 0x00000000U);
+    }
+
+    /* (d) Rounded corner mode: the outermost TL/TR atlas texels have zero
+     *     coverage, so the background survives there while the interior and
+     *     the square bottom corners take the tint. */
+    if (!nv43_3d_draw_solid_impl(0, 0, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
+                                 NV43_3D_SELF_BG) ||
+        !nv43_3d_glass_impl(4, 4, 24, 24, NV43_GLASS_CORNER_R, NV43_3D_SELF_TINT, 0,
+                            NV43_BLUR_REF_RADIUS) ||
+        !nv43_3d_rt_readback(rte, &px)) {
+        if (!g_nv43_3d.faulted) nv43_3d_fault("self-test corner command stream failed");
+        nv43_3d_surf_destroy(rt);
+        nv43_3d_surf_destroy(tex);
+        return 0;
+    }
+    static const struct { uint8_t x, y; uint32_t want; } corner_checks[] = {
+        {4, 4, NV43_3D_SELF_BG},    /* TL corner: uncovered  -> background   */
+        {27, 4, NV43_3D_SELF_BG},   /* TR corner: uncovered  -> background   */
+        {16, 10, NV43_3D_SELF_TINT},/* top strip interior    -> opaque tint  */
+        {4, 27, NV43_3D_SELF_TINT}, /* bottom-left (square)  -> opaque tint  */
+        {27, 27, NV43_3D_SELF_TINT},/* bottom-right (square) -> opaque tint  */
+    };
+    for (unsigned int i = 0; i < sizeof(corner_checks) / sizeof(corner_checks[0]); ++i) {
+        uint32_t got = px[(uint32_t)corner_checks[i].y * stride + corner_checks[i].x];
+        if (!nv43_3d_argb_near(got, corner_checks[i].want, 1))
+            return nv43_3d_selftest_fail(5, corner_checks[i].x, corner_checks[i].y,
+                                         got, corner_checks[i].want);
+    }
+
     nv43_3d_surf_destroy(rt);
     nv43_3d_surf_destroy(tex);
     return 1;
@@ -1197,8 +1675,10 @@ static int nv43_3d_layout(int w, int h, uint32_t pitch, uint32_t limit) {
     uint64_t fb = (uint64_t)pitch * (uint64_t)(uint32_t)h;
     if (fb > 0x02000000ULL) return 0;                  /* Front + Back <= 64 MiB */
     uint32_t fb_bytes = (uint32_t)((fb + 63ULL) & ~63ULL);
-    uint64_t blur_px = (uint64_t)(uint32_t)(w / 2) * (uint64_t)(uint32_t)(h / 2);
-    uint32_t blur_bytes = (uint32_t)((blur_px * 4ULL + 63ULL) & ~63ULL);
+    uint32_t blur_w = (uint32_t)(w / 2), blur_h = (uint32_t)(h / 2);
+    if (!blur_w || !blur_h) return 0;
+    uint32_t blur_pitch = nv43_3d_align64(blur_w * 4U);
+    uint32_t blur_bytes = (uint32_t)(((uint64_t)blur_pitch * blur_h + 63ULL) & ~63ULL);
     uint64_t back = fb_bytes;
     uint64_t blur_a = back + fb_bytes;
     uint64_t blur_b = blur_a + blur_bytes;
@@ -1212,6 +1692,9 @@ static int nv43_3d_layout(int w, int h, uint32_t pitch, uint32_t limit) {
     g_nv43_3d.blur_a_off = (uint32_t)blur_a;
     g_nv43_3d.blur_b_off = (uint32_t)blur_b;
     g_nv43_3d.blur_bytes = blur_bytes;
+    g_nv43_3d.blur_w = blur_w;
+    g_nv43_3d.blur_h = blur_h;
+    g_nv43_3d.blur_pitch = blur_pitch;
     g_nv43_3d.atlas_off = (uint32_t)atlas;
     g_nv43_3d.heap_start = (uint32_t)heap;
     g_nv43_3d.heap_end = limit;
@@ -1221,6 +1704,7 @@ static int nv43_3d_layout(int w, int h, uint32_t pitch, uint32_t limit) {
     g_nv43_3d.rt_w = (uint32_t)w;
     g_nv43_3d.rt_h = (uint32_t)h;
     g_nv43_3d.rt_pitch = pitch;
+    g_nv43_3d.rt_fmt = PDV_DWM_FMT_XRGB8888;
     /* One free block covering the remainder of [0..work_off). */
     g_nv43_3d.block[0].off = (uint32_t)heap;
     g_nv43_3d.block[0].size = limit - (uint32_t)heap;
@@ -1268,15 +1752,17 @@ static void nv43_3d_configure(const pdv_fb_surface_t* surf) {
     if (!g_nv43_3d.selftest_done) {
         if (!nv43_3d_selftest()) return;
         g_nv43_3d.selftest_done = 1;
-        klog_info("[NV43] 3D DWM self-test PASS");
+        g_nv43_3d.blur_ready = 1;
+        klog_info("[NV43] 3D DWM self-test PASS (solid/tex/blur/crystal_glass)");
     }
     g_nv43_3d.active = 1;
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
     nv43_3d_status_text();
-    klog_info("[NV43] 3D DWM ready: front=0x%x back=0x%x blur=0x%x/0x%x atlas=0x%x heap=0x%x-0x%x %ux%u fmt=%08x",
+    klog_info("[NV43] 3D DWM ready: front=0x%x back=0x%x blur=0x%x/0x%x (%ux%u p%u) atlas=0x%x heap=0x%x-0x%x %ux%u caps=%08x",
               g_nv43_3d.front_off, g_nv43_3d.back_off, g_nv43_3d.blur_a_off,
-              g_nv43_3d.blur_b_off, g_nv43_3d.atlas_off, g_nv43_3d.heap_start,
+              g_nv43_3d.blur_b_off, g_nv43_3d.blur_w, g_nv43_3d.blur_h,
+              g_nv43_3d.blur_pitch, g_nv43_3d.atlas_off, g_nv43_3d.heap_start,
               g_nv43_3d.heap_end, g_nv43_3d.mode_w, g_nv43_3d.mode_h,
               nv43_3d_get_caps());
 }

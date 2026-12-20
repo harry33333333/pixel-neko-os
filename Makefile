@@ -164,6 +164,7 @@ C_SRCS   = kernel/core/main.c \
            wm/theme.c \
            wm/theme_assets.c \
            wm/compositor_cpu.c \
+           wm/compositor_gpu.c \
            wm/theme_neko.c \
            wm/wm.c
 
@@ -305,7 +306,7 @@ include/version.h: version
 
 kernel/core/main.o kernel/process/pxe.o kernel/splash.o wm/wm.o: include/version.h
 wm/theme.o wm/wm.o wm/wallpaper.o kernel/ui_settings.o kernel/process/pxe.o: include/wm_theme.h include/settings.h
-wm/theme.o wm/theme_assets.o wm/theme_neko.o wm/wm.o: include/wm_theme_assets.h include/compositor_cpu.h include/wm_theme_neko.h include/wallpaper.h
+wm/theme.o wm/theme_assets.o wm/theme_neko.o wm/wm.o wm/compositor_gpu.o: include/wm_theme_assets.h include/compositor_cpu.h include/compositor_gpu.h include/wm_theme_neko.h include/wallpaper.h
 
 $(filter net/%.o drivers/net/%.o,$(C_OBJS)): include/net.h include/net_internal.h include/neko_abi.h
 arch/x86_64/syscall.o kernel/process/scheduler.o fs/procfs.o: include/net.h include/neko_abi.h
@@ -369,8 +370,8 @@ endef
 
 $(foreach drv,$(PDV_DRIVERS),$(eval $(call BUILD_PDV_DRIVER,$(drv))))
 
-$(PDV_OUT_DIR)/nvg7x.o: drivers/pdv/nvg7x/nv43_2d.inc drivers/pdv/nvg7x/nv43_3d.inc include/ui_cursor_shape.h
-$(PDV_OUT_DIR)/vmwgfx.o: drivers/pdv/vmwgfx/svga3d.inc
+$(PDV_OUT_DIR)/nvg7x.o: drivers/pdv/nvg7x/nv43_2d.inc drivers/pdv/nvg7x/nv43_3d.inc drivers/pdv/nvg7x/nv43_shaders.h include/ui_cursor_shape.h
+$(PDV_OUT_DIR)/vmwgfx.o: drivers/pdv/vmwgfx/svga3d.inc drivers/pdv/vmwgfx/svga3d_shaders.h
 kernel/ui_compat.o: include/ui_cursor_shape.h
 
 LDFLAGS ?= -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -T link64.ld

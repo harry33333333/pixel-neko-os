@@ -122,6 +122,11 @@ void wm_theme_boot_note_committed(const pxe_theme_desc_t* desc, const char* them
  * safe-mode Classic fallback. */
 int  wm_theme_safe_mode_requested(void);
 
+/* Monotonic theme revision bumped whenever a descriptor is applied or the
+ * active tier/glass configuration changes; used by the GPU compositor to
+ * refresh its desktop layers. */
+uint32_t wm_theme_get_revision(void);
+
 /* Kernel theme preview/commit/revert session (§5.5). */
 int  wm_theme_session_begin(uint32_t owner_pid);
 int  wm_theme_session_set(uint32_t owner_pid, const pxe_theme_desc_t* desc,

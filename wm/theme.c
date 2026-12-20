@@ -18,6 +18,8 @@
 #include "log.h"
 #include "string.h"
 #include "limine.h"
+#include "gfx_accel.h"
+#include "compositor_gpu.h"
 
 #if defined(__has_include)
 #if __has_include("sys_sound.h")
@@ -58,6 +60,11 @@ static int g_session_active = 0;
 static uint32_t g_session_owner = 0;
 static pxe_theme_desc_t g_session_revert_desc;
 static char g_session_revert_path[256];
+static uint32_t g_theme_revision = 1;
+
+uint32_t wm_theme_get_revision(void) {
+    return g_theme_revision;
+}
 
 static const wm_theme_metrics_t k_metrics_classic = {
     .tier            = WM_THEME_CLASSIC,
@@ -181,14 +188,25 @@ void wm_theme_negotiate(int bpp, int safe_or_installer) {
     } else if (g_pref_tier == WM_THEME_CLASSIC) {
         active = WM_THEME_CLASSIC;
     } else if (g_pref_tier == WM_THEME_NEKO_CRYSTAL) {
-        /* Phase 3 has no GPU DWM backend yet: keep the Crystal preference
-         * and render the Basic tier until a capable GPU is probed in Phase 5/6. */
-        active = WM_THEME_NEKO_BASIC;
+        /* Tier 2 requires 32bpp, non-safe/installer, a self-tested GPU DWM
+         * backend advertising realtime blur (not faulted) and a ready GPU
+         * compositor.  Otherwise keep the Crystal preference and render
+         * Tier 1 (Basic) until a capable GPU is available. */
+        int gpu_ok = (bpp == 32) && !g_last_safe &&
+                     ((gfx_accel_get_dwm_caps() & PDV_GFX_CAP_DWM_BLUR) != 0u) &&
+                     !gfx_accel_dwm_has_faulted() &&
+                     wm_gpu_compositor_is_ready();
+        active = gpu_ok ? WM_THEME_NEKO_CRYSTAL : WM_THEME_NEKO_BASIC;
     } else {
         active = WM_THEME_NEKO_BASIC;
     }
 
     apply_active_metrics(active);
+    g_theme_revision++;
+    if (active != WM_THEME_NEKO_CRYSTAL) {
+        /* Leaving Tier 2 frees the GPU redirected surfaces. */
+        wm_gpu_compositor_suspend();
+    }
 
     /* Font AA mode follows the theme preference: 24/32bpp truecolour uses
      * the requested ClearType/gray mode, 16bpp falls back to grayscale AA,
@@ -204,6 +222,23 @@ void wm_theme_negotiate(int bpp, int safe_or_installer) {
     } else {
         wallpaper_invalidate_blur_cache();
     }
+}
+
+void wm_theme_gpu_fault_fallback(void) {
+    /* Hot-degrade to Tier 1 Neko Basic while preserving the Crystal
+     * preference; the GPU compositor has already set its sticky failed flag
+     * (and the driver reports has_faulted on real 3D faults), so this
+     * renegotiation selects Basic. */
+    wm_theme_negotiate(g_last_bpp, g_last_safe);
+    if (g_active_tier == WM_THEME_NEKO_CRYSTAL) {
+        apply_active_metrics(WM_THEME_NEKO_BASIC);
+        apply_font_aa_pref(g_last_bpp);
+        g_theme_revision++;
+    }
+    if (screen_w > 0 && screen_h > 0 && screen_bpp >= 16) {
+        (void)wallpaper_ensure_blur_cache(screen_w, screen_h, screen_bpp);
+    }
+    wm_request_desktop_redraw();
 }
 
 void wm_theme_init(void) {
@@ -582,6 +617,7 @@ int wm_theme_apply_desc(const pxe_theme_desc_t* desc, const char* theme_path) {
     g_active_desc = *desc;
     g_active_desc_valid = 1;
     theme_copy(g_active_path, sizeof(g_active_path), theme_path ? theme_path : "");
+    g_theme_revision++;
 
     int rc = PXE_THEME_RC_OK;
     if (desc->tier == PXE_THEME_TIER_NEKO_CRYSTAL &&

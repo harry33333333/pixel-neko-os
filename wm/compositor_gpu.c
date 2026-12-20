@@ -1,0 +1,1203 @@
+/*
+ * wm/compositor_gpu.c - Tier 2 Neko Crystal GPU realtime blur compositor
+ * (Neko Crystal plan §7.4-4, Phase 6).
+ *
+ * Pure integer Ring 0 code (built with -mgeneral-regs-only, no float/double).
+ *
+ * Surface ownership (DDK pdv_dwm_ops_t):
+ *   back_rt    - first surf_create(): driver primary/back render target
+ *   bg_surf    - full-screen XRGB8888 wallpaper/solid background layer
+ *   icons_surf - full-screen XRGB8888 desktop icon layer
+ *   shadow_surf- full-screen ARGB8888 soft shadow underlay
+ *   ui_surf    - full-screen ARGB8888 overlay (title text/beads, menubar text
+ *                and tray, dropdown menu labels/hover)
+ *   win[i]     - up to 32 window client surfaces (incremental dirty upload)
+ *
+ * Per frame (scenario §7.4-4):
+ *   1. fault check -> hot degrade
+ *   2. frame_begin; incremental upload of present_dirty window rects
+ *   3. background + desktop icon layer
+ *   4. bottom-up Z-order: shadow -> client texture -> draw_crystal_glass
+ *      (realtime 4-pass blur in the driver) -> title/button UI overlay
+ *   5. 24px menubar glass + highlight/separator + text/tray overlay and
+ *      dropdown popup glass (opacity >= 80%)
+ *   6. frame_present(1) VBlank/Fence page flip
+ *
+ * Any fault / timeout / allocation failure destroys GPU surfaces, drops the
+ * active tier to Neko Basic (pref stays Crystal), rebuilds the offline blur
+ * cache and raises a non-blocking top system notification banner; the caller
+ * renders the same frame with the CPU Tier 1 path (no black screen).
+ */
+
+#include "compositor_gpu.h"
+#include "gfx_accel.h"
+#include "wm_theme.h"
+#include "wm_theme_assets.h"
+#include "compositor_cpu.h"
+#include "font.h"
+#include "utf8.h"
+#include "heap.h"
+#include "log.h"
+#include "string.h"
+
+extern int screen_bpp;
+
+#define GPU_STRIP_ROWS_CAP 64
+#define GPU_TEXT_MASK_H    40
+
+typedef struct {
+    int used;
+    int win_id;
+    int w, h;
+    pdv_gpu_surf_t surf;
+    uint32_t token;
+    int valid;
+} gpu_win_surf_t;
+
+typedef struct {
+    int surf_w, surf_h;
+    pdv_gpu_surf_t back_rt;
+    pdv_gpu_surf_t bg_surf;
+    pdv_gpu_surf_t icons_surf;
+    pdv_gpu_surf_t shadow_surf;
+    pdv_gpu_surf_t ui_surf;
+    int have_bg;
+    int have_icons;
+    int icons_active;
+    int force_full_next;
+    gpu_win_surf_t wins[WM_GPU_MAX_WINDOWS];
+    int presented_once;
+    /* Staging strip buffer for uploads / conversions / overlay strips. */
+    uint8_t* strip;
+    size_t strip_cap;
+    /* Scratch mask buffer for TTF text -> ARGB overlay. */
+    uint32_t* mask;
+    int mask_w;
+    int mask_h;
+    /* Previous overlay geometry for incremental clearing. */
+    int prev_valid;
+    int prev_menubar_w, prev_menubar_h;
+    int prev_popup_count;
+    int prev_popup_x[WM_GPU_MAX_POPUPS];
+    int prev_popup_y[WM_GPU_MAX_POPUPS];
+    int prev_popup_w[WM_GPU_MAX_POPUPS];
+    int prev_popup_h[WM_GPU_MAX_POPUPS];
+    int prev_notice_valid;
+    int prev_notice_x, prev_notice_y, prev_notice_w, prev_notice_h;
+    struct { int valid; int x, y, w, h; } prev_title[WM_GPU_MAX_WINDOWS];
+    struct { int valid; int x, y, w, h, sh; } prev_shadow[WM_GPU_MAX_WINDOWS];
+} gpu_state_t;
+
+static gpu_state_t g_gpu;
+static int g_gpu_failed = 0;
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static const pdv_dwm_ops_t* gpu_ops(void) {
+    return gfx_accel_get_dwm_ops();
+}
+
+static int gpu_ops_usable(const pdv_dwm_ops_t* ops) {
+    if (!ops) return 0;
+    if (!ops->get_caps || !ops->surf_create || !ops->surf_destroy ||
+        !ops->surf_upload_rect || !ops->frame_begin || !ops->draw_quad_solid ||
+        !ops->draw_quad_tex || !ops->draw_crystal_glass ||
+        !ops->frame_present || !ops->has_faulted) {
+        return 0;
+    }
+    return 1;
+}
+
+static int gpu_min_int(int a, int b) { return a < b ? a : b; }
+static int gpu_clamp_int(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static uint32_t gpu_max3(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t m = a > b ? a : b;
+    return m > c ? m : c;
+}
+
+/* Source-over ARGB8888 blend (pure integer). */
+static void gpu_argb_blend_pixel(uint32_t* dst, uint32_t src) {
+    uint32_t sa = (src >> 24) & 0xFFu;
+    if (sa == 0u) return;
+    if (sa == 255u) {
+        *dst = src;
+        return;
+    }
+    uint32_t d = *dst;
+    uint32_t da = (d >> 24) & 0xFFu;
+    uint32_t inv = 255u - sa;
+    uint32_t out_a = sa + (da * inv + 127u) / 255u;
+    if (out_a == 0u) {
+        *dst = 0u;
+        return;
+    }
+    uint32_t sr = (src >> 16) & 0xFFu;
+    uint32_t sg = (src >> 8) & 0xFFu;
+    uint32_t sb = src & 0xFFu;
+    uint32_t dr = (d >> 16) & 0xFFu;
+    uint32_t dg = (d >> 8) & 0xFFu;
+    uint32_t db = d & 0xFFu;
+    uint32_t wr = (sr * sa + (dr * da * inv + 127u) / 255u);
+    uint32_t wg = (sg * sa + (dg * da * inv + 127u) / 255u);
+    uint32_t wb = (sb * sa + (db * da * inv + 127u) / 255u);
+    uint32_t out_r = (wr + out_a / 2u) / out_a;
+    uint32_t out_g = (wg + out_a / 2u) / out_a;
+    uint32_t out_b = (wb + out_a / 2u) / out_a;
+    if (out_r > 255u) out_r = 255u;
+    if (out_g > 255u) out_g = 255u;
+    if (out_b > 255u) out_b = 255u;
+    *dst = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+static void gpu_overlay_rect(uint32_t* pixels, int stride_px, int w, int h,
+                             int x, int y, int rw, int rh, uint32_t argb) {
+    if (!pixels || rw <= 0 || rh <= 0) return;
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + rw; if (x1 > w) x1 = w;
+    int y1 = y + rh; if (y1 > h) y1 = h;
+    for (int py = y0; py < y1; py++) {
+        uint32_t* row = pixels + (size_t)py * (size_t)stride_px;
+        for (int px = x0; px < x1; px++) {
+            gpu_argb_blend_pixel(&row[px], argb);
+        }
+    }
+}
+
+static void gpu_overlay_bitmap(uint32_t* pixels, int stride_px, int w, int h,
+                               int x, int y, const uint32_t* src, int sw, int sh) {
+    if (!pixels || !src) return;
+    for (int sy = 0; sy < sh; sy++) {
+        int py = y + sy;
+        if (py < 0 || py >= h) continue;
+        uint32_t* drow = pixels + (size_t)py * (size_t)stride_px;
+        for (int sx = 0; sx < sw; sx++) {
+            int px = x + sx;
+            if (px < 0 || px >= w) continue;
+            uint32_t s = src[sy * sw + sx];
+            if ((s >> 24) == 0u) continue;
+            gpu_argb_blend_pixel(&drow[px], s);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Text -> ARGB overlay (TTF glyph mask extracted into a transparent strip)  */
+/* ------------------------------------------------------------------------- */
+
+static void gpu_clip_utf8(const char* src, int max_w, int size_px, uint32_t flags,
+                          char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || max_w <= 0) return;
+    size_t used = 0;
+    const char* p = src;
+    while (*p) {
+        const char* prev = p;
+        uint32_t cp = utf8_decode_next(&p);
+        if (cp == 0u) break;
+        size_t adv = (size_t)(p - prev);
+        if (used + adv + 1 >= cap) break;
+        char tmp[160];
+        if (used + adv >= sizeof(tmp)) break;
+        for (size_t i = 0; i < used; i++) tmp[i] = out[i];
+        for (size_t i = 0; i < adv; i++) tmp[used + i] = prev[i];
+        tmp[used + adv] = '\0';
+        if (font_measure_text_ttf(tmp, size_px, flags) > max_w) break;
+        for (size_t i = 0; i < adv; i++) out[used + i] = prev[i];
+        used += adv;
+        out[used] = '\0';
+    }
+}
+
+/*
+ * Draw UTF-8 text into an ARGB8888 overlay strip at (x, y) with optional soft
+ * white glow.  max_w <= 0 means no clipping.  Text is rendered as a coverage
+ * mask through the existing ClearType TTF surface rasteriser so Ring 3
+ * ClearType text stays consistent with the CPU compositor.
+ */
+static void gpu_overlay_text(uint32_t* dst, int dst_stride_px, int dst_w, int dst_h,
+                             int x, int y, int max_w, const char* text,
+                             uint32_t rgb, int size_px, uint32_t flags, int glow) {
+    if (!dst || !text || !text[0] || dst_w <= 0 || dst_h <= 0) return;
+    if (!g_gpu.mask || g_gpu.mask_w <= 0) return;
+    if (max_w <= 0 || max_w > dst_w) max_w = dst_w;
+    if (size_px <= 0) size_px = 13;
+    char clipped[160];
+    gpu_clip_utf8(text, max_w, size_px, flags, clipped, sizeof(clipped));
+    if (!clipped[0]) return;
+    int tw = font_measure_text_ttf(clipped, size_px, flags);
+    if (tw <= 0) return;
+    if (tw > g_gpu.mask_w) tw = g_gpu.mask_w;
+    int th = g_gpu.mask_h;
+    if (tw > g_gpu.mask_w) return;
+    /* Clear only the used mask region. */
+    for (int row = 0; row < th; row++) {
+        memset((uint8_t*)g_gpu.mask + (size_t)row * (size_t)g_gpu.mask_w * 4u,
+               0, (size_t)tw * 4u);
+    }
+    font_draw_text_ttf_surface(g_gpu.mask, tw, th, g_gpu.mask_w * 4, PXE_CANVAS_RGB32,
+                               0, 0, clipped, 0x00FFFFFFu, size_px, flags);
+    uint32_t fg_rgb = rgb & 0x00FFFFFFu;
+    for (int row = 0; row < th; row++) {
+        int py = y + row;
+        if (py < 0 || py >= dst_h) continue;
+        const uint32_t* mrow = g_gpu.mask + (size_t)row * (size_t)g_gpu.mask_w;
+        uint32_t* drow = dst + (size_t)py * (size_t)dst_stride_px;
+        for (int col = 0; col < tw; col++) {
+            uint32_t m = mrow[col];
+            uint32_t cov = gpu_max3((m >> 16) & 0xFFu, (m >> 8) & 0xFFu, m & 0xFFu);
+            if (cov == 0u) continue;
+            int px = x + col;
+            if (px < 0 || px >= dst_w) continue;
+            if (glow) {
+                uint32_t ga = cov / 3u;
+                if (ga == 0u) ga = 1u;
+                uint32_t gsrc = (ga << 24) | 0x00FFFFFFu;
+                if (px > 0) gpu_argb_blend_pixel(&drow[px - 1], gsrc);
+                if (px + 1 < dst_w) gpu_argb_blend_pixel(&drow[px + 1], gsrc);
+            }
+            uint32_t src = (cov << 24) | fg_rgb;
+            gpu_argb_blend_pixel(&drow[px], src);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* GPU surface management                                                    */
+/* ------------------------------------------------------------------------- */
+
+static void gpu_destroy_fixed(void) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (ops && ops->surf_destroy) {
+        for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+            if (g_gpu.wins[i].used && g_gpu.wins[i].surf) {
+                ops->surf_destroy(g_gpu.wins[i].surf);
+            }
+        }
+        if (g_gpu.ui_surf) ops->surf_destroy(g_gpu.ui_surf);
+        if (g_gpu.shadow_surf) ops->surf_destroy(g_gpu.shadow_surf);
+        if (g_gpu.icons_surf) ops->surf_destroy(g_gpu.icons_surf);
+        if (g_gpu.bg_surf) ops->surf_destroy(g_gpu.bg_surf);
+        if (g_gpu.back_rt) ops->surf_destroy(g_gpu.back_rt);
+    }
+    memset(g_gpu.wins, 0, sizeof(g_gpu.wins));
+    g_gpu.back_rt = 0;
+    g_gpu.bg_surf = 0;
+    g_gpu.icons_surf = 0;
+    g_gpu.shadow_surf = 0;
+    g_gpu.ui_surf = 0;
+    g_gpu.surf_w = 0;
+    g_gpu.surf_h = 0;
+    g_gpu.have_bg = 0;
+    g_gpu.have_icons = 0;
+    g_gpu.icons_active = 0;
+    g_gpu.prev_valid = 0;
+    g_gpu.prev_menubar_w = 0;
+    g_gpu.prev_menubar_h = 0;
+    g_gpu.prev_popup_count = 0;
+    g_gpu.prev_notice_valid = 0;
+    for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+        g_gpu.prev_title[i].valid = 0;
+        g_gpu.prev_shadow[i].valid = 0;
+    }
+}
+
+static int gpu_ensure_staging(int sw) {
+    size_t strip_need = (size_t)(sw + 32) * 4u * GPU_STRIP_ROWS_CAP;
+    if (strip_need < 256u * 1024u) strip_need = 256u * 1024u;
+    if (!g_gpu.strip || g_gpu.strip_cap < strip_need) {
+        if (g_gpu.strip) { kfree(g_gpu.strip); g_gpu.strip = NULL; g_gpu.strip_cap = 0; }
+        g_gpu.strip = (uint8_t*)kmalloc(strip_need);
+        if (!g_gpu.strip) return 0;
+        g_gpu.strip_cap = strip_need;
+    }
+    int mask_w = sw + 32;
+    if (mask_w < 320) mask_w = 320;
+    if (!g_gpu.mask || g_gpu.mask_w < mask_w) {
+        if (g_gpu.mask) { kfree(g_gpu.mask); g_gpu.mask = NULL; }
+        size_t bytes = (size_t)mask_w * GPU_TEXT_MASK_H * 4u;
+        g_gpu.mask = (uint32_t*)kmalloc(bytes);
+        if (!g_gpu.mask) { g_gpu.mask_w = 0; return 0; }
+        g_gpu.mask_w = mask_w;
+        g_gpu.mask_h = GPU_TEXT_MASK_H;
+    }
+    return 1;
+}
+
+/* Upload a zeroed rectangle to a surface in strip-sized chunks. */
+static int gpu_zero_rect(pdv_gpu_surf_t surf, int x, int y, int w, int h) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !surf || w <= 0 || h <= 0) return 1;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_gpu.surf_w) w = g_gpu.surf_w - x;
+    if (y + h > g_gpu.surf_h) h = g_gpu.surf_h - y;
+    if (w <= 0 || h <= 0) return 1;
+    size_t row_bytes = (size_t)w * 4u;
+    if (!g_gpu.strip || row_bytes > g_gpu.strip_cap) return 0;
+    int rows_per = (int)(g_gpu.strip_cap / row_bytes);
+    if (rows_per < 1) return 0;
+    if (rows_per > h) rows_per = h;
+    if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+    memset(g_gpu.strip, 0, row_bytes * (size_t)rows_per);
+    for (int yy = 0; yy < h; ) {
+        int n = gpu_min_int(rows_per, h - yy);
+        if (!ops->surf_upload_rect(surf, x, y + yy, g_gpu.strip,
+                                   (int)row_bytes, w, n)) {
+            return 0;
+        }
+        yy += n;
+    }
+    return 1;
+}
+
+static int gpu_clear_surface(pdv_gpu_surf_t surf, int w, int h) {
+    return gpu_zero_rect(surf, 0, 0, w, h);
+}
+
+static int gpu_ensure_fixed(int sw, int sh) {
+    if (!g_gpu.strip || g_gpu.surf_w != sw || g_gpu.surf_h != sh) {
+        if (!gpu_ensure_staging(sw)) return 0;
+    }
+    if (g_gpu.back_rt && g_gpu.surf_w == sw && g_gpu.surf_h == sh) return 1;
+    if (g_gpu.back_rt || g_gpu.surf_w || g_gpu.surf_h) gpu_destroy_fixed();
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!gpu_ops_usable(ops)) return 0;
+    if (ops->has_faulted()) return 0;
+    g_gpu.surf_w = sw;
+    g_gpu.surf_h = sh;
+    /* First public surf_create() is the driver primary / Back RT (SVGA3D
+     * convention; NV43 returns its internal Back RT handle). */
+    g_gpu.back_rt = ops->surf_create(sw, sh, PDV_DWM_FMT_XRGB8888);
+    if (!g_gpu.back_rt) goto fail;
+    g_gpu.bg_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_XRGB8888);
+    if (!g_gpu.bg_surf) goto fail;
+    g_gpu.icons_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_XRGB8888);
+    if (!g_gpu.icons_surf) goto fail;
+    g_gpu.shadow_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_ARGB8888);
+    if (!g_gpu.shadow_surf) goto fail;
+    g_gpu.ui_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_ARGB8888);
+    if (!g_gpu.ui_surf) goto fail;
+    if (!gpu_clear_surface(g_gpu.shadow_surf, sw, sh)) goto fail;
+    if (!gpu_clear_surface(g_gpu.ui_surf, sw, sh)) goto fail;
+    g_gpu.have_bg = 0;
+    g_gpu.have_icons = 0;
+    g_gpu.icons_active = 0;
+    g_gpu.presented_once = 0;
+    g_gpu.prev_valid = 0;
+    return 1;
+fail:
+    gpu_destroy_fixed();
+    return 0;
+}
+
+int wm_gpu_compositor_is_ready(void) {
+    if (g_gpu_failed) return 0;
+    if (gfx_accel_dwm_has_faulted()) return 0;
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!gpu_ops_usable(ops)) return 0;
+    uint32_t caps = ops->get_caps();
+    if ((caps & PDV_GFX_CAP_DWM_COMPOSITE) == 0u) return 0;
+    if ((caps & PDV_GFX_CAP_DWM_BLUR) == 0u) return 0;
+    if (ops->has_faulted()) return 0;
+    return 1;
+}
+
+int wm_gpu_compositor_is_active(void) {
+    if (screen_bpp != 32) return 0;
+    if (!wm_gpu_compositor_is_ready()) return 0;
+    return wm_theme_get_active_tier() == WM_THEME_NEKO_CRYSTAL ? 1 : 0;
+}
+
+static void gpu_degrade(const char* reason) {
+    const char* why = reason ? reason : "unknown";
+    int was_crystal = wm_theme_get_active_tier() == WM_THEME_NEKO_CRYSTAL;
+    g_gpu_failed = 1;
+    gpu_destroy_fixed();
+    log_printf("[GPU ] Crystal compositor hot-degrade (%s)\n", why);
+    /* Drop active tier to Neko Basic (pref stays Crystal), rebuild offline
+     * wallpaper blur cache and raise the non-blocking top banner. */
+    wm_theme_gpu_fault_fallback();
+    if (was_crystal || wm_theme_get_active_tier() == WM_THEME_NEKO_BASIC) {
+        wm_notify_gpu_degrade(why);
+    }
+}
+
+void wm_gpu_compositor_init(void) {
+    g_gpu_failed = 0;
+    gpu_destroy_fixed();
+    g_gpu.presented_once = 0;
+    g_gpu.have_bg = 0;
+    g_gpu.have_icons = 0;
+}
+
+void wm_gpu_compositor_suspend(void) {
+    gpu_destroy_fixed();
+}
+
+void wm_gpu_compositor_on_mode_change(int w, int h, int bpp) {
+    (void)w;
+    (void)h;
+    (void)bpp;
+    gpu_destroy_fixed();
+    g_gpu.presented_once = 0;
+}
+
+/* Full-screen desktop layer uploads (rendered by wm.c into the backbuffer). */
+int wm_gpu_compositor_upload_background(const uint8_t* pixels, int w, int h,
+                                        int pitch) {
+    if (!pixels || w <= 0 || h <= 0 || pitch < w * 4) return 0;
+    if (!wm_gpu_compositor_is_ready()) return 0;
+    if (!gpu_ensure_fixed(w, h)) { gpu_degrade("surface allocation failed"); return 0; }
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !ops->surf_upload_rect(g_gpu.bg_surf, 0, 0, pixels, pitch, w, h)) {
+        gpu_degrade("background upload failed");
+        return 0;
+    }
+    g_gpu.have_bg = 1;
+    return 1;
+}
+
+int wm_gpu_compositor_upload_icons(const uint8_t* pixels, int w, int h, int pitch) {
+    if (!pixels || w <= 0 || h <= 0 || pitch < w * 4) return 0;
+    if (!wm_gpu_compositor_is_ready()) return 0;
+    if (!gpu_ensure_fixed(w, h)) { gpu_degrade("surface allocation failed"); return 0; }
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !ops->surf_upload_rect(g_gpu.icons_surf, 0, 0, pixels, pitch, w, h)) {
+        gpu_degrade("icon layer upload failed");
+        return 0;
+    }
+    g_gpu.have_icons = 1;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Window client surfaces                                                    */
+/* ------------------------------------------------------------------------- */
+
+static gpu_win_surf_t* gpu_find_win_surf(int win_id) {
+    for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+        if (g_gpu.wins[i].used && g_gpu.wins[i].win_id == win_id) return &g_gpu.wins[i];
+    }
+    return NULL;
+}
+
+static int gpu_upload_window_rect(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
+                                  int dx, int dy, int rw, int rh) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !ws || !ws->used || !w->pixels) return 0;
+    if (dx < 0) { rw += dx; dx = 0; }
+    if (dy < 0) { rh += dy; dy = 0; }
+    if (dx + rw > ws->w) rw = ws->w - dx;
+    if (dy + rh > ws->h) rh = ws->h - dy;
+    if (rw <= 0 || rh <= 0) return 1;
+    if (w->format == PXE_CANVAS_RGB32) {
+        if (w->pixels_pitch < rw * 4) return 0;
+        const uint8_t* src = w->pixels + (size_t)dy * (size_t)w->pixels_pitch +
+                             (size_t)dx * 4u;
+        if (!ops->surf_upload_rect(ws->surf, dx, dy, src, w->pixels_pitch, rw, rh)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (w->format == PXE_CANVAS_RGB565) {
+        if (w->pixels_pitch < rw * 2) return 0;
+        if (!g_gpu.strip) return 0;
+        size_t row_bytes = (size_t)rw * 4u;
+        int rows_per = (int)(g_gpu.strip_cap / row_bytes);
+        if (rows_per < 1) return 0;
+        if (rows_per > rh) rows_per = rh;
+        if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+        for (int yy = 0; yy < rh; ) {
+            int n = gpu_min_int(rows_per, rh - yy);
+            uint32_t* out = (uint32_t*)g_gpu.strip;
+            for (int row = 0; row < n; row++) {
+                const uint16_t* srow = (const uint16_t*)(w->pixels +
+                    (size_t)(dy + yy + row) * (size_t)w->pixels_pitch +
+                    (size_t)dx * 2u);
+                uint32_t* drow = out + (size_t)row * (size_t)rw;
+                for (int col = 0; col < rw; col++) {
+                    uint16_t c = srow[col];
+                    uint32_t r5 = (c >> 11) & 0x1Fu;
+                    uint32_t g6 = (c >> 5) & 0x3Fu;
+                    uint32_t b5 = c & 0x1Fu;
+                    uint32_t r8 = (r5 << 3) | (r5 >> 2);
+                    uint32_t g8 = (g6 << 2) | (g6 >> 4);
+                    uint32_t b8 = (b5 << 3) | (b5 >> 2);
+                    drow[col] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+                }
+            }
+            if (!ops->surf_upload_rect(ws->surf, dx, dy + yy, g_gpu.strip,
+                                       (int)row_bytes, rw, n)) {
+                return 0;
+            }
+            yy += n;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops) return 0;
+    /* Release surfaces of closed windows when doing a full frame pass. */
+    if (sc->full_redraw) {
+        for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+            gpu_win_surf_t* ws = &g_gpu.wins[i];
+            if (!ws->used) continue;
+            int found = 0;
+            for (int k = 0; k < sc->window_count; k++) {
+                if (sc->windows[k].used && sc->windows[k].win_id == ws->win_id) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                ops->surf_destroy(ws->surf);
+                memset(ws, 0, sizeof(*ws));
+            }
+        }
+    }
+    for (int k = 0; k < sc->window_count; k++) {
+        const wm_gpu_window_t* w = &sc->windows[k];
+        if (!w->used || w->client_w <= 0 || w->client_h <= 0) continue;
+        if (w->format != PXE_CANVAS_RGB32 && w->format != PXE_CANVAS_RGB565) return 0;
+        if (w->shaded || !w->pixels) {
+            /* Shaded windows hide the client; force a full re-upload when
+             * the window is expanded again. */
+            gpu_win_surf_t* hidden = gpu_find_win_surf(w->win_id);
+            if (hidden) hidden->valid = 0;
+            continue;
+        }
+        gpu_win_surf_t* ws = gpu_find_win_surf(w->win_id);
+        int recreate = 0;
+        if (!ws) {
+            for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+                if (!g_gpu.wins[i].used) { ws = &g_gpu.wins[i]; break; }
+            }
+            if (!ws) return 0;
+            memset(ws, 0, sizeof(*ws));
+            ws->used = 1;
+            ws->win_id = w->win_id;
+            recreate = 1;
+        }
+        if (!recreate && (ws->w != w->client_w || ws->h != w->client_h ||
+                          ws->token != w->canvas_token)) {
+            if (ws->surf) ops->surf_destroy(ws->surf);
+            ws->surf = 0;
+            ws->valid = 0;
+            recreate = 1;
+        }
+        if (recreate) {
+            ws->w = w->client_w;
+            ws->h = w->client_h;
+            ws->token = w->canvas_token;
+            ws->surf = ops->surf_create(ws->w, ws->h, PDV_DWM_FMT_XRGB8888);
+            if (!ws->surf) return 0;
+        }
+        if (recreate || !ws->valid) {
+            if (!gpu_upload_window_rect(ws, w, 0, 0, ws->w, ws->h)) return 0;
+            ws->valid = 1;
+        } else if (w->dirty_w > 0 && w->dirty_h > 0) {
+            if (!gpu_upload_window_rect(ws, w, w->dirty_x, w->dirty_y,
+                                        w->dirty_w, w->dirty_h)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Overlay building: shadows, title texts/beads, menubar, popup items        */
+/* ------------------------------------------------------------------------- */
+
+static void gpu_shadow_band(int x, int y, int w, int h, int sh,
+                            int frame_x, int frame_y, int frame_w, int frame_h,
+                            int draw) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_gpu.surf_w) x1 = g_gpu.surf_w;
+    if (y1 > g_gpu.surf_h) y1 = g_gpu.surf_h;
+    if (x1 <= x0 || y1 <= y0) return;
+    x = x0; y = y0; w = x1 - x0; h = y1 - y0;
+    size_t row_bytes = (size_t)w * 4u;
+    if (!g_gpu.strip || row_bytes > g_gpu.strip_cap) return;
+    int rows_per = (int)(g_gpu.strip_cap / row_bytes);
+    if (rows_per < 1) return;
+    if (rows_per > h) rows_per = h;
+    if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops) return;
+    for (int yy = 0; yy < h; ) {
+        int n = gpu_min_int(rows_per, h - yy);
+        uint32_t* out = (uint32_t*)g_gpu.strip;
+        if (!draw) {
+            memset(g_gpu.strip, 0, row_bytes * (size_t)n);
+        } else {
+            for (int row = 0; row < n; row++) {
+                int py = y + yy + row;
+                uint32_t* drow = out + (size_t)row * (size_t)w;
+                for (int col = 0; col < w; col++) {
+                    int px = x + col;
+                    int dx = 0, dy = 0;
+                    if (px < frame_x) dx = frame_x - px;
+                    else if (px >= frame_x + frame_w) dx = px - (frame_x + frame_w) + 1;
+                    if (py < frame_y) dy = frame_y - py;
+                    else if (py >= frame_y + frame_h) dy = py - (frame_y + frame_h) + 1;
+                    int a = 0;
+                    if (dx > 0 && dy > 0) a = wm_theme_shadow_corner_alpha(sh, dx, dy);
+                    else if (dx > 0) a = wm_theme_shadow_edge_alpha(sh, dx);
+                    else if (dy > 0) a = wm_theme_shadow_edge_alpha(sh, dy);
+                    if (a <= 0 || (dx == 0 && dy == 0)) drow[col] = 0u;
+                    else drow[col] = ((uint32_t)a << 24);
+                }
+            }
+        }
+        (void)ops->surf_upload_rect(g_gpu.shadow_surf, x, y + yy, g_gpu.strip,
+                                    (int)row_bytes, w, n);
+        yy += n;
+    }
+}
+
+/* Apply the 4 shadow edge bands for a window (draw=1) or clear them (draw=0). */
+static void gpu_shadow_bands(int fx, int fy, int fw, int fh, int sh, int draw) {
+    if (sh <= 0 || fw <= 0 || fh <= 0) return;
+    if (sh > WM_THEME_SHADOW_MAX) sh = WM_THEME_SHADOW_MAX;
+    /* Top band (includes top corners) */
+    gpu_shadow_band(fx - sh, fy - sh, fw + sh * 2, sh, sh, fx, fy, fw, fh, draw);
+    /* Bottom band (includes bottom corners) */
+    gpu_shadow_band(fx - sh, fy + fh, fw + sh * 2, sh, sh, fx, fy, fw, fh, draw);
+    /* Left / right side bands */
+    gpu_shadow_band(fx - sh, fy, sh, fh, sh, fx, fy, fw, fh, draw);
+    gpu_shadow_band(fx + fw, fy, sh, fh, sh, fx, fy, fw, fh, draw);
+}
+
+static void gpu_clear_prev_overlays(void) {
+    if (!g_gpu.prev_valid) return;
+    if (g_gpu.prev_menubar_w > 0 && g_gpu.prev_menubar_h > 0) {
+        (void)gpu_zero_rect(g_gpu.ui_surf, 0, 0,
+                            g_gpu.prev_menubar_w, g_gpu.prev_menubar_h);
+    }
+    for (int i = 0; i < g_gpu.prev_popup_count && i < WM_GPU_MAX_POPUPS; i++) {
+        (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_popup_x[i],
+                            g_gpu.prev_popup_y[i], g_gpu.prev_popup_w[i],
+                            g_gpu.prev_popup_h[i]);
+    }
+    if (g_gpu.prev_notice_valid) {
+        (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_notice_x,
+                            g_gpu.prev_notice_y, g_gpu.prev_notice_w,
+                            g_gpu.prev_notice_h);
+        g_gpu.prev_notice_valid = 0;
+    }
+    for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
+        if (g_gpu.prev_title[i].valid) {
+            (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_title[i].x,
+                                g_gpu.prev_title[i].y, g_gpu.prev_title[i].w,
+                                g_gpu.prev_title[i].h);
+            g_gpu.prev_title[i].valid = 0;
+        }
+        if (g_gpu.prev_shadow[i].valid) {
+            gpu_shadow_bands(g_gpu.prev_shadow[i].x, g_gpu.prev_shadow[i].y,
+                             g_gpu.prev_shadow[i].w, g_gpu.prev_shadow[i].h,
+                             g_gpu.prev_shadow[i].sh, 0);
+            g_gpu.prev_shadow[i].valid = 0;
+        }
+    }
+    g_gpu.prev_menubar_w = 0;
+    g_gpu.prev_menubar_h = 0;
+    g_gpu.prev_popup_count = 0;
+    g_gpu.prev_valid = 0;
+}
+
+static void gpu_render_title_strip(const wm_gpu_scene_t* sc,
+                                   const wm_gpu_window_t* w,
+                                   uint32_t* strip, int sw, int sh_h) {
+    memset(strip, 0, (size_t)sw * (size_t)sh_h * 4u);
+    int active = w->active ? 1 : 0;
+    /* Bead buttons */
+    if (!w->no_close) {
+        int bx, by, kind, state;
+        /* close */
+        bx = w->btn_close_x - w->frame_x;
+        by = w->btn_y - w->frame_y;
+        state = w->close_pressed ? WM_THEME_BTN_PRESSED :
+                (w->hover_btn == 1 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
+        if (!active && state == WM_THEME_BTN_NORMAL) {
+            /* atlas handles inactive tint via active flag */
+        }
+        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
+                           wm_theme_button_bitmap(WM_THEME_BTN_CLOSE, state, active),
+                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+        /* zoom / restore */
+        bx = w->btn_max_x - w->frame_x;
+        by = w->btn_y - w->frame_y;
+        if (w->can_maximize) {
+            kind = w->maximized ? WM_THEME_BTN_RESTORE : WM_THEME_BTN_MAX;
+            state = w->max_pressed ? WM_THEME_BTN_PRESSED :
+                    (w->hover_btn == 3 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
+        } else {
+            kind = WM_THEME_BTN_MAX;
+            state = WM_THEME_BTN_DISABLED;
+        }
+        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
+                           wm_theme_button_bitmap(kind, state, active),
+                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+        /* collapse */
+        bx = w->btn_min_x - w->frame_x;
+        by = w->btn_y - w->frame_y;
+        state = w->min_pressed ? WM_THEME_BTN_PRESSED :
+                (w->hover_btn == 2 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
+        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
+                           wm_theme_button_bitmap(WM_THEME_BTN_MIN, state, active),
+                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+    }
+    /* Title text: ClearType Bold + soft glow, clipped between buttons. */
+    if (w->title && w->title[0] && sh_h > 4) {
+        int size = sc->title_font_px > 0 ? sc->title_font_px : 13;
+        uint32_t flags = FONT_FLAG_BOLD;
+        if (screen_bpp >= 24) flags |= FONT_FLAG_CLEARTYPE;
+        else flags |= FONT_FLAG_GRAYSCALE;
+        int left = sc->corner_radius > 0 ? sc->corner_radius : 0;
+        int right = sw - left;
+        if (!w->no_close) {
+            left = w->btn_close_x - w->frame_x + WM_THEME_BTN_SIZE + 4;
+            right = w->btn_min_x - w->frame_x - 4;
+        }
+        int max_w = right - left;
+        if (max_w < 16) { left = 2; right = sw - 2; max_w = sw - 4; }
+        if (max_w > 0) {
+            int tw = font_measure_text_ttf(w->title, size, flags);
+            if (tw > max_w) tw = max_w;
+            int tx = left + (max_w - tw) / 2;
+            int ty = (sh_h - size) / 2;
+            if (ty < 2) ty = 2;
+            uint32_t color = active ? 0x001A1A24u : 0x006A6A78u;
+            gpu_overlay_text(strip, sw, sw, sh_h, tx, ty, max_w, w->title,
+                             color, size, flags, sc->title_glow ? 1 : 0);
+        }
+    }
+}
+
+static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !g_gpu.strip) return 0;
+    gpu_clear_prev_overlays();
+
+    const int sw = sc->screen_w;
+    const int sh = sc->screen_h;
+    const int mb_h = sc->menubar_h;
+    g_gpu.prev_valid = 1;
+
+    /* ---- Menubar overlay strip (text, tray, hover highlights) ---- */
+    if (sc->menubar_visible && mb_h > 0 && mb_h < sh) {
+        if ((size_t)sw * (size_t)mb_h * 4u > g_gpu.strip_cap) return 0;
+        uint32_t* strip = (uint32_t*)g_gpu.strip;
+        memset(strip, 0, (size_t)sw * (size_t)mb_h * 4u);
+        int menu_size = sc->menu_font_px > 0 ? sc->menu_font_px : 13;
+        uint32_t mflags = FONT_FLAG_NONE;
+        if (screen_bpp >= 24) mflags |= FONT_FLAG_CLEARTYPE;
+        else mflags |= FONT_FLAG_GRAYSCALE;
+        /* Menu hover highlight + labels */
+        for (int i = 0; i < sc->menu_label_count; i++) {
+            const wm_gpu_menu_label_t* ml = &sc->menu_labels[i];
+            if (!ml->used || !ml->label) continue;
+            if (ml->hovered && ml->hover_w > 0 && ml->hover_h > 0) {
+                gpu_overlay_rect(strip, sw, sw, mb_h, ml->hover_x, ml->hover_y,
+                                 ml->hover_w, ml->hover_h, 0x5978A0E6u);
+            }
+            uint32_t color = ml->hovered ? 0x00FFFFFFu :
+                             (ml->enabled ? 0x001E1E28u : 0x008A8A94u);
+            gpu_overlay_text(strip, sw, sw, mb_h, ml->text_x, ml->text_y, 0,
+                             ml->label, color, menu_size, mflags, 1);
+        }
+        /* Fullscreen hint */
+        if (sc->hint_text && sc->hint_text[0]) {
+            gpu_overlay_text(strip, sw, sw, mb_h, sc->hint_x, sc->hint_y, 0,
+                             sc->hint_text, 0x008A8A94u, menu_size, mflags, 1);
+        }
+        /* Clock */
+        if (sc->clock_text[0]) {
+            gpu_overlay_text(strip, sw, sw, mb_h, sc->clock_x, sc->clock_y, 0,
+                             sc->clock_text, 0x001E1E28u, menu_size, mflags, 1);
+        }
+        /* Tray: network globe, IME tag, volume speaker (pure integer shapes) */
+        if (sc->tray_net_w > 0) {
+            int cx = sc->tray_net_x + sc->tray_net_w / 2;
+            int cy = sc->tray_net_y + 7;
+            uint32_t col = sc->tray_net_present ?
+                (sc->tray_net_link ? 0xFF2E9E5Bu : 0xFFC08020u) : 0xFF8A8A94u;
+            for (int py = -5; py <= 5; py++) {
+                for (int px = -5; px <= 5; px++) {
+                    int d2 = px * px + py * py;
+                    if (d2 <= 25 && d2 >= 16) {
+                        int ax = cx + px, ay = cy + py;
+                        if (ax >= 0 && ax < sw && ay >= 0 && ay < mb_h) {
+                            gpu_argb_blend_pixel(&strip[ay * sw + ax], col);
+                        }
+                    }
+                }
+            }
+        }
+        if (sc->tray_ime_w > 0) {
+            int tx = sc->tray_ime_x + 2;
+            int ty = sc->tray_ime_y + 2;
+            gpu_overlay_text(strip, sw, sw, mb_h, tx, ty, sc->tray_ime_w - 2,
+                             sc->tray_ime_active ? "中" : "EN",
+                             sc->tray_ime_active ? 0x001E1E28u : 0x00606070u,
+                             11, mflags, 0);
+        }
+        if (sc->tray_vol_w > 0) {
+            int vx = sc->tray_vol_x + 1;
+            int vy = sc->tray_vol_y + 2;
+            int level = gpu_clamp_int(sc->tray_vol_level, 0, 100);
+            int bars = sc->tray_vol_muted ? 0 : (1 + (level * 2) / 100);
+            for (int b = 0; b < 3; b++) {
+                int bh = 4 + b * 3;
+                int bx = vx + b * 5;
+                int by = vy + 12 - bh;
+                uint32_t col = (b < bars) ? 0xFF1E1E28u : 0x55808090u;
+                if (sc->tray_vol_muted) col = 0x88808090u;
+                gpu_overlay_rect(strip, sw, sw, mb_h, bx, by, 3, bh, col);
+            }
+            if (sc->tray_vol_muted) {
+                gpu_overlay_rect(strip, sw, sw, mb_h, vx, vy + 5, 16, 2, 0xFFC04040u);
+            }
+        }
+        if (!ops->surf_upload_rect(g_gpu.ui_surf, 0, 0, strip, sw * 4, sw, mb_h)) {
+            return 0;
+        }
+        g_gpu.prev_menubar_w = sw;
+        g_gpu.prev_menubar_h = mb_h;
+    }
+
+    /* Opened-app notice (drawn below the menubar on the UI overlay). */
+    if (sc->notice_text && sc->notice_text[0] && sc->notice_y >= 0 &&
+        sc->notice_y + 22 <= sh && sc->notice_x >= 0 && sc->notice_x < sw) {
+        int size = sc->menu_font_px > 0 ? sc->menu_font_px : 13;
+        uint32_t flags = FONT_FLAG_NONE;
+        if (screen_bpp >= 24) flags |= FONT_FLAG_CLEARTYPE;
+        else flags |= FONT_FLAG_GRAYSCALE;
+        int tw = font_measure_text_ttf(sc->notice_text, size, flags);
+        if (tw > 0) {
+            int nw = tw + 8;
+            if (sc->notice_x + nw > sw) nw = sw - sc->notice_x;
+            if (nw > 0 && (size_t)nw * 22u * 4u <= g_gpu.strip_cap) {
+                uint32_t* strip = (uint32_t*)g_gpu.strip;
+                memset(strip, 0, (size_t)nw * 22u * 4u);
+                gpu_overlay_text(strip, nw, nw, 22, 4, 0, nw - 4,
+                                 sc->notice_text, 0x001E1E28u, size, flags, 1);
+                if (!ops->surf_upload_rect(g_gpu.ui_surf, sc->notice_x,
+                                           sc->notice_y, strip, nw * 4, nw, 22)) {
+                    return 0;
+                }
+                g_gpu.prev_notice_valid = 1;
+                g_gpu.prev_notice_x = sc->notice_x;
+                g_gpu.prev_notice_y = sc->notice_y;
+                g_gpu.prev_notice_w = nw;
+                g_gpu.prev_notice_h = 22;
+            }
+        }
+    }
+
+    /* ---- Per-window shadow + titlebar overlay ---- */
+    for (int i = 0; i < sc->window_count && i < WM_GPU_MAX_WINDOWS; i++) {
+        const wm_gpu_window_t* w = &sc->windows[i];
+        if (!w->used || w->fullscreen) continue;
+        if (w->frame_w <= 0 || w->frame_h <= 0) continue;
+        if (sc->shadow_size > 0) {
+            gpu_shadow_bands(w->frame_x, w->frame_y, w->frame_w, w->frame_h,
+                             sc->shadow_size, 1);
+            g_gpu.prev_shadow[i].valid = 1;
+            g_gpu.prev_shadow[i].x = w->frame_x;
+            g_gpu.prev_shadow[i].y = w->frame_y;
+            g_gpu.prev_shadow[i].w = w->frame_w;
+            g_gpu.prev_shadow[i].h = w->frame_h;
+            g_gpu.prev_shadow[i].sh = gpu_clamp_int(sc->shadow_size, 1,
+                                                    WM_THEME_SHADOW_MAX);
+        }
+        if (sc->titlebar_h > 0 && sc->titlebar_h < sh &&
+            w->frame_w <= sw && w->frame_x >= 0 && w->frame_y >= 0 &&
+            w->frame_x + w->frame_w <= sw && w->frame_y + sc->titlebar_h <= sh) {
+            /* A dropdown popup owns the pixels in its rectangle; never draw a
+             * window titlebar/beads overlay over an open popup panel. */
+            int covered_by_popup = 0;
+            for (int p = 0; p < sc->popup_count && p < WM_GPU_MAX_POPUPS; p++) {
+                const wm_gpu_popup_t* pop = &sc->popups[p];
+                if (pop->w <= 0 || pop->h <= 0) continue;
+                if (w->frame_x < pop->x + pop->w &&
+                    w->frame_x + w->frame_w > pop->x &&
+                    w->frame_y < pop->y + pop->h &&
+                    w->frame_y + sc->titlebar_h > pop->y) {
+                    covered_by_popup = 1;
+                    break;
+                }
+            }
+            if (covered_by_popup) continue;
+            size_t bytes = (size_t)w->frame_w * (size_t)sc->titlebar_h * 4u;
+            if (bytes <= g_gpu.strip_cap) {
+                gpu_render_title_strip(sc, w, (uint32_t*)g_gpu.strip,
+                                       w->frame_w, sc->titlebar_h);
+                if (!ops->surf_upload_rect(g_gpu.ui_surf, w->frame_x, w->frame_y,
+                                           g_gpu.strip, w->frame_w * 4,
+                                           w->frame_w, sc->titlebar_h)) {
+                    return 0;
+                }
+                g_gpu.prev_title[i].valid = 1;
+                g_gpu.prev_title[i].x = w->frame_x;
+                g_gpu.prev_title[i].y = w->frame_y;
+                g_gpu.prev_title[i].w = w->frame_w;
+                g_gpu.prev_title[i].h = sc->titlebar_h;
+            }
+        }
+    }
+
+    /* ---- Dropdown popup item overlay (glass body drawn by GPU) ---- */
+    for (int p = 0; p < sc->popup_count && p < WM_GPU_MAX_POPUPS; p++) {
+        const wm_gpu_popup_t* pop = &sc->popups[p];
+        if (pop->w <= 0 || pop->h <= 0 || pop->x < 0 || pop->y < 0 ||
+            pop->x + pop->w > sw || pop->y + pop->h > sh) {
+            continue;
+        }
+        size_t bytes = (size_t)pop->w * (size_t)pop->h * 4u;
+        if (bytes > g_gpu.strip_cap) continue;
+        uint32_t* strip = (uint32_t*)g_gpu.strip;
+        memset(strip, 0, bytes);
+        int item_h = pop->item_h > 0 ? pop->item_h : 18;
+        int size = sc->menu_font_px > 0 ? sc->menu_font_px : 13;
+        uint32_t flags = FONT_FLAG_NONE;
+        if (screen_bpp >= 24) flags |= FONT_FLAG_CLEARTYPE;
+        else flags |= FONT_FLAG_GRAYSCALE;
+        for (int it = 0; it < pop->item_count && it < WM_GPU_MAX_POPUP_ITEMS; it++) {
+            int iy = pop->item_y - pop->y + it * item_h;
+            if (pop->items[it].hovered) {
+                gpu_overlay_rect(strip, pop->w, pop->w, pop->h,
+                                 (pop->item_x - pop->x) - 4, iy - 1,
+                                 pop->w - 6, item_h - 2, 0x5978A0E6u);
+            }
+            if (pop->items[it].label && pop->items[it].label[0]) {
+                uint32_t color = pop->items[it].enabled ? 0x001E1E28u : 0x008A8A94u;
+                gpu_overlay_text(strip, pop->w, pop->w, pop->h,
+                                 pop->item_x - pop->x, iy, pop->w - 8,
+                                 pop->items[it].label, color, size, flags, 1);
+            }
+        }
+        if (!ops->surf_upload_rect(g_gpu.ui_surf, pop->x, pop->y, strip,
+                                   pop->w * 4, pop->w, pop->h)) {
+            return 0;
+        }
+        g_gpu.prev_popup_x[p] = pop->x;
+        g_gpu.prev_popup_y[p] = pop->y;
+        g_gpu.prev_popup_w[p] = pop->w;
+        g_gpu.prev_popup_h[p] = pop->h;
+    }
+    g_gpu.prev_popup_count = sc->popup_count;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Single-frame GPU pipeline                                                 */
+/* ------------------------------------------------------------------------- */
+
+static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !gpu_ops_usable(ops)) return 0;
+    if (ops->has_faulted()) { gpu_degrade("DWM backend faulted"); return 0; }
+    if (!ops->frame_begin()) { gpu_degrade("frame_begin failed"); return 0; }
+
+    const int sw = sc->screen_w;
+    const int sh = sc->screen_h;
+
+    /* Step 2/3: background + desktop icon layer */
+    uint32_t desk = (sc->desktop_color & 0x00FFFFFFu) | 0xFF000000u;
+    ops->draw_quad_solid(0, 0, sw, sh, desk);
+    if (g_gpu.have_bg && g_gpu.bg_surf) {
+        ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, 0u);
+    }
+    if (sc->desktop_icons_active && g_gpu.have_icons && g_gpu.icons_surf) {
+        ops->draw_quad_tex(g_gpu.icons_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, 0u);
+    }
+
+    /* Step 4 base: soft shadow underlay (12px Crystal shadow) */
+    if (g_gpu.shadow_surf) {
+        ops->draw_quad_tex(g_gpu.shadow_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
+    }
+
+    /* Step 4: Z-order bottom-up windows */
+    for (int i = 0; i < sc->window_count && i < WM_GPU_MAX_WINDOWS; i++) {
+        const wm_gpu_window_t* w = &sc->windows[i];
+        if (!w->used) continue;
+        gpu_win_surf_t* ws = gpu_find_win_surf(w->win_id);
+        if (w->fullscreen) {
+            /* Fullscreen opaque client: no glass; still GPU composed. */
+            if (ws && ws->used && ws->valid && w->client_w > 0 && w->client_h > 0) {
+                ops->draw_quad_tex(ws->surf, 0, 0, w->client_w, w->client_h,
+                                   w->client_x, w->client_y,
+                                   w->client_w, w->client_h, 0xFFFFFFFFu, 0u);
+            }
+            continue;
+        }
+        /* Real-time blurred glass frame (titlebar 23px + 2px border) via
+         * the driver 4-pass blur pipeline. */
+        int alpha = cpu_glass_alpha((uint8_t)gpu_clamp_int(sc->glass_opacity, 0, 100),
+                                    w->active ? 1 : 0);
+        uint32_t tint = cpu_glass_tint(sc->glass_color, w->active ? 1 : 0);
+        uint32_t tint_argb = ((uint32_t)alpha << 24) | (tint & 0x00FFFFFFu);
+        uint8_t hl = sc->glass_highlight ? 102u : 0u;
+        /* Real-time blurred glass only on the glass strips: titlebar 23px
+         * (with top 5px corners) + 2px side/bottom borders.  The opaque
+         * client area is never blurred (plan §7.4-4 "only the glass area"). */
+        int tbh = sc->titlebar_h;
+        if (tbh <= 0 || tbh > w->frame_h) tbh = w->frame_h;
+        if (w->frame_w > 0 && tbh > 0) {
+            ops->draw_crystal_glass(w->frame_x, w->frame_y, w->frame_w, tbh,
+                                    sc->corner_radius, tint_argb, 8u, hl);
+        }
+        int bw = sc->border_w;
+        if (!w->shaded && bw > 0 && w->frame_h > tbh) {
+            int side_h = w->frame_h - tbh - bw;
+            if (side_h > 0) {
+                ops->draw_crystal_glass(w->frame_x, w->frame_y + tbh, bw, side_h,
+                                        0, tint_argb, 8u, 0u);
+                ops->draw_crystal_glass(w->frame_x + w->frame_w - bw,
+                                        w->frame_y + tbh, bw, side_h,
+                                        0, tint_argb, 8u, 0u);
+            }
+            ops->draw_crystal_glass(w->frame_x, w->frame_y + w->frame_h - bw,
+                                    w->frame_w, bw, 0, tint_argb, 8u, 0u);
+        }
+        if (!w->shaded && ws && ws->used && ws->valid &&
+            w->client_w > 0 && w->client_h > 0) {
+            ops->draw_quad_tex(ws->surf, 0, 0, w->client_w, w->client_h,
+                               w->client_x, w->client_y, w->client_w,
+                               w->client_h, 0xFFFFFFFFu, 0u);
+        }
+    }
+
+    /* Step 5: 24px menubar glass + highlight/separator lines */
+    if (sc->menubar_visible && sc->menubar_h > 0) {
+        int op = ((int)sc->glass_opacity * 80) / 100;
+        op = gpu_clamp_int(op, 35, 100);
+        int alpha = (op * 255) / 100;
+        uint32_t tint = sc->glass_color & 0x00FFFFFFu;
+        uint32_t tint_argb = ((uint32_t)alpha << 24) | tint;
+        uint8_t hl = sc->glass_highlight ? 0x33u : 0u;
+        ops->draw_crystal_glass(0, 0, sw, sc->menubar_h, 0, tint_argb, 8u, hl);
+        if (sc->menubar_h >= 1) {
+            ops->draw_quad_solid(0, sc->menubar_h - 1, sw, 1, 0x8CFFFFFFu);
+        }
+        if (sc->menubar_h < sh) {
+            ops->draw_quad_solid(0, sc->menubar_h, sw, 1, 0x1F000000u);
+        }
+    }
+
+    /* Step 5b: dropdown popup glass (opacity >= 80%) */
+    for (int p = 0; p < sc->popup_count && p < WM_GPU_MAX_POPUPS; p++) {
+        const wm_gpu_popup_t* pop = &sc->popups[p];
+        if (pop->w <= 0 || pop->h <= 0) continue;
+        int op = pop->opacity;
+        op = gpu_clamp_int(op, 80, 100);
+        int alpha = (op * 255) / 100;
+        uint32_t tint = sc->glass_color & 0x00FFFFFFu;
+        uint32_t tint_argb = ((uint32_t)alpha << 24) | tint;
+        ops->draw_crystal_glass(pop->x, pop->y, pop->w, pop->h,
+                                sc->corner_radius > 0 ? sc->corner_radius : 5,
+                                tint_argb, 8u, 0u);
+    }
+
+    /* Step 4/5 overlay: title text/beads, menubar text/tray, menu items */
+    if (g_gpu.ui_surf) {
+        ops->draw_quad_tex(g_gpu.ui_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
+    }
+
+    /* Step 6: VBlank / Fence flip */
+    if (ops->has_faulted()) { gpu_degrade("fault during frame"); return 0; }
+    if (!ops->frame_present(1)) { gpu_degrade("frame_present failed/timeout"); return 0; }
+    if (ops->has_faulted()) { gpu_degrade("fault after present"); return 0; }
+    g_gpu.presented_once = 1;
+    return 1;
+}
+
+int wm_gpu_compositor_render(const wm_gpu_scene_t* sc) {
+    if (!sc || sc->screen_w <= 0 || sc->screen_h <= 0 || sc->bpp != 32) return 0;
+    if (!wm_gpu_compositor_is_ready()) return 0;
+    if (!gpu_ensure_fixed(sc->screen_w, sc->screen_h)) {
+        gpu_degrade("GPU surface allocation failed");
+        return 0;
+    }
+    /* Decide whether anything changed since the last presented frame. */
+    int need = sc->full_redraw || !g_gpu.presented_once || !g_gpu.prev_valid ||
+               g_gpu.force_full_next;
+    if (!need) {
+        for (int k = 0; k < sc->window_count; k++) {
+            const wm_gpu_window_t* w = &sc->windows[k];
+            if (!w->used || w->client_w <= 0 || w->client_h <= 0) continue;
+            if (w->dirty_w > 0 && w->dirty_h > 0) { need = 1; break; }
+            gpu_win_surf_t* ws = gpu_find_win_surf(w->win_id);
+            if (!ws || !ws->used || ws->w != w->client_w || ws->h != w->client_h ||
+                ws->token != w->canvas_token) {
+                need = 1;
+                break;
+            }
+        }
+    }
+    if (!need) return 1;
+    if (!gpu_sync_windows(sc)) {
+        gpu_degrade("window surface/upload failed");
+        return 0;
+    }
+    if (sc->full_redraw || !g_gpu.prev_valid || g_gpu.force_full_next) {
+        if (!gpu_build_overlays(sc)) {
+            gpu_degrade("overlay upload failed");
+            return 0;
+        }
+        g_gpu.force_full_next = 0;
+    }
+    if (!gpu_draw_frame(sc)) return 0;
+    return 1;
+}
+
+int wm_gpu_compositor_present_cpu_frame(const uint8_t* pixels, int w, int h,
+                                        int pitch) {
+    if (!pixels || w <= 0 || h <= 0 || pitch < w * 4) return 0;
+    if (!wm_gpu_compositor_is_ready()) return 0;
+    if (!gpu_ensure_fixed(w, h)) {
+        gpu_degrade("surface allocation failed (cpu frame)");
+        return 0;
+    }
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops) return 0;
+    if (ops->has_faulted()) { gpu_degrade("DWM backend faulted"); return 0; }
+    if (!ops->frame_begin()) { gpu_degrade("frame_begin failed"); return 0; }
+    if (!ops->surf_upload_rect(g_gpu.bg_surf, 0, 0, pixels, pitch, w, h)) {
+        gpu_degrade("cpu frame upload failed");
+        return 0;
+    }
+    /* bg_surf now holds a full CPU-rendered frame; keep desktop layers
+     * invalid so the next GPU frame re-uploads background/icons. */
+    g_gpu.have_bg = 0;
+    g_gpu.have_icons = 0;
+    g_gpu.icons_active = 0;
+    ops->draw_quad_solid(0, 0, w, h, 0xFF000000u);
+    ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, w, h, 0, 0, w, h, 0xFFFFFFFFu, 0u);
+    if (ops->has_faulted()) { gpu_degrade("fault during cpu frame"); return 0; }
+    if (!ops->frame_present(1)) { gpu_degrade("frame_present failed/timeout"); return 0; }
+    g_gpu.presented_once = 1;
+    g_gpu.force_full_next = 1;
+    return 1;
+}

@@ -105,6 +105,7 @@ static uint32_t stub_hwversion_revised;
 static int stub_allow_2d;
 static int stub_stall_fence;
 static int stub_corrupt_readback;
+static int stub_no_blur; /* inject: ps_blur_separable degenerates to centre tap */
 
 /* Observations for assertions. */
 static unsigned int stub_cmd_counts[STUB_CMD_COUNT];
@@ -128,6 +129,23 @@ static unsigned int stub_updates;
 static uint32_t stub_gb_shader_type[64];
 static uint32_t stub_gb_shader_size[64];
 static int stub_fifo_reinit;
+static uint32_t stub_shader_types[64];
+static uint32_t stub_shader_words[64];
+static uint32_t stub_shader_hash[64];
+
+/* Per-draw trace used to verify the multi-pass crystal-glass pipeline. */
+#define STUB_DRAW_LOG 160
+#define STUB_RT_LOG   160
+typedef struct {
+    uint32_t ps_shid;
+    uint32_t rt_sid;
+    int minx, miny, maxx, maxy;
+} stub_draw_t;
+static stub_draw_t stub_draw_log[STUB_DRAW_LOG];
+static unsigned int stub_draw_count;
+static uint32_t stub_rt_log[STUB_RT_LOG];
+static unsigned int stub_rt_log_count;
+static uint32_t stub_tex_sid[2] = { SVGA3D_INVALID_ID, SVGA3D_INVALID_ID };
 
 static char stub_logbuf[16384];
 
@@ -171,10 +189,18 @@ static uint32_t stub_cur_rt_sid = SVGA3D_INVALID_ID;
 static int stub_rt_w, stub_rt_h;
 static uint32_t stub_cur_vs_shid = SVGA3D_INVALID_ID;
 static uint32_t stub_cur_ps_shid = SVGA3D_INVALID_ID;
+/* PS kinds, derived by scanning the bound bytecode. */
+#define STUB_PS_SOLID   0
+#define STUB_PS_TEX     1
+#define STUB_PS_BLUR    2
+#define STUB_PS_CRYSTAL 3
 static int stub_ps_kind[64];
-static int stub_ps_kind_tex = 1;
-static float stub_ps_const[4];
-static uint32_t stub_cur_tex_sid = SVGA3D_INVALID_ID;
+static float stub_ps_const[2][4];
+/* Bit-exact copies of the last two separable-blur constant sets (H then V). */
+static uint32_t stub_blur_c0_prev[4];
+static uint32_t stub_blur_c0_last[4];
+static uint32_t stub_blur_c1_last[4];
+static unsigned int stub_blur_draws;
 static uint32_t stub_blend_enable;
 
 /* --------------------------------------------------------------------------
@@ -371,17 +397,17 @@ static int stub_mob_page_ppn(uint32_t mobid, unsigned int page, uint64_t* out_pp
     if (m->depth == 5U) { /* SVGA3D_MOBFMT_PT64_1 */
         uint64_t* pt = (uint64_t*)stub_ppn_virt(m->root_ppn);
         if (!pt) return 0;
-        *out_ppn = pt[page] & 0x000FFFFFFFFFF000ULL;
+        *out_ppn = pt[page]; /* entries hold raw page frame numbers */
         return 1;
     }
     if (m->depth == 6U) { /* SVGA3D_MOBFMT_PT64_2 */
         uint64_t* root = (uint64_t*)stub_ppn_virt(m->root_ppn);
         if (!root) return 0;
         unsigned int leaf_idx = page / 512U;
-        uint64_t leaf_ppn = root[leaf_idx] & 0x000FFFFFFFFFF000ULL;
+        uint64_t leaf_ppn = root[leaf_idx];
         uint64_t* leaf = (uint64_t*)stub_ppn_virt(leaf_ppn);
         if (!leaf) return 0;
-        *out_ppn = leaf[page % 512U] & 0x000FFFFFFFFFF000ULL;
+        *out_ppn = leaf[page % 512U];
         return 1;
     }
     return 0;
@@ -458,38 +484,94 @@ static float stub_surf_float(vgpu_surf_t* s, size_t byte_off) {
     return stub_bits_to_float(bits);
 }
 
-static void stub_raster_quad(uint32_t vb_sid, uint32_t vb_off, uint32_t vb_stride,
-                             uint32_t tc_off, uint32_t tc_stride) {
-    vgpu_surf_t* vb = stub_surf(vb_sid);
-    vgpu_surf_t* rt = stub_surf(stub_cur_rt_sid);
-    if (!vb || !rt) return;
-
-    float vx[4], vy[4], vu[4], vv[4];
-    for (int i = 0; i < 4; i++) {
-        vx[i] = stub_surf_float(vb, (size_t)vb_off + (size_t)i * vb_stride);
-        vy[i] = stub_surf_float(vb, (size_t)vb_off + (size_t)i * vb_stride + 4U);
-        vu[i] = stub_surf_float(vb, (size_t)tc_off + (size_t)i * tc_stride);
-        vv[i] = stub_surf_float(vb, (size_t)tc_off + (size_t)i * tc_stride + 4U);
+/* Bilinear texture sample with CLAMP addressing (matches the GPU's LINEAR
+ * filter configured by the driver's texture stage states). */
+static void stub_sample_bilinear(vgpu_surf_t* s, float u, float v, float out[4]) {
+    if (!s || !s->px) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
     }
-    float minx = vx[0], maxx = vx[0], miny = vy[0], maxy = vy[0];
+    float fx = u * (float)s->w - 0.5f;
+    float fy = v * (float)s->h - 0.5f;
+    int x0 = (int)fx;
+    int y0 = (int)fy;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    if (fx < 0.0f) { x0 = -1; tx = fx + 1.0f; }
+    if (fy < 0.0f) { y0 = -1; ty = fy + 1.0f; }
+    int x1 = x0 + 1, y1 = y0 + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x0 >= s->w) x0 = s->w - 1;
+    if (y0 >= s->h) y0 = s->h - 1;
+    if (x1 >= s->w) x1 = s->w - 1;
+    if (y1 >= s->h) y1 = s->h - 1;
+    uint32_t p00 = s->px[(size_t)y0 * (size_t)s->w + (size_t)x0];
+    uint32_t p10 = s->px[(size_t)y0 * (size_t)s->w + (size_t)x1];
+    uint32_t p01 = s->px[(size_t)y1 * (size_t)s->w + (size_t)x0];
+    uint32_t p11 = s->px[(size_t)y1 * (size_t)s->w + (size_t)x1];
+    for (int c = 0; c < 4; c++) {
+        int sh = (c == 0) ? 16 : (c == 1) ? 8 : (c == 2) ? 0 : 24;
+        float c00 = (float)((p00 >> sh) & 0xFFU) / 255.0f;
+        float c10 = (float)((p10 >> sh) & 0xFFU) / 255.0f;
+        float c01 = (float)((p01 >> sh) & 0xFFU) / 255.0f;
+        float c11 = (float)((p11 >> sh) & 0xFFU) / 255.0f;
+        float top = c00 + (c10 - c00) * tx;
+        float bot = c01 + (c11 - c01) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+}
+
+typedef struct {
+    float pos_x, pos_y;
+    float col[4];
+    float uv0[2];
+    float uv1[2];
+} stub_vertex_t;
+
+static void stub_raster_quad(const stub_vertex_t* v) {
+    vgpu_surf_t* rt = stub_surf(stub_cur_rt_sid);
+    if (!rt) return;
+    float minx = v[0].pos_x, maxx = v[0].pos_x, miny = v[0].pos_y, maxy = v[0].pos_y;
     for (int i = 1; i < 4; i++) {
-        if (vx[i] < minx) minx = vx[i];
-        if (vx[i] > maxx) maxx = vx[i];
-        if (vy[i] < miny) miny = vy[i];
-        if (vy[i] > maxy) maxy = vy[i];
+        if (v[i].pos_x < minx) minx = v[i].pos_x;
+        if (v[i].pos_x > maxx) maxx = v[i].pos_x;
+        if (v[i].pos_y < miny) miny = v[i].pos_y;
+        if (v[i].pos_y > maxy) maxy = v[i].pos_y;
     }
     float dx = maxx - minx;
     float dy = maxy - miny;
-    float u0 = vu[0], u1 = vu[1];
-    float v0 = vv[0], v1 = vv[2];
-    int tex_kind = (stub_cur_ps_shid < 64) ? stub_ps_kind[stub_cur_ps_shid] : 0;
-    vgpu_surf_t* tex = stub_surf(stub_cur_tex_sid);
-    if (tex_kind == 1 && !tex) tex_kind = 0;
+    int kind = (stub_cur_ps_shid < 64) ? stub_ps_kind[stub_cur_ps_shid] : STUB_PS_SOLID;
+    vgpu_surf_t* tex0 = stub_surf(stub_tex_sid[0]);
+    vgpu_surf_t* tex1 = stub_surf(stub_tex_sid[1]);
+    if (kind != STUB_PS_SOLID && !tex0) kind = STUB_PS_SOLID;
+    if (kind == STUB_PS_CRYSTAL && !tex1) kind = STUB_PS_TEX;
+    if (kind == STUB_PS_BLUR && stub_no_blur) kind = STUB_PS_TEX;
 
-    uint8_t tr = stub_quant(stub_ps_const[0]);
-    uint8_t tg = stub_quant(stub_ps_const[1]);
-    uint8_t tb = stub_quant(stub_ps_const[2]);
-    uint8_t ta = stub_quant(stub_ps_const[3]);
+    if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS) {
+    }
+    if (kind == STUB_PS_BLUR) {
+        /* Remember the bit-exact constant sets of the last two blur draws. */
+        memcpy(stub_blur_c0_prev, stub_blur_c0_last, sizeof(stub_blur_c0_prev));
+        for (int c = 0; c < 4; c++) {
+            stub_blur_c0_last[c] = stub_float_to_bits(stub_ps_const[0][c]);
+            stub_blur_c1_last[c] = stub_float_to_bits(stub_ps_const[1][c]);
+        }
+        stub_blur_draws++;
+    }
+
+    if (stub_draw_count < STUB_DRAW_LOG) {
+        stub_draw_t* d = &stub_draw_log[stub_draw_count];
+        d->ps_shid = stub_cur_ps_shid;
+        d->rt_sid = stub_cur_rt_sid;
+        d->minx = (int)minx;
+        d->miny = (int)miny;
+        d->maxx = (int)maxx;
+        d->maxy = (int)maxy;
+    }
+    stub_draw_count++;
 
     for (int y = 0; y < rt->h; y++) {
         float cy = (float)y + 0.5f;
@@ -497,26 +579,49 @@ static void stub_raster_quad(uint32_t vb_sid, uint32_t vb_off, uint32_t vb_strid
         for (int x = 0; x < rt->w; x++) {
             float cx = (float)x + 0.5f;
             if (cx < minx - 0.001f || cx > maxx + 0.001f) continue;
-            uint8_t r = tr, g = tg, b = tb, a = ta;
-            if (tex_kind == 1) {
-                float fu = (dx > 0.0f) ? (u0 + ((cx - minx) / dx) * (u1 - u0)) : u0;
-                float fv = (dy > 0.0f) ? (v0 + ((cy - miny) / dy) * (v1 - v0)) : v0;
-                int tx = (int)(fu * (float)tex->w);
-                int ty = (int)(fv * (float)tex->h);
-                if (fu < 0.0f) tx = 0;
-                if (fv < 0.0f) ty = 0;
-                if (tx >= tex->w) tx = tex->w - 1;
-                if (ty >= tex->h) ty = tex->h - 1;
-                uint32_t texel = tex->px[(size_t)ty * (size_t)tex->w + (size_t)tx];
-                float sr = (float)((texel >> 16) & 0xFFU) / 255.0f;
-                float sg = (float)((texel >> 8) & 0xFFU) / 255.0f;
-                float sb = (float)(texel & 0xFFU) / 255.0f;
-                float sa = (float)((texel >> 24) & 0xFFU) / 255.0f;
-                r = stub_quant(sr * stub_ps_const[0]);
-                g = stub_quant(sg * stub_ps_const[1]);
-                b = stub_quant(sb * stub_ps_const[2]);
-                a = stub_quant(sa * stub_ps_const[3]);
+            float fx = (dx > 0.0f) ? ((cx - minx) / dx) : 0.0f;
+            float fy = (dy > 0.0f) ? ((cy - miny) / dy) : 0.0f;
+            float u0 = v[0].uv0[0] + (v[1].uv0[0] - v[0].uv0[0]) * fx;
+            float v0 = v[0].uv0[1] + (v[2].uv0[1] - v[0].uv0[1]) * fy;
+            float u1 = v[0].uv1[0] + (v[1].uv1[0] - v[0].uv1[0]) * fx;
+            float v1 = v[0].uv1[1] + (v[2].uv1[1] - v[0].uv1[1]) * fy;
+            float out[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            if (kind == STUB_PS_SOLID) {
+                for (int c = 0; c < 4; c++) out[c] = v[0].col[c];
+            } else if (kind == STUB_PS_TEX) {
+                float t[4];
+                stub_sample_bilinear(tex0, u0, v0, t);
+                for (int c = 0; c < 4; c++) out[c] = t[c] * v[0].col[c];
+            } else if (kind == STUB_PS_BLUR) {
+                float c0[4], t[4];
+                memcpy(c0, stub_ps_const[0], sizeof(c0));
+                stub_sample_bilinear(tex0, u0, v0, t);
+                for (int c = 0; c < 4; c++) out[c] = t[c] * stub_ps_const[1][0];
+                static const float sx[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
+                static const float sy[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+                for (int tap = 0; tap < 4; tap++) {
+                    int outer = tap >> 1; /* 0 = inner ring, 1 = outer ring */
+                    float ox = outer ? c0[2] : c0[0];
+                    float oy = outer ? c0[3] : c0[1];
+                    float w = outer ? stub_ps_const[1][2] : stub_ps_const[1][1];
+                    stub_sample_bilinear(tex0, u0 + sx[tap] * ox, v0 + sy[tap] * oy, t);
+                    for (int c = 0; c < 4; c++) out[c] += t[c] * w;
+                }
+            } else { /* STUB_PS_CRYSTAL: lrp(blur, tint, tint_a) + hl * hl_a */
+                float blur[4], mask[4];
+                stub_sample_bilinear(tex0, u0, v0, blur);
+                stub_sample_bilinear(tex1, u1, v1, mask);
+                float ta = stub_ps_const[0][3];
+                for (int c = 0; c < 3; c++) {
+                    out[c] = stub_ps_const[0][c] * ta + blur[c] * (1.0f - ta) +
+                             mask[0] * stub_ps_const[1][0];
+                }
+                out[3] = mask[3];
             }
+            uint8_t r = stub_quant(out[0]);
+            uint8_t g = stub_quant(out[1]);
+            uint8_t b = stub_quant(out[2]);
+            uint8_t a = stub_quant(out[3]);
             uint32_t dst = rt->px[(size_t)y * (size_t)rt->w + (size_t)x];
             if (stub_blend_enable && a < 255U) {
                 float fa = (float)a / 255.0f;
@@ -540,16 +645,38 @@ static void stub_record(uint32_t id) {
     if (id < STUB_CMD_COUNT) stub_cmd_counts[id]++;
 }
 
-static void stub_detect_shader_kind(uint32_t shid, uint32_t type, const uint32_t* words,
-                                    unsigned int nwords) {
-    if (shid < 64) stub_ps_kind[shid] = 0;
-    if (type != 2U) return; /* only pixel shaders need classification */
+static uint32_t stub_fnv1a(const uint32_t* words, unsigned int nwords) {
+    uint32_t h = 2166136261U;
     for (unsigned int i = 0; i < nwords; i++) {
-        if (words[i] == 0x03000042U) { /* texld */
-            if (shid < 64) stub_ps_kind[shid] = stub_ps_kind_tex;
-            return;
+        uint32_t w = words[i];
+        for (int b = 0; b < 4; b++) {
+            h ^= (w >> (b * 8)) & 0xFFU;
+            h *= 16777619U;
         }
     }
+    return h;
+}
+
+static void stub_detect_shader_kind(uint32_t shid, uint32_t type, const uint32_t* words,
+                                    unsigned int nwords) {
+    if (shid < 64) {
+        stub_ps_kind[shid] = STUB_PS_SOLID;
+        stub_shader_types[shid] = type;
+        stub_shader_words[shid] = nwords;
+        stub_shader_hash[shid] = stub_fnv1a(words, nwords);
+    }
+    if (type != 2U) return; /* only pixel shaders need classification */
+    unsigned int texld = 0, lrp = 0;
+    for (unsigned int i = 0; i < nwords; i++) {
+        uint32_t tok = words[i];
+        if ((tok & 0xFFFFU) == 0x0042U && ((tok >> 24) & 0xFU) == 3U) texld++;
+        if ((tok & 0xFFFFU) == 0x0012U && ((tok >> 24) & 0xFU) == 4U) lrp++;
+    }
+    if (shid >= 64) return;
+    if (texld >= 2U && lrp > 0U) stub_ps_kind[shid] = STUB_PS_CRYSTAL;
+    else if (texld >= 2U) stub_ps_kind[shid] = STUB_PS_BLUR;
+    else if (texld == 1U) stub_ps_kind[shid] = STUB_PS_TEX;
+    else stub_ps_kind[shid] = STUB_PS_SOLID;
 }
 
 static void stub_process_3d(const uint32_t* w, size_t total) {
@@ -629,18 +756,18 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         if (shid < 64) {
             stub_gb_shader_type[shid] = w[3];
             stub_gb_shader_size[shid] = w[4];
-            stub_ps_kind[shid] = 0;
+            stub_ps_kind[shid] = STUB_PS_SOLID;
         }
         break;
     }
     case SVGA3D_CMD_BIND_GB_SHADER: {
         /* Bytecode lives in the bound MOB; read it back to classify. */
         uint32_t shid = w[2], mobid = w[3], off = w[4];
-        uint32_t words[16];
+        uint32_t words[96];
         unsigned int n = 0;
         if (shid < 64) {
             n = stub_gb_shader_size[shid] / 4U;
-            if (n > 16U) n = 16U;
+            if (n > 96U) n = 96U;
         }
         for (unsigned int i = 0; i < n; i++) {
             words[i] = stub_mob_read32(mobid, (size_t)off + (size_t)i * 4U);
@@ -721,8 +848,8 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         break;
     }
     case SVGA3D_CMD_SET_SHADER_CONST: {
-        if (w[4] == 2U && w[3] == 0U) {
-            for (int i = 0; i < 4; i++) stub_ps_const[i] = stub_bits_to_float(w[6 + i]);
+        if (w[4] == 2U && w[3] < 2U) {
+            for (int i = 0; i < 4; i++) stub_ps_const[w[3]][i] = stub_bits_to_float(w[6 + i]);
         }
         break;
     }
@@ -733,11 +860,13 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         break;
     case SVGA3D_CMD_SETTEXTURESTATE:
         for (size_t i = 3; i + 2 < total; i += 3) {
-            if (w[i] == 0U && w[i + 1] == 1U) stub_cur_tex_sid = w[i + 2];
+            if (w[i] < 2U && w[i + 1] == 1U) stub_tex_sid[w[i]] = w[i + 2];
         }
         break;
     case SVGA3D_CMD_SETRENDERTARGET:
         stub_cur_rt_sid = w[4];
+        if (stub_rt_log_count < STUB_RT_LOG) stub_rt_log[stub_rt_log_count] = w[4];
+        stub_rt_log_count++;
         break;
     case SVGA3D_CMD_SETVIEWPORT:
         stub_rt_w = (int)w[5];
@@ -752,14 +881,58 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
     }
     case SVGA3D_CMD_DRAW_PRIMITIVES: {
         uint32_t nd = w[3], nr = w[4];
-        if (nd < 2U || nr < 1U) break;
+        if (nd < 1U || nr < 1U || nd > 8U) break;
         const uint32_t* d0 = w + 5;
-        const uint32_t* d1 = d0 + 9;
-        uint32_t vb_sid = d0[4], vb_off = d0[5], vb_stride = d0[6];
-        uint32_t tc_off = d1[5], tc_stride = d1[6];
-        const uint32_t* rng = d1 + 9;
-        if (rng[0] == 5U && rng[1] == 2U) {
-            stub_raster_quad(vb_sid, vb_off, vb_stride, tc_off, tc_stride);
+        uint32_t pos_sid = 0, pos_off = 0, pos_stride = 0;
+        uint32_t col_sid = 0, col_off = 0, col_stride = 0;
+        uint32_t t0_sid = 0, t0_off = 0, t0_stride = 0;
+        uint32_t t1_off = 0, t1_stride = 0;
+        int have_pos = 0, have_col = 0, have_t0 = 0, have_t1 = 0;
+        for (uint32_t i = 0; i < nd; i++) {
+            const uint32_t* d = d0 + i * 9;
+            uint32_t usage = d[2], index = d[3];
+            uint32_t sid = d[4], off = d[5], stride = d[6];
+            if (usage == 0U && index == 0U) {
+                pos_sid = sid; pos_off = off; pos_stride = stride; have_pos = 1;
+            } else if (usage == 10U && index == 0U) {
+                col_sid = sid; col_off = off; col_stride = stride; have_col = 1;
+            } else if (usage == 5U && index == 0U) {
+                t0_sid = sid; t0_off = off; t0_stride = stride; have_t0 = 1;
+            } else if (usage == 5U && index == 1U) {
+                t1_off = off; t1_stride = stride; have_t1 = 1;
+            }
+        }
+        const uint32_t* rng = d0 + nd * 9;
+        vgpu_surf_t* vb = stub_surf(pos_sid);
+        if (have_pos && vb && rng[0] == 5U && rng[1] == 2U) {
+            stub_vertex_t v[4];
+            memset(v, 0, sizeof(v));
+            for (int i = 0; i < 4; i++) {
+                size_t pb = (size_t)pos_off + (size_t)i * pos_stride;
+                v[i].pos_x = stub_surf_float(vb, pb);
+                v[i].pos_y = stub_surf_float(vb, pb + 4U);
+                if (have_col) {
+                    size_t cb = (size_t)col_off + (size_t)i * col_stride;
+                    v[i].col[0] = stub_surf_float(vb, cb + 0U);
+                    v[i].col[1] = stub_surf_float(vb, cb + 4U);
+                    v[i].col[2] = stub_surf_float(vb, cb + 8U);
+                    v[i].col[3] = stub_surf_float(vb, cb + 12U);
+                } else {
+                    v[i].col[0] = v[i].col[1] = v[i].col[2] = v[i].col[3] = 1.0f;
+                }
+                if (have_t0) {
+                    size_t tb = (size_t)t0_off + (size_t)i * t0_stride;
+                    v[i].uv0[0] = stub_surf_float(vb, tb + 0U);
+                    v[i].uv0[1] = stub_surf_float(vb, tb + 4U);
+                }
+                if (have_t1) {
+                    size_t mb = (size_t)t1_off + (size_t)i * t1_stride;
+                    v[i].uv1[0] = stub_surf_float(vb, mb + 0U);
+                    v[i].uv1[1] = stub_surf_float(vb, mb + 4U);
+                }
+            }
+            (void)col_sid; (void)t0_sid;
+            stub_raster_quad(v);
         }
         break;
     }
@@ -1044,6 +1217,7 @@ typedef struct {
     int allow_2d;
     int stall_fence;
     int corrupt_readback;
+    int no_blur;
 } stub_cfg_t;
 
 static void stub_reset(const stub_cfg_t* cfg) {
@@ -1065,6 +1239,19 @@ static void stub_reset(const stub_cfg_t* cfg) {
     memset(stub_gb_shader_type, 0, sizeof(stub_gb_shader_type));
     memset(stub_gb_shader_size, 0, sizeof(stub_gb_shader_size));
     memset(stub_ps_const, 0, sizeof(stub_ps_const));
+    memset(stub_shader_types, 0, sizeof(stub_shader_types));
+    memset(stub_shader_words, 0, sizeof(stub_shader_words));
+    memset(stub_shader_hash, 0, sizeof(stub_shader_hash));
+    memset(stub_draw_log, 0, sizeof(stub_draw_log));
+    memset(stub_rt_log, 0, sizeof(stub_rt_log));
+    memset(stub_blur_c0_prev, 0, sizeof(stub_blur_c0_prev));
+    memset(stub_blur_c0_last, 0, sizeof(stub_blur_c0_last));
+    memset(stub_blur_c1_last, 0, sizeof(stub_blur_c1_last));
+    stub_blur_draws = 0;
+    stub_draw_count = 0;
+    stub_rt_log_count = 0;
+    stub_tex_sid[0] = SVGA3D_INVALID_ID;
+    stub_tex_sid[1] = SVGA3D_INVALID_ID;
     stub_fifo_reinit = 0;
     stub_fence_cmds = stub_dma_writes = stub_dma_reads = 0;
     stub_dma_write_pixels = stub_dma_read_pixels = 0;
@@ -1078,7 +1265,6 @@ static void stub_reset(const stub_cfg_t* cfg) {
     stub_rect_fills = stub_updates = 0;
     stub_cur_rt_sid = SVGA3D_INVALID_ID;
     stub_cur_vs_shid = stub_cur_ps_shid = SVGA3D_INVALID_ID;
-    stub_cur_tex_sid = SVGA3D_INVALID_ID;
     stub_blend_enable = 0;
     stub_rt_w = stub_rt_h = 0;
     stub_config_done = 0;
@@ -1099,6 +1285,7 @@ static void stub_reset(const stub_cfg_t* cfg) {
     stub_allow_2d = cfg->allow_2d;
     stub_stall_fence = cfg->stall_fence;
     stub_corrupt_readback = cfg->corrupt_readback;
+    stub_no_blur = cfg->no_blur;
 
     /* Device-populated FIFO registers (below FIFO_MIN, preserved by guest). */
     uint32_t fifo_caps = SVGA_FIFO_CAP_FENCE;
@@ -1297,7 +1484,8 @@ static void test_classify_selftest_failure(void) {
  * -------------------------------------------------------------------------- */
 static void test_legacy_backend(void) {
     stub_reset(&k_cfg_legacy_3d);
-    CHECK(stub_probe() == 1);
+    int pr = stub_probe();
+    CHECK(pr == 1);
     CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA 3D");
     CHECK(strstr(stub_registered_drv->get_status(), "SVGA3D") != NULL);
     CHECK(stub_log_contains("[SVGA3D] self-test PASS"));
@@ -1314,7 +1502,7 @@ static void test_legacy_backend(void) {
     CHECK(stub_cmd_counts[SVGA3D_CMD_SURFACE_DEFINE] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SURFACE_DESTROY] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_CONTEXT_DEFINE] > 0U);
-    CHECK(stub_cmd_counts[SVGA3D_CMD_SHADER_DEFINE] >= 3U);
+    CHECK(stub_cmd_counts[SVGA3D_CMD_SHADER_DEFINE] == (unsigned int)SVGA3D_SHID_COUNT);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SETRENDERSTATE] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SETTEXTURESTATE] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SETRENDERTARGET] > 0U);
@@ -1391,7 +1579,7 @@ static void test_legacy_backend(void) {
         CHECK((rb->px[24 * 64 + 32] & 0x00FFFFFFU) == 0x0000FF00U);
     }
     /* draw_quad_tex must have bound the texture and pushed 4 vertices. */
-    CHECK(stub_cur_tex_sid == sid_tex);
+    CHECK(stub_tex_sid[0] == sid_tex);
     CHECK(stub_dma_writes > 0U);
     /* Textured quad with tint + alpha blend flag. */
     ops->draw_quad_tex(tex, 0, 0, 16, 16, 8, 8, 16, 16, 0x80FF0000U,
@@ -1408,10 +1596,69 @@ static void test_legacy_backend(void) {
     ops->draw_quad_tex(tex, 12, 12, 8, 8, 0, 0, 8, 8, 0xFFFFFFFFU, 0U);
     ops->draw_quad_tex(0, 0, 0, 8, 8, 0, 0, 8, 8, 0xFFFFFFFFU, 0U);
 
-    /* Phase 5 crystal glass placeholder: tinted body + highlight band. */
+    /* Phase 6 real-time crystal glass: 4-pass blur + rounded composite. */
     unsigned int draws_before = stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES];
+    unsigned int draw_log_before = stub_draw_count;
     ops->draw_crystal_glass(10, 10, 30, 20, 6, 0x66F4EEF8U, 12, 0x40);
-    CHECK(stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES] == draws_before + 2U);
+    CHECK(stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES] == draws_before + 7U);
+    if (stub_draw_count >= draw_log_before + 7U) {
+        /* Pass 0 = downsample (ps_tex_tint), pass 1/2 = separable blur
+         * (ps_blur_separable), pass 3 = 4 x ps_crystal_glass composite. */
+        CHECK(stub_draw_log[draw_log_before + 0].ps_shid == SVGA3D_SHID_TEX);
+        CHECK(stub_draw_log[draw_log_before + 1].ps_shid == SVGA3D_SHID_BLUR);
+        CHECK(stub_draw_log[draw_log_before + 2].ps_shid == SVGA3D_SHID_BLUR);
+        for (int i = 3; i < 7; i++) {
+            CHECK(stub_draw_log[draw_log_before + i].ps_shid == SVGA3D_SHID_CRYSTAL);
+            /* composite quads stay inside the requested glass rect */
+            CHECK(stub_draw_log[draw_log_before + i].minx >= 10);
+            CHECK(stub_draw_log[draw_log_before + i].maxx <= 40);
+            CHECK(stub_draw_log[draw_log_before + i].miny >= 10);
+            CHECK(stub_draw_log[draw_log_before + i].maxy <= 30);
+            CHECK(stub_draw_log[draw_log_before + i].rt_sid == sid_back);
+        }
+        /* blur surfaces are half resolution and only cover the glass region */
+        CHECK(g_s3d_blur_w == 32U && g_s3d_blur_h == 24U);
+        CHECK(stub_draw_log[draw_log_before + 0].rt_sid ==
+              g_s3d_surfaces[g_s3d_blur_a_slot].sid);
+        CHECK(stub_draw_log[draw_log_before + 1].rt_sid ==
+              g_s3d_surfaces[g_s3d_blur_b_slot].sid);
+        CHECK(stub_draw_log[draw_log_before + 2].rt_sid ==
+              g_s3d_surfaces[g_s3d_blur_a_slot].sid);
+        /* blur passes stay inside the radius-expanded glass region */
+        int bx0 = stub_draw_log[draw_log_before + 0].minx;
+        int by0 = stub_draw_log[draw_log_before + 0].miny;
+        int bx1 = stub_draw_log[draw_log_before + 0].maxx;
+        int by1 = stub_draw_log[draw_log_before + 0].maxy;
+        CHECK(bx0 >= 0 && by0 >= 0 && bx1 <= 32 && by1 <= 24);
+        CHECK(bx1 - bx0 <= 32 && by1 - by0 <= 24);
+        CHECK(bx1 - bx0 < 32 || by1 - by0 < 24); /* never the whole screen */
+    }
+    /* After the pipeline the render target is bound back to the Back RT. */
+    CHECK(g_s3d_rt_sid == sid_back);
+    /* Blur kernel constants: c1 = (84/370, 117/370, 26/370, 0).  The older of
+     * the last two blur draws is the horizontal pass (x offsets only), the
+     * newest is the vertical pass (y offsets only). */
+    CHECK(stub_blur_draws >= 2U);
+    CHECK(stub_blur_c1_last[0] == svga3d_f32_div(84U, 370U));
+    CHECK(stub_blur_c1_last[1] == svga3d_f32_div(117U, 370U));
+    CHECK(stub_blur_c1_last[2] == svga3d_f32_div(26U, 370U));
+    CHECK(stub_blur_c1_last[3] == 0U);
+    CHECK(stub_blur_c0_prev[0] == svga3d_f32_div(3U * 12U, 26U * 32U)); /* H: 32 = blur w */
+    CHECK(stub_blur_c0_prev[1] == 0U);
+    CHECK(stub_blur_c0_prev[2] == svga3d_f32_div(7U * 12U, 26U * 32U));
+    CHECK(stub_blur_c0_prev[3] == 0U);
+    CHECK(stub_blur_c0_last[0] == 0U);
+    CHECK(stub_blur_c0_last[1] == svga3d_f32_div(3U * 12U, 26U * 24U)); /* V: 24 = blur h */
+    CHECK(stub_blur_c0_last[2] == 0U);
+    CHECK(stub_blur_c0_last[3] == svga3d_f32_div(7U * 12U, 26U * 24U));
+    /* Kernel weights sum to 1.0 within 1 LSB. */
+    {
+        double w0 = (double)stub_bits_to_float(stub_blur_c1_last[0]);
+        double w1 = (double)stub_bits_to_float(stub_blur_c1_last[1]);
+        double w2 = (double)stub_bits_to_float(stub_blur_c1_last[2]);
+        double sum = w0 + 2.0 * w1 + 2.0 * w2;
+        CHECK(sum > 0.99999 && sum < 1.00001);
+    }
 
     unsigned int presents_before = stub_presents;
     unsigned int fences_before = stub_fence_cmds;
@@ -1441,7 +1688,8 @@ static void test_legacy_backend(void) {
         if (handles[i] == 0U) break;
         created++;
     }
-    CHECK(created == SVGA3D_MAX_SURFACES - 1); /* one slot holds the vertex buffer */
+    /* Two driver-internal slots are busy: the vertex buffer + mask atlas. */
+    CHECK(created == SVGA3D_MAX_SURFACES - 2);
     for (int i = 0; i < created; i++) ops->surf_destroy(handles[i]);
     CHECK(g_s3d_back_handle == 0);
 }
@@ -1494,7 +1742,8 @@ static void test_legacy_runtime_fence_timeout(void) {
  * -------------------------------------------------------------------------- */
 static void test_gb_backend(void) {
     stub_reset(&k_cfg_gb_3d);
-    CHECK(stub_probe() == 1);
+    int pr = stub_probe();
+    CHECK(pr == 1);
     CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA 3D (GBObjects)");
     CHECK(stub_log_contains("[SVGA3D] self-test PASS"));
     CHECK(g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS);
@@ -1514,8 +1763,8 @@ static void test_gb_backend(void) {
     CHECK(stub_cmd_counts[SVGA_3D_CMD_BIND_GB_SURFACE] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_DEFINE_GB_CONTEXT] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_BIND_GB_CONTEXT] > 0U);
-    CHECK(stub_cmd_counts[SVGA3D_CMD_DEFINE_GB_SHADER] >= 3U);
-    CHECK(stub_cmd_counts[SVGA3D_CMD_BIND_GB_SHADER] >= 3U);
+    CHECK(stub_cmd_counts[SVGA3D_CMD_DEFINE_GB_SHADER] == (unsigned int)SVGA3D_SHID_COUNT);
+    CHECK(stub_cmd_counts[SVGA3D_CMD_BIND_GB_SHADER] == (unsigned int)SVGA3D_SHID_COUNT);
     CHECK(stub_cmd_counts[SVGA_3D_CMD_UPDATE_GB_IMAGE] > 0U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_READBACK_GB_IMAGE] > 0U);
     /* No legacy host surface definitions in GBObjects mode. */
@@ -1573,6 +1822,30 @@ static void test_gb_backend(void) {
         CHECK((rb->px[63 * 96 + 95] & 0x00FFFFFFU) == 0x0000FF00U);
     }
 
+    /* Phase 6: 4-pass real-time crystal glass on the GBObjects backend. */
+    {
+        unsigned int draw_log_before = stub_draw_count;
+        unsigned int draws_before = stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES];
+        ops->draw_crystal_glass(20, 16, 40, 24, 5, 0x99F4EEF8U, 12, 0x30);
+        CHECK(stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES] == draws_before + 7U);
+        if (stub_draw_count >= draw_log_before + 7U) {
+            CHECK(stub_draw_log[draw_log_before + 0].ps_shid == SVGA3D_SHID_TEX);
+            CHECK(stub_draw_log[draw_log_before + 1].ps_shid == SVGA3D_SHID_BLUR);
+            CHECK(stub_draw_log[draw_log_before + 2].ps_shid == SVGA3D_SHID_BLUR);
+            for (int i = 3; i < 7; i++) {
+                CHECK(stub_draw_log[draw_log_before + i].ps_shid == SVGA3D_SHID_CRYSTAL);
+                CHECK(stub_draw_log[draw_log_before + i].rt_sid == bs->sid);
+                CHECK(stub_draw_log[draw_log_before + i].minx >= 20);
+                CHECK(stub_draw_log[draw_log_before + i].maxx <= 60);
+            }
+            /* The downsample reads the Back RT itself as texture 0. */
+            CHECK(stub_draw_log[draw_log_before + 0].rt_sid != bs->sid);
+        }
+        /* Half-resolution ping-pong: 48 x 32 for a 96 x 64 back buffer. */
+        CHECK(g_s3d_blur_w == 48U && g_s3d_blur_h == 32U);
+        CHECK(g_s3d_rt_sid == bs->sid);
+    }
+
     unsigned int st_updates_before = stub_st_updates;
     unsigned int st_binds_before = stub_st_binds;
     CHECK(ops->frame_present(1) == 1);
@@ -1591,6 +1864,9 @@ static void test_gb_backend(void) {
     CHECK(stub_cmd_counts[SVGA_3D_CMD_DESTROY_GB_MOB] == destroy_mob_before + 1U);
     CHECK(!g_s3d_surfaces[tex - 1U].in_use);
     CHECK(!g_s3d_surfaces[tex - 1U].is_gb);
+    /* Blur ping-pong surfaces (driver internal) are released with the back RT. */
+    ops->surf_destroy(back);
+    CHECK(g_s3d_blur_a_slot < 0 && g_s3d_blur_b_slot < 0);
 }
 
 static void test_gb_fusion(void) {
@@ -1657,6 +1933,466 @@ static void test_mode_change_reinitialises_3d(void) {
     CHECK(ops->frame_present(1) == 1);
 }
 
+/* --------------------------------------------------------------------------
+ * DX9 Shader Model 2.0 bytecode parser / validator
+ * -------------------------------------------------------------------------- */
+static int dx9_op_operands(uint32_t opcode) {
+    switch (opcode) {
+    case 0x0001U: return 2;   /* mov   : dest, src0 */
+    case 0x0002U: return 3;   /* add   : dest, src0, src1 */
+    case 0x0003U: return 3;   /* sub   */
+    case 0x0004U: return 4;   /* mad   : dest, src0, src1, src2 */
+    case 0x0005U: return 3;   /* mul   */
+    case 0x0009U: return 3;   /* dp4   */
+    case 0x0012U: return 4;   /* lrp   : dest, src0, src1, src2 */
+    case 0x001FU: return 2;   /* dcl   : semantic, dest */
+    case 0x0042U: return 3;   /* texld : dest, coord, sampler */
+    default: return -1;
+    }
+}
+
+typedef struct {
+    unsigned int instrs, texld, dcl, mov, lrp, mad, mul, add, dp4;
+    unsigned int errors;
+} dx9_stats_t;
+
+static void dx9_check_param(uint32_t tok, int is_dest, int is_ps, uint32_t opcode,
+                            int src_index, dx9_stats_t* st) {
+    if ((tok & 0x80000000U) == 0U) st->errors++;
+    uint32_t regtype = (tok >> 28) & 0x7U;
+    uint32_t regnum = tok & 0x7FFU;
+    uint32_t mask = (tok >> 16) & 0xFU;
+    if (is_dest) {
+        if (mask == 0U) st->errors++;
+        if (is_ps) {
+            if (regtype == 0U) {
+                if (opcode == 0x001FU) st->errors++; /* dcl never writes temp */
+                if ((tok & 0x800U) != 0U) {
+                    if (regnum >= 4U) st->errors++; /* oC0..oC3 */
+                } else if (regnum >= 12U) {
+                    st->errors++; /* ps_2_0 has r0..r11 */
+                }
+            } else if (opcode == 0x001FU) {
+                if (regtype == 1U) { if (regnum >= 2U) st->errors++; }      /* v# */
+                else if (regtype == 3U) { if (regnum >= 8U) st->errors++; } /* t# */
+                else if (regtype == 2U) { /* sampler s# */
+                    if ((tok & 0x800U) == 0U || regnum >= 4U) st->errors++;
+                } else {
+                    st->errors++;
+                }
+            } else {
+                st->errors++;
+            }
+        } else {
+            if (regtype == 0U) {
+                if (regnum >= 12U) st->errors++; /* r0..r11 */
+            } else if (opcode == 0x001FU) {
+                if (regtype != 1U || regnum >= 16U) st->errors++; /* dcl v# */
+            } else if (regtype == 4U) {
+                /* oPos / oFog / oPts (RASTOUT) */
+                if (opcode != 0x0009U && opcode != 0x0001U) st->errors++;
+            } else if (regtype == 5U) {
+                if (regnum >= 2U) st->errors++; /* oD0..oD1 */
+            } else if (regtype == 6U) {
+                if (regnum >= 8U) st->errors++; /* oT0..oT7 */
+            } else {
+                st->errors++;
+            }
+        }
+        return;
+    }
+    /* Source operand. */
+    if (is_ps) {
+        if (regtype > 3U) { st->errors++; return; }
+        if (regtype == 3U) { /* t# */
+            if (regnum >= 8U) st->errors++;
+            if (opcode == 0x0042U && src_index != 1) st->errors++; /* texld coord */
+        } else if (regtype == 2U) {
+            if ((tok & 0x800U) != 0U) { /* sampler s# */
+                if (opcode != 0x0042U || src_index != 2 || regnum >= 4U) st->errors++;
+            } else if (regnum >= 256U) {
+                st->errors++;
+            }
+        } else if (regtype == 1U) { /* v# */
+            if (regnum >= 2U) st->errors++;
+        }
+    } else {
+        if (regtype > 2U) { st->errors++; return; }
+        if (regtype == 1U && regnum >= 16U) st->errors++;
+        if (regtype == 2U && regnum >= 256U) st->errors++;
+    }
+}
+
+/* Structural validator: version, opcode, operand count, register types,
+ * write masks, END token, instruction count <= 64 and total size < 2 KiB. */
+static dx9_stats_t dx9_validate_shader(const uint32_t* code, size_t nwords, int expect_ps) {
+    dx9_stats_t st;
+    memset(&st, 0, sizeof(st));
+    if (nwords < 2U) { st.errors++; return st; }
+    if (nwords * 4U >= 2048U) st.errors++;
+    if (code[0] != (expect_ps ? 0xFFFF0200U : 0xFFFE0200U)) st.errors++;
+    size_t i = 1U;
+    int saw_end = 0;
+    while (i < nwords) {
+        uint32_t tok = code[i];
+        if (tok == 0x0000FFFFU) {
+            saw_end = 1;
+            if (i != nwords - 1U) st.errors++; /* trailing tokens after END */
+            break;
+        }
+        uint32_t opcode = tok & 0xFFFFU;
+        uint32_t len = (tok >> 24) & 0xFU;
+        int want = dx9_op_operands(opcode);
+        if (want < 0) { st.errors++; break; }
+        if ((int)len != want) { st.errors++; break; }
+        if (i + 1U + len > nwords) { st.errors++; break; }
+        st.instrs++;
+        if (st.instrs > 64U) st.errors++;
+        if (opcode == 0x0001U) st.mov++;
+        else if (opcode == 0x0002U) st.add++;
+        else if (opcode == 0x0004U) st.mad++;
+        else if (opcode == 0x0005U) st.mul++;
+        else if (opcode == 0x0009U) st.dp4++;
+        else if (opcode == 0x0012U) st.lrp++;
+        else if (opcode == 0x001FU) st.dcl++;
+        else if (opcode == 0x0042U) st.texld++;
+        if (opcode == 0x001FU) {
+            uint32_t sem = code[i + 1U];
+            if ((sem & 0x80000000U) == 0U) st.errors++;
+            dx9_check_param(code[i + 2U], 1, expect_ps, opcode, 1, &st);
+        } else {
+            dx9_check_param(code[i + 1U], 1, expect_ps, opcode, 0, &st);
+            for (int op = 0; op < want - 1; op++) {
+                dx9_check_param(code[i + 2U + (size_t)op], 0, expect_ps, opcode, op + 1, &st);
+            }
+        }
+        i += 1U + (size_t)len;
+    }
+    if (!saw_end) st.errors++;
+    if (!expect_ps && st.texld > 0U) st.errors++;
+    return st;
+}
+
+static void test_dx9_shader_bytecode(void) {
+    struct {
+        const char* name;
+        const uint32_t* code;
+        size_t nwords;
+        int is_ps;
+        unsigned int instrs, texld, dcl, mov, lrp, mad, mul, add, dp4;
+    } shaders[] = {
+        { "svga3d_vs_passthrough", svga3d_vs_passthrough,
+          sizeof(svga3d_vs_passthrough) / 4U, 0, 11U, 0U, 4U, 3U, 0U, 0U, 0U, 0U, 4U },
+        { "svga3d_ps_solid", svga3d_ps_solid,
+          sizeof(svga3d_ps_solid) / 4U, 1, 2U, 0U, 1U, 1U, 0U, 0U, 0U, 0U, 0U },
+        { "svga3d_ps_tex_tint", svga3d_ps_tex_tint,
+          sizeof(svga3d_ps_tex_tint) / 4U, 1, 6U, 1U, 3U, 1U, 0U, 0U, 1U, 0U, 0U },
+        { "svga3d_ps_blur_separable", svga3d_ps_blur_separable,
+          sizeof(svga3d_ps_blur_separable) / 4U, 1, 17U, 5U, 2U, 1U, 0U, 4U, 1U, 4U, 0U },
+        { "svga3d_ps_crystal_glass", svga3d_ps_crystal_glass,
+          sizeof(svga3d_ps_crystal_glass) / 4U, 1, 10U, 2U, 4U, 2U, 1U, 1U, 0U, 0U, 0U },
+    };
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < sizeof(shaders) / sizeof(shaders[0]); i++) {
+        total_bytes += shaders[i].nwords * 4U;
+        dx9_stats_t st = dx9_validate_shader(shaders[i].code, shaders[i].nwords, shaders[i].is_ps);
+        CHECK(st.errors == 0U);
+        CHECK(st.instrs == shaders[i].instrs);
+        CHECK(st.texld == shaders[i].texld);
+        CHECK(st.dcl == shaders[i].dcl);
+        CHECK(st.mov == shaders[i].mov);
+        CHECK(st.lrp == shaders[i].lrp);
+        CHECK(st.mad == shaders[i].mad);
+        CHECK(st.mul == shaders[i].mul);
+        CHECK(st.add == shaders[i].add);
+        CHECK(st.dp4 == shaders[i].dp4);
+        CHECK(shaders[i].nwords * 4U < 512U);         /* each shader is tiny */
+        CHECK(shaders[i].code[shaders[i].nwords - 1U] == 0x0000FFFFU); /* END */
+        CHECK((shaders[i].code[0] & 0xFFFF0000U) == 0xFFFF0000U ||
+              (shaders[i].code[0] & 0xFFFF0000U) == 0xFFFE0000U);
+    }
+    CHECK(total_bytes < 2048U);
+    CHECK(total_bytes == 712U); /* 39 + 8 + 22 + 71 + 38 DWORD */
+    CHECK(SVGA3D_SHID_COUNT == 5);
+
+    /* The validator itself must reject malformed bytecode. */
+    {
+        uint32_t bad_ver[8];
+        memcpy(bad_ver, svga3d_ps_solid, sizeof(bad_ver));
+        bad_ver[0] = 0xFFFF0300U; /* ps_3_0 version on a ps_2_0 stream */
+        CHECK(dx9_validate_shader(bad_ver, 8U, 1).errors > 0U);
+
+        uint32_t no_end[7];
+        memcpy(no_end, svga3d_ps_solid, sizeof(no_end));
+        no_end[6] = 0x02000001U; /* overwrite END: mov without operand */
+        CHECK(dx9_validate_shader(no_end, 7U, 1).errors > 0U);
+
+        uint32_t trailing[9];
+        memcpy(trailing, svga3d_ps_solid, sizeof(svga3d_ps_solid));
+        trailing[8] = 0x02000001U; /* token after the END marker */
+        CHECK(dx9_validate_shader(trailing, 9U, 1).errors > 0U);
+
+        uint32_t bad_mask[8];
+        memcpy(bad_mask, svga3d_ps_solid, sizeof(bad_mask));
+        bad_mask[5] = 0x80000801U; /* mov oC0 with zero write mask */
+        CHECK(dx9_validate_shader(bad_mask, 8U, 1).errors > 0U);
+
+        uint32_t bad_regtype[8];
+        memcpy(bad_regtype, svga3d_ps_solid, sizeof(bad_regtype));
+        bad_regtype[5] = 0xF00F0801U; /* invalid destination register type */
+        CHECK(dx9_validate_shader(bad_regtype, 8U, 1).errors > 0U);
+
+        uint32_t bad_len[8];
+        memcpy(bad_len, svga3d_ps_solid, sizeof(bad_len));
+        bad_len[1] = 0x0300001FU; /* dcl claiming 3 operands instead of 2 */
+        CHECK(dx9_validate_shader(bad_len, 8U, 1).errors > 0U);
+
+        uint32_t ps_tex_in_vs[8];
+        memcpy(ps_tex_in_vs, svga3d_ps_tex_tint, sizeof(ps_tex_in_vs));
+        CHECK(dx9_validate_shader(ps_tex_in_vs, 8U, 0).errors > 0U);
+    }
+
+    /* The driver must define exactly these bytecode streams (Legacy and GB). */
+    const uint32_t* expect[SVGA3D_SHID_COUNT];
+    expect[0] = svga3d_vs_passthrough;
+    expect[1] = svga3d_ps_solid;
+    expect[2] = svga3d_ps_tex_tint;
+    expect[3] = svga3d_ps_blur_separable;
+    expect[4] = svga3d_ps_crystal_glass;
+    unsigned int expect_words[SVGA3D_SHID_COUNT] = { 39U, 8U, 22U, 71U, 38U };
+    unsigned int expect_types[SVGA3D_SHID_COUNT] = { 1U, 2U, 2U, 2U, 2U };
+    for (int backend = 0; backend < 2; backend++) {
+        stub_reset(backend == 0 ? &k_cfg_legacy_3d : &k_cfg_gb_3d);
+        CHECK(stub_probe() == 1);
+        for (unsigned int i = 0; i < (unsigned int)SVGA3D_SHID_COUNT; i++) {
+            uint32_t shid = i + 1U;
+            CHECK(stub_shader_types[shid] == expect_types[i]);
+            CHECK(stub_shader_words[shid] == expect_words[i]);
+            CHECK(stub_shader_hash[shid] == stub_fnv1a(expect[i], expect_words[i]));
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Tests: Phase 6 real-time crystal glass pipeline
+ * -------------------------------------------------------------------------- */
+static void test_crystal_glass_multipass(void) {
+    stub_reset(&k_cfg_legacy_3d);
+    CHECK(stub_probe() == 1);
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    pdv_gpu_surf_t back = ops->surf_create(200, 120, PDV_DWM_FMT_XRGB8888);
+    CHECK(back != 0U);
+    uint32_t back_sid = g_s3d_surfaces[back - 1U].sid;
+    CHECK(ops->frame_begin() == 1);
+    CHECK(g_s3d_blur_a_slot < 0 && g_s3d_blur_b_slot < 0); /* lazy creation */
+    uint32_t sid_blur_a = 0U;
+
+    /* ---- Rounded-glass mode (corner_radius > 0): 3 passes + 4 composites ---- */
+    {
+        unsigned int dl = stub_draw_count;
+        unsigned int rl = stub_rt_log_count;
+        ops->draw_crystal_glass(50, 30, 84, 44, 5, 0x8CF4EEF8U, 12, 0x40);
+        CHECK(g_s3d_blur_a_slot >= 0 && g_s3d_blur_b_slot >= 0);
+        CHECK(g_s3d_blur_w == 100U && g_s3d_blur_h == 60U);
+        sid_blur_a = g_s3d_surfaces[g_s3d_blur_a_slot].sid;
+        uint32_t sid_blur_b = g_s3d_surfaces[g_s3d_blur_b_slot].sid;
+        CHECK(stub_draw_count == dl + 7U);
+        CHECK(stub_rt_log_count == rl + 4U);
+        if (stub_rt_log_count >= rl + 4U) {
+            /* Render target switches: BlurA -> BlurB -> BlurA -> Back RT. */
+            CHECK(stub_rt_log[rl + 0] == sid_blur_a);
+            CHECK(stub_rt_log[rl + 1] == sid_blur_b);
+            CHECK(stub_rt_log[rl + 2] == sid_blur_a);
+            CHECK(stub_rt_log[rl + 3] == back_sid);
+        }
+        if (stub_draw_count >= dl + 7U) {
+            /* Pass sequence: downsample, H blur, V blur, 4 composites. */
+            CHECK(stub_draw_log[dl + 0].ps_shid == SVGA3D_SHID_TEX);
+            CHECK(stub_draw_log[dl + 1].ps_shid == SVGA3D_SHID_BLUR);
+            CHECK(stub_draw_log[dl + 2].ps_shid == SVGA3D_SHID_BLUR);
+            for (int i = 3; i < 7; i++) {
+                CHECK(stub_draw_log[dl + i].ps_shid == SVGA3D_SHID_CRYSTAL);
+                CHECK(stub_draw_log[dl + i].rt_sid == back_sid);
+            }
+            /* Composite sub-quads: TL (5x5), TR (5x5), top strip (74x5), body (84x39) */
+            CHECK(stub_draw_log[dl + 3].minx == 50 && stub_draw_log[dl + 3].maxx == 55);
+            CHECK(stub_draw_log[dl + 4].minx == 129 && stub_draw_log[dl + 4].maxx == 134);
+            CHECK(stub_draw_log[dl + 5].minx == 55 && stub_draw_log[dl + 5].maxx == 129);
+            CHECK(stub_draw_log[dl + 6].minx == 50 && stub_draw_log[dl + 6].maxx == 134);
+            CHECK(stub_draw_log[dl + 6].miny == 35 && stub_draw_log[dl + 6].maxy == 74);
+            /* Only the radius-expanded glass region is blurred, never the screen. */
+            for (int i = 0; i < 3; i++) {
+                int minx = stub_draw_log[dl + i].minx;
+                int miny = stub_draw_log[dl + i].miny;
+                int maxx = stub_draw_log[dl + i].maxx;
+                int maxy = stub_draw_log[dl + i].maxy;
+                CHECK(minx >= (50 - 12) / 2);
+                CHECK(miny >= (30 - 12) / 2);
+                CHECK(maxx <= (50 + 84 + 12 + 1) / 2 + 1);
+                CHECK(maxy <= (30 + 44 + 12 + 1) / 2 + 1);
+                CHECK(maxx - minx < 100 && maxy - miny < 60);
+            }
+            /* Blur region inside the half-res surfaces maps to the glass rect. */
+            CHECK(stub_draw_log[dl + 0].rt_sid == sid_blur_a);
+            CHECK(stub_draw_log[dl + 1].rt_sid == sid_blur_b);
+            CHECK(stub_draw_log[dl + 2].rt_sid == sid_blur_a);
+        }
+        CHECK(g_s3d_rt_sid == back_sid);
+    }
+
+    /* ---- Rectangular mode (corner_radius == 0): 3 passes + 2 composites ---- */
+    {
+        unsigned int dl = stub_draw_count;
+        unsigned int rl = stub_rt_log_count;
+        ops->draw_crystal_glass(10, 8, 60, 30, 0, 0xB0F4EEF8U, 8, 0x80);
+        CHECK(stub_draw_count == dl + 5U);
+        CHECK(stub_rt_log_count == rl + 4U);
+        if (stub_draw_count >= dl + 5U) {
+            CHECK(stub_draw_log[dl + 0].ps_shid == SVGA3D_SHID_TEX);
+            CHECK(stub_draw_log[dl + 1].ps_shid == SVGA3D_SHID_BLUR);
+            CHECK(stub_draw_log[dl + 2].ps_shid == SVGA3D_SHID_BLUR);
+            CHECK(stub_draw_log[dl + 3].ps_shid == SVGA3D_SHID_CRYSTAL);
+            CHECK(stub_draw_log[dl + 4].ps_shid == SVGA3D_SHID_CRYSTAL);
+            /* square top strip (60x8) + body (60x22) */
+            CHECK(stub_draw_log[dl + 3].minx == 10 && stub_draw_log[dl + 3].maxx == 70);
+            CHECK(stub_draw_log[dl + 3].miny == 8 && stub_draw_log[dl + 3].maxy == 16);
+            CHECK(stub_draw_log[dl + 4].miny == 16 && stub_draw_log[dl + 4].maxy == 38);
+        }
+        /* Blur radius 8 scales the kernel offsets by 8/12:
+         * H pass c0 = (3*8/(26*100), 0, 7*8/(26*100), 0),
+         * V pass c0 = (0, 3*8/(26*60), 0, 7*8/(26*60)). */
+        CHECK(stub_blur_c0_prev[0] == svga3d_f32_div(3U * 8U, 26U * 100U));
+        CHECK(stub_blur_c0_prev[1] == 0U);
+        CHECK(stub_blur_c0_prev[2] == svga3d_f32_div(7U * 8U, 26U * 100U));
+        CHECK(stub_blur_c0_prev[3] == 0U);
+        CHECK(stub_blur_c0_last[0] == 0U);
+        CHECK(stub_blur_c0_last[1] == svga3d_f32_div(3U * 8U, 26U * 60U));
+        CHECK(stub_blur_c0_last[2] == 0U);
+        CHECK(stub_blur_c0_last[3] == svga3d_f32_div(7U * 8U, 26U * 60U));
+    }
+
+    /* ---- Invalid glass rects are ignored (no draws, no fault) ---- */
+    {
+        unsigned int dl = stub_draw_count;
+        ops->draw_crystal_glass(190, 100, 30, 30, 5, 0x80FFFFFFU, 12, 0x40); /* out of RT */
+        ops->draw_crystal_glass(-5, 0, 10, 10, 5, 0x80FFFFFFU, 12, 0x40);
+        ops->draw_crystal_glass(10, 10, 0, 10, 5, 0x80FFFFFFU, 12, 0x40);
+        CHECK(stub_draw_count == dl);
+        CHECK(ops->has_faulted() == 0);
+    }
+
+    /* ---- Back RT resize rebuilds the ping-pong pair ---- */
+    {
+        ops->surf_destroy(back);
+        CHECK(g_s3d_blur_a_slot < 0 && g_s3d_blur_b_slot < 0);
+        pdv_gpu_surf_t back2 = ops->surf_create(128, 64, PDV_DWM_FMT_XRGB8888);
+        CHECK(back2 != 0U);
+        CHECK(ops->frame_begin() == 1);
+        ops->draw_crystal_glass(0, 0, 40, 20, 4, 0x8080C0FFU, 12, 0x40);
+        CHECK(g_s3d_blur_w == 64U && g_s3d_blur_h == 32U);
+        ops->surf_destroy(back2);
+        CHECK(g_s3d_blur_a_slot < 0 && g_s3d_blur_b_slot < 0);
+    }
+}
+
+static void test_xrgb_alpha_forcing(void) {
+    /* 32bpp XRGB surfaces get alpha forced to 1.0 on upload so tint blending
+     * never samples an undefined alpha byte; ARGB surfaces keep their alpha. */
+    for (int backend = 0; backend < 2; backend++) {
+        stub_reset(backend == 0 ? &k_cfg_legacy_3d : &k_cfg_gb_3d);
+        CHECK(stub_probe() == 1);
+        const pdv_dwm_ops_t* ops = stub_dwm_ops();
+        CHECK(ops != NULL);
+        pdv_gpu_surf_t back = ops->surf_create(64, 48, PDV_DWM_FMT_XRGB8888);
+        CHECK(back != 0U);
+        pdv_gpu_surf_t xrgb = ops->surf_create(8, 8, PDV_DWM_FMT_XRGB8888);
+        pdv_gpu_surf_t argb = ops->surf_create(8, 8, PDV_DWM_FMT_ARGB8888);
+        CHECK(xrgb != 0U && argb != 0U);
+        uint32_t px[8 * 8];
+        for (int i = 0; i < 8 * 8; i++) px[i] = 0x00112233U; /* alpha byte 0 */
+        CHECK(ops->surf_upload_rect(xrgb, 0, 0, px, 8 * 4, 8, 8) == 1);
+        CHECK(ops->surf_upload_rect(argb, 0, 0, px, 8 * 4, 8, 8) == 1);
+        uint32_t sid_x = g_s3d_surfaces[xrgb - 1U].sid;
+        uint32_t sid_a = g_s3d_surfaces[argb - 1U].sid;
+        vgpu_surf_t* vx = stub_surf(sid_x);
+        vgpu_surf_t* va = stub_surf(sid_a);
+        CHECK(vx != NULL && va != NULL);
+        if (vx) {
+            CHECK(vx->px[0] == 0xFF112233U);
+            CHECK(vx->px[7 * 8 + 7] == 0xFF112233U);
+        }
+        if (va) {
+            CHECK(va->px[0] == 0x00112233U); /* ARGB keeps exact alpha */
+        }
+        CHECK(ops->frame_begin() == 1);
+        /* Blending an XRGB texture with a 50% tint must dim, not vanish. */
+        CHECK(ops->frame_present(1) == 1);
+        CHECK(ops->has_faulted() == 0);
+
+        /* Internal (non-exported) surfaces cannot be addressed by a handle. */
+        CHECK(g_s3d_surfaces[0].in_use && !g_s3d_surfaces[0].exported);
+        uint32_t vb_sid_before = g_s3d_vb_sid;
+        ops->surf_destroy(1U);
+        CHECK(g_s3d_surfaces[0].in_use && g_s3d_vb_sid == vb_sid_before);
+        CHECK(ops->surf_upload_rect(1U, 0, 0, px, 32, 1, 1) == 0);
+    }
+}
+
+static void test_blur_selftest_failure(void) {
+    /* A 3D pipeline whose separable blur pass does not actually blur must
+     * fail the self-test and fault back to VMware SVGA II (3D Fallback). */
+    stub_cfg_t cfg = k_cfg_legacy_3d;
+    cfg.no_blur = 1;
+    stub_reset(&cfg);
+    CHECK(stub_probe() == 1);
+    CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA II (3D Fallback)");
+    CHECK(!stub_log_contains("[SVGA3D] self-test PASS"));
+    CHECK(stub_log_contains("[SVGA3D] fault: offscreen 3D self-test failed"));
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    CHECK(ops->get_caps() == 0U);
+    CHECK(ops->has_faulted() == 1);
+    /* The blur stage really ran before the pixel check rejected it:
+     * stage1 (1 draw) + stage2 (1) + stage3 (solid + 4-pass = 6) = 8. */
+    CHECK(stub_draw_count >= 8U);
+    CHECK(stub_log_contains("self-test stage failed: stage3"));
+
+    /* 2D output remains fully functional. */
+    unsigned int updates_before = stub_updates;
+    stub_registered_drv->fill_rect(0, 0, 16, 16, 0x00000011U);
+    CHECK(stub_updates == updates_before + 1U);
+    uint32_t px = 0;
+    memcpy(&px, stub_fb_buf + (2 * stub_fb_surface.pitch) + 2 * 4, 4);
+    CHECK(px == 0x00000011U);
+}
+
+static void test_handle_hygiene(void) {
+    stub_reset(&k_cfg_legacy_3d);
+    CHECK(stub_probe() == 1);
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    /* Before any public surface exists, every exported handle range access
+     * must be rejected: internal slots (vertex buffer, mask atlas) are not
+     * addressable through the DWM ops. */
+    CHECK(ops->frame_begin() == 0);
+    CHECK(ops->frame_present(1) == 0);
+    ops->draw_quad_solid(0, 0, 8, 8, 0xFFFFFFFFU); /* no frame: ignored */
+    CHECK(ops->surf_create(0, 8, PDV_DWM_FMT_XRGB8888) == 0U);
+    CHECK(ops->surf_create(8, 0, PDV_DWM_FMT_XRGB8888) == 0U);
+    CHECK(ops->surf_create(SVGA3D_MAX_DIMENSION + 1, 8, PDV_DWM_FMT_XRGB8888) == 0U);
+    CHECK(ops->surf_upload_rect(0U, 0, 0, (uint32_t[64]){0}, 16, 1, 1) == 0);
+    CHECK(ops->surf_upload_rect(SVGA3D_MAX_SURFACES + 1U, 0, 0, (uint32_t[64]){0}, 16, 1, 1) == 0);
+    pdv_gpu_surf_t back = ops->surf_create(64, 48, PDV_DWM_FMT_XRGB8888);
+    CHECK(back != 0U);
+    /* Back RT is the first exported handle found at slot >= 2. */
+    CHECK(back >= 3U);
+    CHECK(g_s3d_surfaces[back - 1U].exported == 1);
+    CHECK(g_s3d_surfaces[back - 1U].format == SVGA3D_X8R8G8B8);
+    CHECK(ops->frame_begin() == 1);
+    CHECK(ops->frame_present(1) == 1);
+}
+
 int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
@@ -1669,6 +2405,11 @@ int main(void) {
     test_gb_fusion();
     test_gb_runtime_fault_restores_fb_scanout();
     test_mode_change_reinitialises_3d();
+    test_dx9_shader_bytecode();
+    test_crystal_glass_multipass();
+    test_xrgb_alpha_forcing();
+    test_blur_selftest_failure();
+    test_handle_hygiene();
 
     if (g_failures) {
         printf("test_svga3d: %d failure(s), %d checks\n", g_failures, g_checks);

@@ -18,6 +18,7 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
 #include "wm_theme.h"
 #include "wm_theme_assets.h"
 #include "compositor_cpu.h"
+#include "compositor_gpu.h"
 #include "wm_theme_neko.h"
 #include "image_dec.h"
 #include "log.h"
@@ -66,6 +67,12 @@ static int need_mr = 0;
 // Opened message for visual confirmation when an app is opened
 static char opened_msg[48] = "";
 static int opened_msg_timer = 0; // ticks
+
+/* Phase 6: non-blocking top system notification banner for GPU hot-degrade. */
+static char g_gpu_banner[96] = "";
+static int g_gpu_banner_timer = 0;
+/* Pending client-content update collected while the GPU compositor is active. */
+static volatile int g_gpu_client_dirty = 0;
 
 static void show_opened(const char* name)
 {
@@ -2296,6 +2303,7 @@ void wm_on_resolution_change(int w, int h) {
     volume_popup_open = 0;
     volume_drag_active = 0;
     wallpaper_invalidate_blur_cache();
+    wm_gpu_compositor_on_mode_change(w, h, screen_bpp);
     wm_theme_negotiate(screen_bpp, wm_theme_safe_flag());
     wm_theme_assets_init();
     wm_bump_geom_generation();
@@ -2456,6 +2464,7 @@ static void wm_load_default_wallpaper_if_needed(void) {
 }
 
 void wm_init(void){
+    wm_gpu_compositor_init();
     wm_theme_init();
     wm_theme_assets_init();
     wm_theme_negotiate(screen_bpp, wm_theme_safe_flag());
@@ -2698,33 +2707,529 @@ static void wm_fill_desktop_color(unsigned char* v) {
     }
 }
 
+/* =========================================================================
+ * Phase 6: Tier 2 Neko Crystal GPU compositor integration
+ * ========================================================================= */
+
+static uint32_t wm_gpu_hash_u32(uint32_t h, uint32_t v) {
+    h ^= v;
+    h *= 16777619u;
+    return h ? h : 2166136261u;
+}
+
+static uint32_t wm_gpu_hash_str(uint32_t h, const char* s) {
+    if (!s) return wm_gpu_hash_u32(h, 0x9E3779B9u);
+    while (*s) {
+        h = wm_gpu_hash_u32(h, (uint8_t)*s++);
+    }
+    return h;
+}
+
+/* Render wallpaper or solid desktop colour into the backbuffer (shared by
+ * the CPU Tier 1 path and the GPU surface upload path). */
+static void wm_render_desktop_background(unsigned char* v) {
+    if (wallpaper_is_active()) {
+        wallpaper_render(v, screen_w, screen_h, screen_bpp, screen_pitch);
+        if (g_theme.glass) {
+            if (!wm_gpu_compositor_is_active()) {
+                (void)wallpaper_ensure_blur_cache(screen_w, screen_h, screen_bpp);
+            }
+        } else {
+            wallpaper_invalidate_blur_cache();
+        }
+    } else {
+        wallpaper_invalidate_blur_cache();
+        wm_fill_desktop_color(v);
+    }
+}
+
+static void wm_render_desktop_icons(unsigned char* v) {
+    if (ui_install_mode_requested() || !desktop_shell_is_active()) return;
+    int num_icons = desktop_count();
+    for (int i = 0; i < num_icons; i++) {
+        desktop_item_t* item = desktop_get(i);
+        if (!item) continue;
+        unsigned char fallback_bg = desktop_fallback_icon(item);
+        icon(v, item->x, item->y, i, fallback_bg,
+             item->display_name, last_click_icon == i,
+             item->kind == DESKTOP_ITEM_SHORTCUT);
+    }
+}
+
+/* Upload wallpaper/solid and desktop icon layers only when their signature
+ * changes (theme revision, wallpaper/colour, desktop items/selection). */
+static uint32_t g_gpu_bg_sig_last = 0;
+static uint32_t g_gpu_icons_sig_last = 0;
+static uint32_t g_gpu_rev_last = 0;
+static int g_gpu_bg_valid = 0;
+static int g_gpu_icons_valid = 0;
+
+static int wm_gpu_prepare_desktop(unsigned char* v) {
+    if (!wm_gpu_compositor_is_active()) return 0;
+
+    uint32_t rev = wm_theme_get_revision();
+    if (rev != g_gpu_rev_last) {
+        g_gpu_rev_last = rev;
+        g_gpu_bg_valid = 0;
+        g_gpu_icons_valid = 0;
+    }
+    uint32_t bg_sig = 2166136261u;
+    bg_sig = wm_gpu_hash_u32(bg_sig, (uint32_t)screen_w);
+    bg_sig = wm_gpu_hash_u32(bg_sig, (uint32_t)screen_h);
+    bg_sig = wm_gpu_hash_u32(bg_sig, (uint32_t)screen_bpp);
+    bg_sig = wm_gpu_hash_u32(bg_sig, (uint32_t)wallpaper_is_active());
+    bg_sig = wm_gpu_hash_u32(bg_sig, (uint32_t)wallpaper_get_mode());
+    bg_sig = wm_gpu_hash_u32(bg_sig, g_desktop_color);
+    bg_sig = wm_gpu_hash_u32(bg_sig, rev);
+    bg_sig = wm_gpu_hash_u32(bg_sig, wm_theme_get_pref_tier());
+    if (!g_gpu_bg_valid || bg_sig != g_gpu_bg_sig_last) {
+        wm_render_desktop_background(v);
+        if (!wm_gpu_compositor_upload_background(v, screen_w, screen_h,
+                                                 screen_pitch)) {
+            return 0;
+        }
+        g_gpu_bg_sig_last = bg_sig;
+        g_gpu_bg_valid = 1;
+        g_gpu_icons_valid = 0;
+    }
+    if (!ui_install_mode_requested() && desktop_shell_is_active()) {
+        uint32_t isig = 2166136261u;
+        isig = wm_gpu_hash_u32(isig, (uint32_t)screen_w);
+        isig = wm_gpu_hash_u32(isig, (uint32_t)screen_h);
+        isig = wm_gpu_hash_u32(isig, rev);
+        isig = wm_gpu_hash_u32(isig, (uint32_t)desktop_count());
+        isig = wm_gpu_hash_u32(isig, (uint32_t)(last_click_icon + 1));
+        int n = desktop_count();
+        for (int i = 0; i < n; i++) {
+            desktop_item_t* item = desktop_get(i);
+            if (!item) continue;
+            isig = wm_gpu_hash_u32(isig, (uint32_t)item->x);
+            isig = wm_gpu_hash_u32(isig, (uint32_t)item->y);
+            isig = wm_gpu_hash_u32(isig, (uint32_t)item->kind);
+            isig = wm_gpu_hash_str(isig, item->display_name);
+        }
+        if (!g_gpu_icons_valid || isig != g_gpu_icons_sig_last) {
+            wm_render_desktop_background(v);
+            wm_render_desktop_icons(v);
+            if (!wm_gpu_compositor_upload_icons(v, screen_w, screen_h,
+                                                screen_pitch)) {
+                return 0;
+            }
+            g_gpu_icons_sig_last = isig;
+            g_gpu_icons_valid = 1;
+        }
+    }
+    return 1;
+}
+
+/* Modal / legacy overlays that the GPU pipeline intentionally leaves to the
+ * CPU Tier 1 renderer for this frame (no tier change, no GPU surfaces lost). */
+static int wm_gpu_cpu_overlay_required(void) {
+    if (power_confirm || crash_dialog_active || r0_confirm_active ||
+        uninit_dialog_active) return 1;
+    if (desktop_rename_active || alt_tab_active || ime_has_composition()) return 1;
+    if (volume_popup_open || volume_drag_active) return 1;
+    if (desktop_menu_mode) return 1;
+    return 0;
+}
+
+/* Non-blocking top system banner raised on GPU hot-degrade (implemented in
+ * this file for wm/compositor_gpu.c). */
+void wm_notify_gpu_degrade(const char* reason) {
+    (void)reason;
+    const char* msg = WM_TR("GPU 3D 加速异常，已切换至 Neko Basic",
+                            "GPU 3D fault: switched to Neko Basic");
+    int i = 0;
+    while (msg[i] && i < (int)sizeof(g_gpu_banner) - 1) {
+        g_gpu_banner[i] = msg[i];
+        i++;
+    }
+    g_gpu_banner[i] = '\0';
+    g_gpu_banner_timer = 180;
+    redraw = 1;
+    need_mr = 1;
+}
+
+static void wm_draw_gpu_banner(unsigned char* v) {
+    if (!v || g_gpu_banner_timer <= 0 || !g_gpu_banner[0]) return;
+    int fp = wm_menu_font_px();
+    uint32_t flags = wm_ttf_flags(FONT_FLAG_NONE);
+    int tw = font_measure_text_ttf(g_gpu_banner, fp, flags);
+    if (tw <= 0) tw = (int)strlen(g_gpu_banner) * 8;
+    int bw = tw + 24;
+    if (bw > screen_w - 16) bw = screen_w - 16;
+    if (bw < 120) bw = 120;
+    int bx = (screen_w - bw) / 2;
+    int by = g_theme.menubar_h + 8;
+    if (by + 28 > screen_h) by = screen_h - 30;
+    cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by, bw, 26, 0xD8202028u);
+    cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by, bw, 1, 0x80FFFFFFu);
+    font_draw_text_ttf(v, bx + 12, by + 6, g_gpu_banner, 0x00FFFFFFu, fp,
+                       flags | FONT_FLAG_GLOW);
+}
+
+static void wm_gpu_scene_add_popup(wm_gpu_scene_t* sc, int x, int y, int w, int h,
+                                   int item_x, int item_y, int item_h) {
+    if (!sc || sc->popup_count >= WM_GPU_MAX_POPUPS) return;
+    wm_gpu_popup_t* pop = &sc->popups[sc->popup_count++];
+    memset(pop, 0, sizeof(*pop));
+    pop->x = x; pop->y = y; pop->w = w; pop->h = h;
+    pop->item_x = item_x; pop->item_y = item_y; pop->item_h = item_h;
+    pop->opacity = g_theme.glass_opacity < 80 ? 80 : g_theme.glass_opacity;
+}
+
+static void wm_gpu_popup_add_item(wm_gpu_popup_t* pop, const char* label, int enabled) {
+    if (!pop || pop->item_count >= WM_GPU_MAX_POPUP_ITEMS) return;
+    int idx = pop->item_count++;
+    pop->items[idx].label = label;
+    pop->items[idx].enabled = enabled;
+    pop->items[idx].hovered = 0;
+}
+
+static void wm_gpu_fill_menubar_scene(wm_gpu_scene_t* sc) {
+    if (!sc->menubar_visible) return;
+    int mb_h = g_theme.menubar_h;
+    int text_y = wm_bar_text_y();
+    bool install_mode = ui_install_mode_requested();
+    wm_dyn_win_t* pxe_mb_win = (!install_mode) ? get_active_pxe_menubar_win() : NULL;
+
+    if (pxe_mb_win) {
+        const pxe_menu_bar_t* mb = &pxe_mb_win->menu_bar;
+        for (int m = 0; m < mb->menu_count && m < PXE_MAX_MENUS &&
+                        sc->menu_label_count < WM_GPU_MAX_MENU_LABELS; m++) {
+            int mx_pos = 0, mw = 0;
+            get_pxe_menu_span(mb, m, &mx_pos, &mw);
+            wm_gpu_menu_label_t* ml = &sc->menu_labels[sc->menu_label_count++];
+            memset(ml, 0, sizeof(*ml));
+            ml->used = 1;
+            ml->label = mb->menus[m].title;
+            ml->text_x = mx_pos + 4;
+            ml->text_y = text_y;
+            ml->enabled = 1;
+            ml->hovered = (menu_open && menu_index == m) ? 1 : 0;
+            ml->hover_x = mx_pos - 4;
+            ml->hover_y = 2;
+            ml->hover_w = mw;
+            ml->hover_h = mb_h - 4;
+        }
+    } else if (!install_mode) {
+        const char* labels[3] = {
+            WM_TR("文件", "File"),
+            WM_TR("编辑", "Edit"),
+            WM_TR("视图", "View")
+        };
+        const int txs[3] = { 30, 70, 110 };
+        for (int m = 0; m < 3; m++) {
+            wm_gpu_menu_label_t* ml = &sc->menu_labels[sc->menu_label_count++];
+            memset(ml, 0, sizeof(*ml));
+            ml->used = 1;
+            ml->label = labels[m];
+            ml->text_x = txs[m];
+            ml->text_y = text_y;
+            ml->enabled = 1;
+            ml->hovered = (menu_open && menu_index == m) ? 1 : 0;
+            ml->hover_x = txs[m] - 4;
+            ml->hover_y = 2;
+            ml->hover_w = 40;
+            ml->hover_h = mb_h - 4;
+        }
+    }
+
+    if (top_fullscreen_win()) {
+        const char* hint = WM_TR("全屏 · F11 退出", "Fullscreen · F11 exits");
+        int hw = wm_menu_text_width(hint);
+        int hx = screen_w / 2 - hw / 2;
+        if (hx < 26) hx = 26;
+        sc->hint_text = hint;
+        sc->hint_x = hx;
+        sc->hint_y = text_y;
+    }
+
+    int clock_x = wm_clock_x(NULL);
+    (void)format_clock_text(sc->clock_text, sizeof(sc->clock_text));
+    sc->clock_x = clock_x;
+    sc->clock_y = text_y;
+
+    int vx = 0, vw = 0;
+    notification_volume_span(&vx, &vw);
+    sc->tray_vol_x = vx;
+    sc->tray_vol_y = wm_tray_y0();
+    sc->tray_vol_w = vw;
+    sc->tray_vol_muted = audio_is_muted() ? 1 : 0;
+    sc->tray_vol_level = audio_get_volume();
+
+    int nx = 0, nw = 0;
+    notification_net_span(&nx, &nw);
+    net_info_t ni;
+    memset(&ni, 0, sizeof(ni));
+    net_get_info(&ni);
+    sc->tray_net_x = nx;
+    sc->tray_net_y = wm_tray_y0();
+    sc->tray_net_w = nw;
+    sc->tray_net_present = ni.present ? 1 : 0;
+    sc->tray_net_link = ni.link_up ? 1 : 0;
+
+    int ix = 0, iw = 0;
+    notification_ime_span(&ix, &iw);
+    sc->tray_ime_x = ix;
+    sc->tray_ime_y = wm_tray_y0();
+    sc->tray_ime_w = iw;
+    sc->tray_ime_active = ime_is_enabled() ? 1 : 0;
+
+    if (opened_msg[0]) {
+        int ox = screen_w / 2 - 40;
+        if (ox < 10) ox = 10;
+        sc->notice_text = opened_msg;
+        sc->notice_x = ox;
+        sc->notice_y = mb_h + 2;
+    }
+
+    /* Dropdown popup geometry/labels mirrored from draw_menubar(). */
+    if (menu_open && sc->popup_count < WM_GPU_MAX_POPUPS) {
+        int popup_y = mb_h;
+        int item_y = popup_y + 4;
+        int item_h = 18;
+        if (!install_mode && menu_index == 4) {
+            if (pxe_mb_win) {
+                int cnt = 5;
+                wm_gpu_scene_add_popup(sc, 4, popup_y, 176, cnt * item_h + 4,
+                                       10, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("系统信息", "System Information"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("任务管理器", "Task Manager"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("重新启动计算机", "Restart Computer"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("关闭计算机", "Shut Down Computer"), 1);
+            } else if (install_mode) {
+                int cnt = 2;
+                wm_gpu_scene_add_popup(sc, 4, popup_y, 176, cnt * item_h + 4,
+                                       10, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("重新启动计算机", "Restart Computer"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("关闭计算机", "Shut Down Computer"), 1);
+            } else {
+                int cnt = 5;
+                wm_gpu_scene_add_popup(sc, 4, popup_y, 176, cnt * item_h + 4,
+                                       10, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("系统信息", "System Information"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("任务管理器", "Task Manager"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("重新启动计算机", "Restart Computer"), 1);
+                wm_gpu_popup_add_item(pop, WM_TR("关闭计算机", "Shut Down Computer"), 1);
+            }
+        } else if (pxe_mb_win) {
+            const pxe_menu_bar_t* mb = &pxe_mb_win->menu_bar;
+            if (menu_index >= 0 && menu_index < mb->menu_count &&
+                menu_index < PXE_MAX_MENUS) {
+                const pxe_menu_t* pm = &mb->menus[menu_index];
+                int mx_pos = 0, mw = 0;
+                get_pxe_menu_span(mb, menu_index, &mx_pos, &mw);
+                int cnt = pm->item_count;
+                if (cnt < 1) cnt = 1;
+                if (cnt > PXE_MAX_MENU_ITEMS) cnt = PXE_MAX_MENU_ITEMS;
+                wm_gpu_scene_add_popup(sc, mx_pos - 4, popup_y, 176,
+                                       cnt * item_h + 4, mx_pos + 4, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                if (pm->item_count <= 0) {
+                    wm_gpu_popup_add_item(pop, WM_TR("(空)", "(Empty)"), 0);
+                } else {
+                    for (int it = 0; it < cnt; it++) {
+                        wm_gpu_popup_add_item(pop, pm->items[it].label,
+                                              pm->items[it].enabled ? 1 : 0);
+                    }
+                }
+            }
+        } else {
+            if (menu_index == 0) {
+                wm_gpu_scene_add_popup(sc, 30, popup_y, 110, 1 * item_h + 4,
+                                       38, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("(空)", "(Empty)"), 0);
+            } else if (menu_index == 1) {
+                wm_gpu_scene_add_popup(sc, 66, popup_y, 120, 6 * item_h + 4,
+                                       74, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("撤销", "Undo"), 0);
+                wm_gpu_popup_add_item(pop, WM_TR("剪切", "Cut"), 0);
+                wm_gpu_popup_add_item(pop, WM_TR("复制", "Copy"), 0);
+                wm_gpu_popup_add_item(pop, WM_TR("粘贴", "Paste"), 0);
+                wm_gpu_popup_add_item(pop, WM_TR("全选", "Select All"), 0);
+                wm_gpu_popup_add_item(pop, WM_TR("清除", "Clear"), 0);
+            } else if (menu_index == 2) {
+                wm_gpu_scene_add_popup(sc, 106, popup_y, 160, 1 * item_h + 4,
+                                       114, item_y, item_h);
+                wm_gpu_popup_t* pop = &sc->popups[sc->popup_count - 1];
+                wm_gpu_popup_add_item(pop, WM_TR("重新排列桌面", "Rearrange Desktop"),
+                                      desktop_is_mutable() ? 1 : 0);
+            }
+        }
+        /* Resolve hovered item index for the open popup. */
+        if (sc->popup_count > 0) {
+            wm_gpu_popup_t* pop = &sc->popups[0];
+            int cnt = pop->item_count;
+            if (g_mouse_x >= pop->x && g_mouse_x < pop->x + pop->w &&
+                g_mouse_y >= pop->item_y &&
+                g_mouse_y < pop->item_y + cnt * pop->item_h) {
+                int idx = (g_mouse_y - pop->item_y) / pop->item_h;
+                if (idx >= 0 && idx < cnt) pop->items[idx].hovered = 1;
+            }
+        }
+    }
+}
+
+static int wm_gpu_build_scene(wm_gpu_scene_t* sc, int full_redraw) {
+    if (!sc) return 0;
+    memset(sc, 0, sizeof(*sc));
+    sc->screen_w = screen_w;
+    sc->screen_h = screen_h;
+    sc->bpp = screen_bpp;
+    sc->full_redraw = full_redraw;
+    sc->title_font_px = g_theme.title_font_px;
+    sc->menu_font_px = g_theme.menu_font_px;
+    sc->title_glow = g_theme.title_glow ? 1 : 0;
+    sc->shadow_size = g_theme.shadow_size;
+    sc->corner_radius = g_theme.corner_radius;
+    sc->titlebar_h = g_theme.titlebar_h;
+    sc->border_w = g_theme.border_w;
+    sc->glass_color = g_theme.glass_color;
+    sc->glass_opacity = g_theme.glass_opacity;
+    sc->glass_highlight = g_theme.glass_highlight ? 1 : 0;
+    sc->desktop_color = g_desktop_color;
+    sc->desktop_icons_active = (!ui_install_mode_requested() &&
+                                desktop_shell_is_active()) ? 1 : 0;
+    sc->menubar_h = g_theme.menubar_h;
+    wm_dyn_win_t* fsw = top_fullscreen_win();
+    sc->menubar_visible = (desktop_shell_is_active() &&
+                           (!fsw || g_fs_menubar_reveal || menu_open)) ? 1 : 0;
+    wm_gpu_fill_menubar_scene(sc);
+
+    int active_id = top_visible_win_id();
+    int count = 0;
+    for (int zi = 0; zi < WM_Z_COUNT && count < WM_GPU_MAX_WINDOWS; zi++) {
+        int id = z_order[zi];
+        if (id < WM_DYN_BASE || id >= WM_DYN_BASE + WM_DYN_MAX) continue;
+        wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
+        if (!dw->used) continue;
+        if (dw->format != PXE_CANVAS_RGB32 && dw->format != PXE_CANVAS_RGB565) {
+            return 0; /* unsupported canvas format: CPU frame fallback */
+        }
+        wm_gpu_window_t* w = &sc->windows[count++];
+        memset(w, 0, sizeof(*w));
+        w->used = 1;
+        w->win_id = id;
+        w->title = dw->title;
+        int fs = win_is_fullscreen(dw);
+        int ww = fs ? dw->client_w : win_frame_w(dw->client_w);
+        int wh = fs ? dw->client_h :
+                 (dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h));
+        w->frame_x = dw->x;
+        w->frame_y = dw->y;
+        w->frame_w = ww;
+        w->frame_h = wh;
+        int ccx = 0, ccy = 0;
+        win_client_origin(dw, &ccx, &ccy);
+        w->client_x = ccx;
+        w->client_y = ccy;
+        w->client_w = dw->client_w;
+        w->client_h = dw->client_h;
+        w->shaded = dw->shaded ? 1 : 0;
+        w->fullscreen = fs;
+        w->active = (id == active_id) ? 1 : 0;
+        w->maximized = win_is_maximized(dw) ? 1 : 0;
+        w->can_maximize = win_can_maximize(dw) ? 1 : 0;
+        w->no_close = (dw->flags & PXE_WIN_NO_CLOSE) ? 1 : 0;
+        w->hover_btn = (g_hover_btn_win == id) ? g_hover_btn : 0;
+        w->close_pressed = (clp && (clw - 1) == id) ? 1 : 0;
+        w->min_pressed = (mip && (miw - 1) == id) ? 1 : 0;
+        w->max_pressed = (mxp && (mxw - 1) == id) ? 1 : 0;
+        w->btn_close_x = win_btn_close_x(dw->x);
+        w->btn_min_x = win_btn_min_x(dw->x, ww);
+        w->btn_max_x = win_btn_max_x(dw->x, ww);
+        w->btn_y = win_btn_draw_y(dw->y);
+        w->format = (int)dw->format;
+        w->pixels_pitch = dw->pitch;
+        w->canvas_token = wm_gpu_hash_u32(2166136261u, (uint32_t)(uintptr_t)dw->canvas_kvirt);
+        w->canvas_token = wm_gpu_hash_u32(w->canvas_token, dw->front_buf);
+        w->canvas_token = wm_gpu_hash_u32(w->canvas_token, (uint32_t)dw->slot_bytes);
+        if (dw->canvas_kvirt && !dw->shaded && dw->client_w > 0 && dw->client_h > 0) {
+            w->pixels = (const uint8_t*)dw->canvas_kvirt +
+                        (size_t)dw->front_buf * dw->slot_bytes;
+        }
+        w->title_dirty = 1;
+        /* Capture and consume pending incremental client dirty rect. */
+        uint64_t fl = wm_irq_save();
+        int had_dirty = dw->present_dirty ? 1 : 0;
+        int drx = dw->dirty_rx, dry = dw->dirty_ry;
+        int drw = dw->dirty_rw, drh = dw->dirty_rh;
+        dw->present_dirty = false;
+        dw->dirty_rx = 0;
+        dw->dirty_ry = 0;
+        dw->dirty_rw = 0;
+        dw->dirty_rh = 0;
+        wm_irq_restore(fl);
+        if (had_dirty && !dw->shaded && w->pixels &&
+            dw->client_w > 0 && dw->client_h > 0) {
+            int cw = dw->client_w;
+            int ch = dw->client_h;
+            if (drw <= 0 || drh <= 0) {
+                drx = 0; dry = 0; drw = cw; drh = ch;
+            } else {
+                if (drx < 0) { drw += drx; drx = 0; }
+                if (dry < 0) { drh += dry; dry = 0; }
+                if (drx + drw > cw) drw = cw - drx;
+                if (dry + drh > ch) drh = ch - dry;
+            }
+            if (drw > 0 && drh > 0) {
+                w->dirty_x = drx;
+                w->dirty_y = dry;
+                w->dirty_w = drw;
+                w->dirty_h = drh;
+            }
+        }
+    }
+    sc->window_count = count;
+    return 1;
+}
+
+static wm_gpu_scene_t g_gpu_scene;
+
+/* Attempt to render + present a Tier 2 GPU frame.  Returns 1 when the frame
+ * was handled by the GPU compositor; 0 to fall back to CPU Tier 1 drawing. */
+static int wm_gpu_render_frame(unsigned char* v, int full_redraw) {
+    if (!v || !wm_gpu_compositor_is_active()) return 0;
+    if (!wm_gpu_build_scene(&g_gpu_scene, full_redraw)) return 0;
+    if (!wm_gpu_prepare_desktop(v)) return 0;
+    if (!wm_gpu_compositor_render(&g_gpu_scene)) return 0;
+    return 1;
+}
+
 void wm_draw(unsigned char* v){
+    if (v && wm_gpu_compositor_is_active()) {
+        int full = redraw ? 1 : 0;
+        if (full || g_gpu_client_dirty) {
+            if (!wm_gpu_cpu_overlay_required() &&
+                wm_gpu_render_frame(v, full)) {
+                redraw = 0;
+                g_gpu_client_dirty = 0;
+                g_first_frame_drawn = 1;
+                return;
+            }
+            /* GPU unavailable/fault: force full CPU frame (same frame). */
+            redraw = 1;
+            g_gpu_client_dirty = 0;
+        } else {
+            redraw = 0;
+            g_first_frame_drawn = 1;
+            return;
+        }
+    }
     if(redraw){
         extern void mouse_invalidate(void);
         mouse_invalidate();
         g_dirty_rect_count = 0;
-        if (wallpaper_is_active()) {
-            wallpaper_render(v, screen_w, screen_h, screen_bpp, screen_pitch);
-            if (g_theme.glass) {
-                (void)wallpaper_ensure_blur_cache(screen_w, screen_h, screen_bpp);
-            } else {
-                wallpaper_invalidate_blur_cache();
-            }
-        } else {
-            wallpaper_invalidate_blur_cache();
-            wm_fill_desktop_color(v);
-        }
-        if (!ui_install_mode_requested() && desktop_shell_is_active()) {
-            int num_icons = desktop_count();
-            for (int i = 0; i < num_icons; i++) {
-                desktop_item_t* item = desktop_get(i);
-                if (!item) continue;
-                unsigned char fallback_bg = desktop_fallback_icon(item);
-                icon(v, item->x, item->y, i, fallback_bg,
-                     item->display_name, last_click_icon == i,
-                     item->kind == DESKTOP_ITEM_SHORTCUT);
-            }
-        }
+        wm_render_desktop_background(v);
+        wm_render_desktop_icons(v);
         draw_all(v);
         if (desktop_shell_is_active()) {
             wm_dyn_win_t* fsw = top_fullscreen_win();
@@ -2751,6 +3256,9 @@ void wm_draw(unsigned char* v){
         if (alt_tab_active) {
             draw_alt_tab_switcher(v);
         }
+        if (g_gpu_banner_timer > 0 && g_gpu_banner[0]) {
+            wm_draw_gpu_banner(v);
+        }
         if (ime_has_composition()) {
             int ax = 16, ay = screen_h - 62;
             if (desktop_rename_active) {
@@ -2774,6 +3282,15 @@ void wm_draw(unsigned char* v){
                 }
             }
             ime_draw_popup(v, ax, ay);
+        }
+        /* If the GPU compositor is still active (modal overlay / unsupported
+         * window format fallback), push this complete CPU frame through the
+         * GPU primary surface so the GPU scanout keeps showing the desktop. */
+        if (v && wm_gpu_compositor_is_active()) {
+            g_gpu_bg_valid = 0;
+            g_gpu_icons_valid = 0;
+            (void)wm_gpu_compositor_present_cpu_frame(v, screen_w, screen_h,
+                                                      screen_pitch);
         }
     }
     redraw=0;
@@ -3353,6 +3870,15 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 need_mr = 1;
             }
         }
+        if (g_gpu_banner_timer > 0) {
+            g_gpu_banner_timer -= dt;
+            if (g_gpu_banner_timer <= 0) {
+                g_gpu_banner_timer = 0;
+                g_gpu_banner[0] = '\0';
+                redraw = 1;
+                need_mr = 1;
+            }
+        }
     }
 
     if (g_pxe_layout_dirty) {
@@ -3450,7 +3976,11 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         g_pxe_present_dirty = 0;
         wm_irq_restore(pfl);
         if (present_pending) {
-        if (redraw || !v || power_confirm || crash_dialog_active ||
+        if (wm_gpu_compositor_is_active() && !wm_gpu_cpu_overlay_required()) {
+            /* GPU compositor consumes window dirty rects in wm_draw(); the
+             * GPU frame is recomposited incrementally in that same tick. */
+            g_gpu_client_dirty = 1;
+        } else if (redraw || !v || power_confirm || crash_dialog_active ||
             r0_confirm_active || uninit_dialog_active || menu_open ||
             volume_popup_open || icon_dragging != -1 || opened_msg[0] != 0 ||
             ime_has_composition() || alt_tab_active) {
@@ -3567,7 +4097,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     !volume_popup_open && icon_dragging == -1) {
                     if (g_theme.glass) {
                         /* Glass menubar: redraw the transparent bar in place. */
-                        if (wm_menubar_visible() && !g_net_hover && !opened_msg[0]) {
+                        if (wm_gpu_compositor_is_active()) {
+                            /* GPU scanout owns the screen; rebuild the Crystal
+                             * overlay (menubar clock/tray) via a full frame. */
+                            redraw = 1;
+                            need_mr = 1;
+                        } else if (wm_menubar_visible() && !g_net_hover && !opened_msg[0]) {
                             draw_menubar(v);
                             wm_push_dirty_rect(0, 0, screen_w, g_theme.menubar_h + 1);
                         } else {
