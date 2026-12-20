@@ -8,19 +8,23 @@
 #include <pxe/audio.h>
 #include <pxe/str.h>
 #include <pxe/mem.h>
+#include <pxe/fs.h>
+#include <pxe/theme.h>
 
 /* Top tab bar (modeled after apps/taskmgr) */
 #define CPANEL_TAB_BAR_H      26
 #define CPANEL_TAB_GENERAL    0
 #define CPANEL_TAB_NET        1
 #define CPANEL_TAB_WIFI       2
-#define CPANEL_TAB_COUNT      3
+#define CPANEL_TAB_THEME      3
+#define CPANEL_TAB_COUNT      4
 
 /* Fixed width of the legacy general/display panel inside the wider window */
 #define CPANEL_GENERAL_PANEL_W 360
 #define CPANEL_GENERAL_MIN_H   426
 #define CPANEL_NET_MIN_H       360
 #define CPANEL_WIFI_MIN_H      360
+#define CPANEL_THEME_MIN_H     500
 
 /* ------------------------------------------------------------------ */
 /* Shared small line-edit helper                                       */
@@ -97,8 +101,6 @@ typedef struct {
     int sel_bpp;
     int sel_hz;
     int res_scroll;
-    uint32_t desktop_color; /* 0x00RRGGBB solid desktop background */
-    int color_preset;       /* index into the preset palette, or -1 */
     int mouse_speed; /* 1..5 */
     int volume;      /* 0..100 */
     int res_open;
@@ -123,10 +125,6 @@ typedef struct {
     int pending_hz;
     int restart_confirm;
 
-    int wp_modal;
-    char wp_path[128];
-    int wp_len;
-
     /* Phase A4: timezone selector and SNTP configuration. */
     int tz_index;
     char ntp_servers[PXE_NTP_SERVER_MAX];
@@ -144,6 +142,7 @@ typedef struct {
     int view_h;
     int content_h;
     int want_close;
+    int want_tab;   /* >= 0: coordinator switches to that tab (e.g. Personalize) */
 } cpanel_general_t;
 
 void cpanel_general_init(cpanel_general_t* g);
@@ -280,5 +279,123 @@ void cpanel_wifi_render_modal(const cpanel_wifi_t* w, const pxe_win_surface_t* s
 int  cpanel_wifi_event(cpanel_wifi_t* w, const pxe_event_t* ev,
                        int win_w, int win_h, int content_h);
 int  cpanel_wifi_tick(cpanel_wifi_t* w);
+
+/* ------------------------------------------------------------------ */
+/* Tab 4: personalization (themes, backgrounds, glass, fonts, sound)   */
+/* ------------------------------------------------------------------ */
+#define CP_THEME_MAX_ENTRIES   PXE_THEME_SCAN_MAX
+#define CP_THEME_THUMB_W       96
+#define CP_THEME_THUMB_H       60
+#define CP_THEME_THUMB_SLOTS   12
+
+/* Theme page modal dialogs */
+#define CP_THEME_MODAL_NONE       0
+#define CP_THEME_MODAL_UNSAVED    1
+#define CP_THEME_MODAL_SAVEAS     2
+#define CP_THEME_MODAL_OVERWRITE  3
+#define CP_THEME_MODAL_CRYSTAL    4
+#define CP_THEME_MODAL_PATH       5
+#define CP_THEME_MODAL_ERROR      6
+#define CP_THEME_MODAL_DELETE     7
+#define CP_THEME_MODAL_COPY       8
+
+/* Deferred action chosen in the "unsaved theme" modal */
+#define CP_THEME_PENDING_NONE     0
+#define CP_THEME_PENDING_CLOSE    1
+#define CP_THEME_PENDING_TAB      2
+#define CP_THEME_PENDING_CARD     3
+#define CP_THEME_PENDING_DEFAULT  4
+#define CP_THEME_PENDING_ARG      5
+
+/* Path modal targets */
+#define CP_THEME_PATH_WALLPAPER   0
+#define CP_THEME_PATH_STARTUP     1
+#define CP_THEME_PATH_SHUTDOWN    2
+
+/* Local text edit buffer (CPANEL_EDIT_MAX is too small for 159-byte names) */
+#define CP_THEME_EDIT_MAX 260
+typedef struct {
+    char text[CP_THEME_EDIT_MAX];
+    int  len;
+    int  cap;
+    int  cursor;
+} cp_theme_edit_t;
+
+typedef struct {
+    int zh;
+
+    pxe_theme_entry_t* entries;   /* heap array [CP_THEME_MAX_ENTRIES] */
+    int entry_count;
+    int selected;                 /* index in entries (or unsaved slot when dirty) */
+    int base_selected;            /* entry index the edit started from, -1 = none */
+    int dirty;
+    int session_active;           /* PREVIEW_BEGIN issued */
+    int based_user;               /* 1 = based on a user theme (save allowed) */
+    int based_builtin;            /* 1 = based on a built-in theme (read-only) */
+    char base_name[PXE_THEME_NAME_BYTES + 1];
+    char base_path[PXE_THEME_PATH_MAX];
+    int readonly;                 /* system disk is read-only (LiveCD) */
+    char drive;
+    pxe_theme_desc_t desc;        /* currently edited descriptor */
+    pxe_theme_desc_t saved;       /* snapshot used for the dirty comparison */
+    pxe_basic_sysinfo_t info;
+    uint32_t pref_tier;
+    uint32_t active_tier;
+    char gpu_name[48];
+
+    /* modal state */
+    int modal;
+    int modal_pending;
+    int modal_pending_tab;
+    int modal_pending_card;
+    int modal_path_target;
+    char modal_error_title[48];
+    char modal_error_msg[192];
+    char modal_info[300];
+    char pending_copy_path[PXE_THEME_PATH_MAX];
+    char pending_copy_name[PXE_THEME_NAME_BYTES + 1];
+    char pending_arg_path[PXE_THEME_PATH_MAX];
+    cp_theme_edit_t name_edit;
+    cp_theme_edit_t path_edit;
+    char name_error[112];
+    char overwrite_name[PXE_THEME_NAME_BYTES + 1];
+
+    /* interaction state */
+    int rgb_field;                /* 0 none, 1 R, 2 G, 3 B */
+    cp_theme_edit_t rgb_edit;     /* 3-digit buffer for the focused RGB field */
+    int drag_glass;
+    int drag_volume;
+    int scroll_y;
+    int view_h;
+    int content_h;
+    int want_close;
+    int want_tab;                 /* >= 0: coordinator switches to that tab */
+
+    char notice[192];
+    int notice_kind;              /* 0 info, 1 ok, 2 error */
+    int top_banner;               /* 1 = "已应用主题" banner at the top */
+
+    /* thumbnail cache */
+    uint32_t thumb_key[CP_THEME_THUMB_SLOTS];
+    uint32_t* thumb_buf;          /* heap: SLOTS * 96 * 60 ARGB pixels */
+} cpanel_theme_t;
+
+void cpanel_theme_init(cpanel_theme_t* t, int zh);
+void cpanel_theme_on_show(cpanel_theme_t* t);
+void cpanel_theme_redraw(cpanel_theme_t* t);
+void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf);
+void cpanel_theme_render_modal(const cpanel_theme_t* t, const pxe_win_surface_t* surf);
+int  cpanel_theme_event(cpanel_theme_t* t, const pxe_event_t* ev,
+                        const pxe_win_surface_t* page_surf, const pxe_win_surface_t* win_surf);
+int  cpanel_theme_content_height(const cpanel_theme_t* t);
+int  cpanel_theme_tick(cpanel_theme_t* t);
+void cpanel_theme_close(cpanel_theme_t* t);
+void cpanel_theme_set_zh(cpanel_theme_t* t, int zh);
+/* Returns 1 when the window may close now, 0 when the unsaved modal intercepts. */
+int  cpanel_theme_request_close(cpanel_theme_t* t);
+/* Returns 1 when switching to `tab` is allowed now, 0 when intercepted. */
+int  cpanel_theme_request_tab(cpanel_theme_t* t, int target_tab);
+/* Applies a .pth file given on the command line / activation payload. */
+void cpanel_theme_apply_arg(cpanel_theme_t* t, const char* path);
 
 #endif /* CPANEL_INTERNAL_H */

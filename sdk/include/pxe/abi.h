@@ -303,6 +303,34 @@ typedef struct {
 #define PXE_THEME_SOUND_BEEPER     1u
 #define PXE_THEME_SOUND_SILENT     2u
 
+/* Phase 4 locked cross-module constants (Neko Crystal plan 5.4-5.6) */
+#define PXE_SOUND_WAV              0u
+#define PXE_SOUND_BEEPER           1u
+#define PXE_SOUND_SILENT           2u
+#define PXE_FONT_AA_BITMAP         0u
+#define PXE_FONT_AA_GRAYSCALE      1u
+#define PXE_FONT_AA_CLEARTYPE_RGB  2u
+#define PXE_FONT_AA_CLEARTYPE_BGR  3u
+#define PXE_DESKTOP_MODE_COLOR     0u
+#define PXE_DESKTOP_MODE_WALLPAPER 1u
+
+/* SYS_THEME_CTL operations (Neko Crystal plan 5.5) */
+#define PXE_THEME_PREVIEW_BEGIN    0u
+#define PXE_THEME_PREVIEW_SET      1u
+#define PXE_THEME_COMMIT           2u
+#define PXE_THEME_REVERT           3u
+#define PXE_THEME_APPLY            4u
+#define PXE_THEME_GET_CURRENT      5u
+
+/* SYS_THEME_CTL return codes */
+#define PXE_THEME_RC_OK                  0
+#define PXE_THEME_RC_CRYSTAL_UNAVAILABLE 1
+#define PXE_THEME_RC_READONLY_FALLBACK   2
+#define PXE_THEME_RC_ERR_BUSY           (-1)
+#define PXE_THEME_RC_ERR_INVALID        (-2)
+#define PXE_THEME_RC_ERR_NO_SESSION     (-3)
+#define PXE_THEME_RC_ERR_SHUTDOWN       (-4)
+
 typedef struct {
     uint16_t size;                   /* sizeof(pxe_theme_desc_t) */
     uint16_t version;                /* PXE_THEME_DESC_VERSION */

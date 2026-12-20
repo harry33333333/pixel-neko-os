@@ -11,6 +11,7 @@
 #include "wm_theme_assets.h"
 #include "compositor_cpu.h"
 #include "font.h"
+#include "utf8.h"
 #include "scheduler.h"
 
 extern int screen_w;
@@ -36,6 +37,32 @@ static uint32_t neko_text_flags(int bold, int glow) {
     if (screen_bpp >= 24) f |= FONT_FLAG_CLEARTYPE;
     else f |= FONT_FLAG_GRAYSCALE;
     return f;
+}
+
+/* Clip a UTF-8 title to max_w pixels at the given TTF size/flags. */
+static void neko_clip_title(const char* src, int max_w, int size, uint32_t flags,
+                            char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || max_w <= 0) return;
+    size_t used = 0;
+    const char* p = src;
+    while (*p) {
+        const char* prev = p;
+        uint32_t cp = utf8_decode_next(&p);
+        if (cp == 0u) break;
+        size_t adv = (size_t)(p - prev);
+        if (used + adv + 1 >= cap) break;
+        char tmp[160];
+        if (used + adv >= sizeof(tmp)) break;
+        for (size_t i = 0; i < used; i++) tmp[i] = out[i];
+        for (size_t i = 0; i < adv; i++) tmp[used + i] = prev[i];
+        tmp[used + adv] = '\0';
+        if (font_measure_text_ttf(tmp, size, flags) > max_w) break;
+        for (size_t i = 0; i < adv; i++) out[used + i] = prev[i];
+        used += adv;
+        out[used] = '\0';
+    }
 }
 
 void wm_neko_draw_shadow(unsigned char* buf, int x, int y, int w, int h) {
@@ -264,17 +291,31 @@ void wm_neko_draw_window(unsigned char* buf, const wm_neko_frame_t* f,
     if (title && title[0] && tbh > 4) {
         int size = g_theme.title_font_px > 0 ? g_theme.title_font_px : 13;
         uint32_t flags = neko_text_flags(1, g_theme.title_glow ? 1 : 0);
-        int tw = font_measure_text_ttf(title, size, flags);
-        int tx = wx + (ww - tw) / 2;
-        int ty = wy + (tbh - size) / 2;
-        if (ty < wy + 2) ty = wy + 2;
-        if (tx < wx + r) tx = wx + r;
-        if (tx + tw > wx + ww - r) {
-            if (tw > ww - 2 * r) tw = ww - 2 * r;
-            tx = wx + (ww - tw) / 2;
+        int left_lim = wx + r;
+        int right_lim = wx + ww - r;
+        if (!f->no_close) {
+            left_lim = wx + g_theme.btn_margin + g_theme.btn_size + 4;
+            right_lim = wx + ww - g_theme.btn_margin -
+                        g_theme.btn_size * 2 - g_theme.btn_gap - 4;
         }
-        uint32_t color = f->active ? 0x001A1A24u : 0x006A6A78u;
-        font_draw_text_ttf(buf, tx, ty, title, color, size, flags);
+        int max_w = right_lim - left_lim;
+        if (max_w < 16) {
+            left_lim = wx + r;
+            right_lim = wx + ww - r;
+            max_w = right_lim - left_lim;
+        }
+        char clipped[160];
+        neko_clip_title(title, max_w, size, flags, clipped, sizeof(clipped));
+        if (clipped[0] != '\0') {
+            int tw = font_measure_text_ttf(clipped, size, flags);
+            int region_w = right_lim - left_lim;
+            int tx = left_lim + (region_w - tw) / 2;
+            if (tx < left_lim) tx = left_lim;
+            int ty = wy + (tbh - size) / 2;
+            if (ty < wy + 2) ty = wy + 2;
+            uint32_t color = f->active ? 0x001A1A24u : 0x006A6A78u;
+            font_draw_text_ttf(buf, tx, ty, clipped, color, size, flags);
+        }
     }
 
     /* 5. 14px glass bead buttons (left close / right collapse + zoom). */

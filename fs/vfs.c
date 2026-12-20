@@ -119,10 +119,57 @@ static bool path_name_equals(const char* path, const char* name) {
     return *base == '\0' && *name == '\0';
 }
 
+/* True for a direct child of "<drive>:\system\themes\" whose extension is
+ * ".pth" or ".pth.tmp" (case-insensitive, no sub-directories, no "..").
+ * Only used to lift the unlink/rename protection for user theme files. */
+static bool path_is_user_theme_file(const char* relative) {
+    static const char k_dir[] = "system\\themes\\";
+    const char* p = relative;
+    if (!p || !*p) return false;
+    for (unsigned int i = 0; k_dir[i]; i++) {
+        char got = p[i];
+        if (!got) return false;
+        if (got == '/' && k_dir[i] == '\\') continue;
+        if (lower_ascii(got) != lower_ascii(k_dir[i])) return false;
+    }
+    const char* name = p + (sizeof(k_dir) - 1);
+    if (!*name) return false;
+    const char* dot = NULL;
+    for (const char* q = name; *q; q++) {
+        if (*q == '\\' || *q == '/') return false; /* direct children only */
+        if (*q == '.') dot = q;
+    }
+    /* Reject any ".." sequence (path traversal defence). */
+    for (const char* q = name; q[0] && q[1]; q++) {
+        if (q[0] == '.' && q[1] == '.') return false;
+    }
+    if (!dot || dot == name) return false;         /* need a base name */
+    static const char k_ext_pth[] = ".pth";
+    static const char k_ext_tmp[] = ".pth.tmp";
+    bool pth = true;
+    for (unsigned int i = 0; k_ext_pth[i]; i++) {
+        if (!dot[i] || lower_ascii(dot[i]) != lower_ascii(k_ext_pth[i])) {
+            pth = false;
+            break;
+        }
+    }
+    if (pth && dot[sizeof(k_ext_pth) - 1] == '\0') return true;
+    for (unsigned int i = 0; k_ext_tmp[i]; i++) {
+        if (!dot[i] || lower_ascii(dot[i]) != lower_ascii(k_ext_tmp[i])) {
+            return false;
+        }
+    }
+    return dot[sizeof(k_ext_tmp) - 1] == '\0';
+}
+
 bool vfs_path_is_protected(const char* path) {
     const char* relative = path_relative(path);
     if (!relative || !*relative) return false;
     if (log_disk_is_protected_path(path, true)) return true;
+    /* Themes under <drive>:\system\themes\ are user-editable: allow
+     * unlink/rename for direct-child *.pth and *.pth.tmp files while every
+     * other system\* path stays protected. */
+    if (path_is_user_theme_file(relative)) return false;
     if (path_has_prefix(path, "apps\\") ||
         path_has_prefix(path, "boot\\") ||
         path_has_prefix(path, "system\\") ||

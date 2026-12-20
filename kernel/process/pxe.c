@@ -44,6 +44,7 @@ extern int screen_h;
 extern int screen_bpp;
 extern int total_ram_mb;
 extern int usable_ram_mb;
+extern volatile int g_shutting_down;
 #include "image_dec.h"
 #include "wallpaper.h"
 #include "cpu.h"
@@ -695,6 +696,37 @@ int pxe_kern_sys_config(process_t* proc, int cmd, int arg0, int arg1, const char
         default:
             return -NEKO_EINVAL;
     }
+}
+
+int pxe_kern_theme_ctl(process_t* proc, uint32_t op, const pxe_theme_desc_t* desc,
+                       const char* theme_path) {
+    if (op != PXE_THEME_GET_CURRENT && proc && proc->exec_ring == 3 &&
+        !(proc->pxe_flags & PXE_FLAG_SYS_SETTINGS)) {
+        return -NEKO_EPERM;
+    }
+    if (g_shutting_down) return PXE_THEME_RC_ERR_SHUTDOWN;
+    uint32_t owner = proc ? proc->pid : 0u;
+    switch (op) {
+        case PXE_THEME_PREVIEW_BEGIN:
+            return wm_theme_session_begin(owner);
+        case PXE_THEME_PREVIEW_SET:
+            return wm_theme_session_set(owner, desc, theme_path);
+        case PXE_THEME_COMMIT:
+            return wm_theme_session_commit(owner, desc, theme_path);
+        case PXE_THEME_REVERT:
+            return wm_theme_session_revert(owner);
+        case PXE_THEME_APPLY:
+            return wm_theme_session_apply(owner, desc, theme_path);
+        default:
+            return PXE_THEME_RC_ERR_INVALID;
+    }
+}
+
+int pxe_kern_theme_get_current(pxe_theme_desc_t* out_desc, char* out_path,
+                               uint32_t out_path_cap) {
+    if (!out_desc) return -NEKO_EINVAL;
+    wm_theme_session_get_current(out_desc, out_path, out_path_cap);
+    return PXE_THEME_RC_OK;
 }
 
 int pxe_kern_clipboard_op(int is_set, char* buf, size_t max_len) {

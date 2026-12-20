@@ -12,6 +12,7 @@
 #include "port.h"
 #include "scheduler.h"
 #include "string.h"
+#include "sys_sound.h"
 #include "timer.h"
 #include "ui_cursor_shape.h"
 #include "vfs.h"
@@ -632,6 +633,12 @@ void ui_desktop_start(void) {
     } else {
         g_hw_cursor_active = false;
     }
+    /* Phase 4 system sounds: read the committed sound scheme, apply its
+     * volume and preload the shutdown WAV into the resident PCM buffer. The
+     * startup sound is only armed here and fired later by sys_sound_poll()
+     * once the first desktop frame is on screen (scheme B). */
+    sys_sound_init();
+    sys_sound_schedule_startup();
     wm_init();
     wm_draw(backbuffer);
     ui_draw_cursor(backbuffer);

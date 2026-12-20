@@ -18,6 +18,12 @@ char settings_get_system_drive(void);
 bool settings_load(void);
 bool settings_save(void);
 bool settings_storage_available(void);
+/* Phase 4 cross-module helpers */
+uint8_t settings_peek_sound_scheme(void);
+int settings_is_system_readonly(void);
+/* Theme session / built-in theme / migration support (wm-core internal). */
+void settings_theme_on_commit(const pxe_theme_desc_t* desc, const char* theme_path);
+const char* settings_get_committed_theme_path(void);
 bool settings_stage_boot_resolution(int width, int height, int bpp);
 void settings_set_mouse_speed(int speed);
 void settings_set_resolution(int w, int h, int bpp);

@@ -21,6 +21,19 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
 #include "wm_theme_neko.h"
 #include "image_dec.h"
 #include "log.h"
+#include "limine.h"
+
+#if defined(__has_include)
+#if __has_include("sys_sound.h")
+#include "sys_sound.h"
+#define WM_HAVE_SYS_SOUND_H 1
+#endif
+#endif
+#ifndef WM_HAVE_SYS_SOUND_H
+void sys_sound_on_theme_commit(const pxe_theme_desc_t* desc);
+void sys_sound_on_first_frame(void);
+void sys_sound_poll(void);
+#endif
 #include "speaker.h"
 #include "input.h"
 #include "keyboard.h"
@@ -150,6 +163,12 @@ static int g_mouse_x = -1;
 static int g_mouse_y = -1;
 static int g_hover_btn_win = -1;
 static int g_hover_btn = 0;
+static int g_first_frame_drawn = 0;
+static int g_first_frame_notified = 0;
+
+static int wm_theme_safe_flag(void) {
+    return (ui_install_mode_requested() || wm_theme_safe_mode_requested()) ? 1 : 0;
+}
 
 static inline void wm_bump_geom_generation(void) {
     g_geom_generation++;
@@ -2277,7 +2296,7 @@ void wm_on_resolution_change(int w, int h) {
     volume_popup_open = 0;
     volume_drag_active = 0;
     wallpaper_invalidate_blur_cache();
-    wm_theme_negotiate(screen_bpp, ui_install_mode_requested() ? 1 : 0);
+    wm_theme_negotiate(screen_bpp, wm_theme_safe_flag());
     wm_theme_assets_init();
     wm_bump_geom_generation();
     desktop_on_resolution_change(w, h);
@@ -2424,6 +2443,7 @@ static int wm_system_has_pse_file(void) {
  * If the file is missing, g_desktop_color (#A8A8A8) stays as the fallback. */
 static void wm_load_default_wallpaper_if_needed(void) {
     if (ui_install_mode_requested()) return;
+    if (wm_theme_boot_was_applied()) return;
     if (wallpaper_is_active()) return;
     if (wm_system_has_pse_file()) return; /* existing config: keep its state */
     const pxe_theme_desc_t* committed = settings_get_committed_theme();
@@ -2438,8 +2458,9 @@ static void wm_load_default_wallpaper_if_needed(void) {
 void wm_init(void){
     wm_theme_init();
     wm_theme_assets_init();
-    wm_theme_negotiate(screen_bpp, ui_install_mode_requested() ? 1 : 0);
+    wm_theme_negotiate(screen_bpp, wm_theme_safe_flag());
     wm_load_default_wallpaper_if_needed();
+    wm_theme_boot_commit_sound();
     cpu_compositor_reset_cache();
     wm_bump_geom_generation();
     desktop_init();
@@ -2756,6 +2777,7 @@ void wm_draw(unsigned char* v){
         }
     }
     redraw=0;
+    g_first_frame_drawn = 1;
 }
 
 
@@ -3264,6 +3286,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     static int last_processed_tick = 0;
     static int last_status_tick = -1;
     static net_info_t net_state;
+    /* First LFB push has already happened when the main loop calls us. */
+    if (g_first_frame_drawn && !g_first_frame_notified) {
+        g_first_frame_notified = 1;
+        sys_sound_on_first_frame();
+    }
+    sys_sound_poll();
     int dt = global_tick - last_processed_tick;
     if (dt < 0) dt = 0;
     g_mouse_x = mx;

@@ -1686,6 +1686,92 @@ static void submit_modal(fm_t* fm) {
     }
 }
 
+static int fm_name_is_pth(const char* name) {
+    if (!name) return 0;
+    size_t n = strlen(name);
+    return (n > 4 && strcasecmp(name + n - 4, ".pth") == 0);
+}
+
+/* Small 14x14 file-type icons drawn at the left of each list row. */
+static void fm_draw_row_icon(const pxe_win_surface_t* surf, int x, int y,
+                             const fm_entry_t* e, int drive_root) {
+    if (e->is_parent) {
+        /* Up / parent arrow */
+        pxe_fill_rect(surf, x + 2, y + 5, 10, 7, 0x0078A0D8u);
+        pxe_fill_rect(surf, x + 5, y + 3, 4, 2, 0x004878B0u);
+        pxe_fill_rect(surf, x + 6, y + 2, 2, 1, 0x004878B0u);
+        pxe_draw_rect(surf, x + 2, y + 2, 10, 10, 0x00305A8Cu);
+        return;
+    }
+    if (e->is_dir) {
+        /* Folder */
+        pxe_fill_rect(surf, x + 1, y + 2, 6, 2, 0x00D8B040u);
+        pxe_fill_rect(surf, x + 1, y + 3, 12, 9, 0x00E8C85Cu);
+        pxe_fill_rect(surf, x + 1, y + 4, 12, 1, 0x00F8E08Cu);
+        pxe_draw_rect(surf, x + 1, y + 2, 12, 10, 0x00806820u);
+        return;
+    }
+    if (drive_root) {
+        /* Disk drive */
+        pxe_fill_rect(surf, x + 1, y + 3, 12, 8, 0x00B8C0CCu);
+        pxe_fill_rect(surf, x + 1, y + 4, 12, 1, 0x00E8ECF2u);
+        pxe_fill_rect(surf, x + 3, y + 7, 5, 2, 0x00566A8Au);
+        pxe_fill_rect(surf, x + 10, y + 6, 2, 2,
+                      e->is_readonly ? 0x00D08030u : 0x0030C050u);
+        pxe_draw_rect(surf, x + 1, y + 3, 12, 8, 0x00586070u);
+        return;
+    }
+    if (fm_name_is_pth(e->name)) {
+        /* Theme (.pth) icon: mini Neko window with glass title bar */
+        pxe_fill_rect(surf, x + 1, y + 1, 12, 12, 0x00F4F2FAu);
+        pxe_fill_rect(surf, x + 2, y + 2, 10, 3, 0x00C8B8E8u);
+        pxe_fill_rect(surf, x + 2, y + 2, 10, 1, 0x00E8E0F8u);
+        pxe_fill_rect(surf, x + 3, y + 3, 2, 1, 0x00F07890u);
+        pxe_fill_rect(surf, x + 6, y + 3, 1, 1, 0x009CC8F0u);
+        pxe_fill_rect(surf, x + 8, y + 3, 1, 1, 0x009CC8F0u);
+        pxe_fill_rect(surf, x + 3, y + 6, 8, 1, 0x00909CBCu);
+        pxe_fill_rect(surf, x + 3, y + 8, 6, 1, 0x00B0B8D0u);
+        pxe_fill_rect(surf, x + 3, y + 10, 7, 1, 0x00C8D0E4u);
+        pxe_draw_rect(surf, x + 1, y + 1, 12, 12, 0x007A6AA0u);
+        return;
+    }
+    /* Generic document */
+    pxe_fill_rect(surf, x + 2, y + 1, 10, 12, 0x00FFFFFFu);
+    pxe_fill_rect(surf, x + 9, y + 1, 3, 3, 0x00C8CCD6u);
+    pxe_fill_rect(surf, x + 4, y + 5, 6, 1, 0x00787C88u);
+    pxe_fill_rect(surf, x + 4, y + 7, 6, 1, 0x00787C88u);
+    pxe_fill_rect(surf, x + 4, y + 9, 4, 1, 0x00A0A4B0u);
+    pxe_draw_rect(surf, x + 2, y + 1, 10, 12, 0x00848898u);
+}
+
+/* Spawns cpanel.pxe with the given .pth path to apply a theme (§5.7). */
+static void action_apply_theme(fm_t* fm, int idx) {
+    if (idx < 0 || idx >= fm->entry_count) return;
+    const fm_entry_t* e = &fm->entries[idx];
+    if (e->is_dir || e->is_parent) return;
+    if (!fm_name_is_pth(e->name)) {
+        show_msg(fm, FM_TR(fm, "不是主题文件", "Not a theme file"),
+                 FM_TR(fm, "只有 .pth 主题文件可以应用。",
+                       "Only .pth theme files can be applied."), 1);
+        return;
+    }
+    char full[256];
+    join_path(full, sizeof(full), fm->current_path, e->name);
+    char app_path[128];
+    if (resolve_app_path("cpanel.pxe", app_path, sizeof(app_path)) != 0) {
+        show_msg(fm, FM_TR(fm, "缺少应用程序", "Missing Application"),
+                 FM_TR(fm, "找不到控制面板程序 (CPANEL.PXE)。",
+                       "Control Panel (CPANEL.PXE) was not found."), 1);
+        return;
+    }
+    const char* argv[2] = { app_path, full };
+    if (pxe_spawn(app_path, 2, argv) < 0) {
+        show_msg(fm, FM_TR(fm, "应用失败", "Apply Failed"),
+                 FM_TR(fm, "无法启动控制面板来应用主题。",
+                       "Could not start Control Panel to apply the theme."), 1);
+    }
+}
+
 static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
     pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
 
@@ -1750,6 +1836,9 @@ static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
         }
         uint32_t fg = sel ? PXE_COL_WHITE : (e->is_dir ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
 
+        int drive_root = (fm->current_path[0] == '\0');
+        fm_draw_row_icon(surf, list_x + 4, ry + 2, e, drive_root);
+
         char dname[136], dclip[136];
         if (e->is_dir) {
             if (e->is_parent && strlen(fm->current_path) <= 3) {
@@ -1760,10 +1849,10 @@ static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
         } else {
             snprintf(dname, sizeof(dname), "%s", e->name);
         }
-        int name_px = (fm->current_path[0] == '\0') ? 68 : (list_w - 94);
+        int name_px = drive_root ? 44 : (list_w - 112);
         if (name_px < 24) name_px = 24;
         utf8_clip_by_pixels(dname, name_px, 0, dclip, sizeof(dclip));
-        pxe_draw_text(surf, list_x + 6, ry + 1, dclip, fg);
+        pxe_draw_text(surf, list_x + 22, ry + 1, dclip, fg);
 
         if (fm->current_path[0] == '\0') {
             pxe_draw_text_small(surf, 76, ry + 5,
@@ -1825,6 +1914,9 @@ static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
         if (fm->ctx_kind == CTX_ITEM) {
             int tgt_is_dir = (fm->ctx_target >= 0 && fm->ctx_target < fm->entry_count)
                              ? fm->entries[fm->ctx_target].is_dir : 1;
+            int tgt_is_pth = (fm->ctx_target >= 0 && fm->ctx_target < fm->entry_count &&
+                              !fm->entries[fm->ctx_target].is_dir &&
+                              fm_name_is_pth(fm->entries[fm->ctx_target].name)) ? 1 : 0;
             const char* items_en[12] = {
                 "Open", "Open in New Window", "Open With...", "Open CMD Here", "Send to Desktop",
                 "Cut", "Copy", "Paste", "Rename...",
@@ -1840,6 +1932,10 @@ static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
                 pxe_draw_text_small(surf, fm->ctx_x + 10, fm->ctx_y + 4 + i * 18,
                                     fm->zh ? items_zh[i] : items_en[i],
                                     en[i] ? PXE_COL_BLACK : PXE_COL_DARK_GRAY);
+            }
+            if (tgt_is_pth) {
+                pxe_draw_text_small(surf, fm->ctx_x + 10, fm->ctx_y + 4 + 12 * 18,
+                                    FM_TR(fm, "应用主题", "Apply Theme"), PXE_COL_DARK_BLUE);
             }
         } else if (fm->ctx_kind == CTX_BG) {
             const char* items_en[5] = { "Paste", "New Folder...", "Open CMD Here", "Refresh", "Drives" };
@@ -2250,6 +2346,7 @@ int main(int argc, char** argv) {
                             else if (item == 9) action_begin_delete(fm, tgt);
                             else if (item == 10) action_begin_mkdir(fm);
                             else if (item == 11) action_properties(fm, tgt);
+                            else if (item == 12) action_apply_theme(fm, tgt);
                         } else if (kind == CTX_BG) {
                             if (item == 0) action_paste(fm, &surf);
                             else if (item == 1) action_begin_mkdir(fm);
@@ -2329,7 +2426,12 @@ int main(int argc, char** argv) {
                             } else if (!fm->entries[idx].is_parent) {
                                 sync_global_clipboard(fm);
                                 fm->ctx_kind = CTX_ITEM;
-                                clamp_ctx_menu(fm, &surf, mx, my, 12);
+                                int n_items = 12;
+                                if (!fm->entries[idx].is_dir &&
+                                    fm_name_is_pth(fm->entries[idx].name)) {
+                                    n_items = 13;
+                                }
+                                clamp_ctx_menu(fm, &surf, mx, my, n_items);
                             } else if (fm->current_path[0] != '\0') {
                                 sync_global_clipboard(fm);
                                 fm->ctx_kind = CTX_BG;

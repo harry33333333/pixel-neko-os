@@ -1,0 +1,25 @@
+; Pixel Neko OS Theme
+[theme]
+format=1
+name=Neko Crystal
+name_zh=Neko 水晶
+author=Virtual_Desktop
+builtin=1
+
+[visual]
+tier=crystal
+glass_color=#F4EEF8
+glass_opacity=50
+font_aa=cleartype_rgb
+
+[desktop]
+mode=wallpaper
+wallpaper=%SYSTEM%\wallpapers\neko_aurora.png
+wallpaper_mode=fill
+color=#C8D8F0
+
+[sounds]
+scheme=wav
+startup=%SYSTEM%\sounds\startup.wav
+shutdown=%SYSTEM%\sounds\shutdown.wav
+volume=80

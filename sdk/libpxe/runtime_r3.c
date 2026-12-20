@@ -337,6 +337,21 @@ int pxe_get_ime_phrase_count(void) {
 }
 
 /* =========================================================================
+ * Theme session control (<pxe/sys.h>, Phase 4 SYS_THEME_CTL = 103)
+ * ========================================================================= */
+
+int pxe_theme_ctl(uint32_t op, const pxe_theme_desc_t* desc, const char* theme_path) {
+    return (int)_pxe_syscall3(NEKO_SYSCALL_THEME_CTL, (long)op,
+                              (long)desc, (long)theme_path);
+}
+
+int pxe_theme_get_current(pxe_theme_desc_t* out_desc, char* out_path, uint32_t out_path_cap) {
+    /* Kernel convention: rdi = op, rsi = out_desc, rdx = out_path, r10 = cap. */
+    return (int)_pxe_syscall4(NEKO_SYSCALL_THEME_CTL, (long)PXE_THEME_GET_CURRENT,
+                              (long)out_desc, (long)out_path, (long)out_path_cap);
+}
+
+/* =========================================================================
  * Userland Heap Allocator (<pxe/mem.h>) backed by NEKO_SYSCALL_SBRK
  * ========================================================================= */
 

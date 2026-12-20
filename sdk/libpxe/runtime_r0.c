@@ -158,6 +158,45 @@ int pxe_get_ime_phrase_count(void) {
     return rc > 0 ? rc : 0;
 }
 
+/* Phase 4: theme session control.  Ring 0 applications have no ring0 API hook
+ * for SYS_THEME_CTL (theme sessions are owned by the Ring 3 control panel),
+ * so mutating operations fail gracefully instead of corrupting WM state. */
+int pxe_theme_ctl(uint32_t op, const pxe_theme_desc_t* desc, const char* theme_path) {
+    (void)op;
+    (void)desc;
+    (void)theme_path;
+    return PXE_THEME_RC_ERR_INVALID;
+}
+
+int pxe_theme_get_current(pxe_theme_desc_t* out_desc, char* out_path,
+                          uint32_t out_path_cap) {
+    if (out_path && out_path_cap > 0) out_path[0] = '\0';
+    if (!out_desc) return PXE_THEME_RC_ERR_INVALID;
+    memset(out_desc, 0, sizeof(*out_desc));
+    out_desc->size = (uint16_t)sizeof(*out_desc);
+    out_desc->version = PXE_THEME_DESC_VERSION;
+    out_desc->tier = PXE_THEME_TIER_NEKO_BASIC;
+    out_desc->font_aa = PXE_FONT_AA_CLEARTYPE_RGB;
+    out_desc->glass_opacity = 55;
+    out_desc->desktop_mode = PXE_DESKTOP_MODE_COLOR;
+    out_desc->glass_color = 0x00F4EEF8u;
+    out_desc->desktop_color = 0x00A8A8A8u;
+    out_desc->sound_scheme = PXE_SOUND_WAV;
+    out_desc->sound_volume = 80;
+    if (__pxe_r0_api && __pxe_r0_api->get_basic_sysinfo) {
+        pxe_basic_sysinfo_t info;
+        memset(&info, 0, sizeof(info));
+        if (__pxe_r0_api->get_basic_sysinfo(&info) == 0) {
+            if (info.ui_theme_active <= PXE_THEME_TIER_NEKO_CRYSTAL) {
+                out_desc->tier = info.ui_theme_active;
+            }
+            out_desc->desktop_color = info.desktop_color & 0x00FFFFFFu;
+        }
+    }
+    strcpy(out_desc->theme_name, "Neko Basic");
+    return PXE_THEME_RC_OK;
+}
+
 int pxe_desktop_set_pattern(int pattern) {
     (void)pattern;
     return 0; /* ABI compat stub: 8x8 desktop patterns were removed */

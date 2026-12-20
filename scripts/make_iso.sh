@@ -166,6 +166,25 @@ fi
 mkdir -p iso_root/system/wallpapers iso_root/payload/system/wallpapers
 cp system/wallpapers/neko_aurora.png iso_root/system/wallpapers/neko_aurora.png
 cp system/wallpapers/neko_aurora.png iso_root/payload/system/wallpapers/neko_aurora.png
+# Built-in .pth themes and system power sounds (Phase 4).
+for req_theme in "Neko Crystal.pth" "Neko Basic.pth" "Classic.pth"; do
+    if [ ! -f "system/themes/${req_theme}" ]; then
+        echo "Error: system/themes/${req_theme} is missing! Restore the committed built-in themes." >&2
+        exit 1
+    fi
+done
+for req_sound in "startup.wav" "shutdown.wav"; do
+    if [ ! -f "system/sounds/${req_sound}" ]; then
+        echo "Error: system/sounds/${req_sound} is missing! Run scripts/gen_system_sounds.py." >&2
+        exit 1
+    fi
+done
+mkdir -p iso_root/system/themes iso_root/payload/system/themes
+cp -r system/themes/. iso_root/system/themes/
+cp -r system/themes/. iso_root/payload/system/themes/
+mkdir -p iso_root/system/sounds iso_root/payload/system/sounds
+cp -r system/sounds/. iso_root/system/sounds/
+cp -r system/sounds/. iso_root/payload/system/sounds/
 if [ -d "system/firmware" ]; then
     mkdir -p iso_root/system/firmware iso_root/payload/system/firmware
     cp -r system/firmware/. iso_root/system/firmware/
@@ -187,6 +206,9 @@ Installed-system configuration: system/limine-installed.conf
 System fonts: system/fonts/ (Noto Sans SC Regular/Bold, Noto Sans Regular/Bold, Noto Sans Mono Regular, fonts.ini, OFL texts)
 Third-party licenses: system/licenses/ (MANIFEST.tsv index and full license texts)
 Default wallpaper: system/wallpapers/neko_aurora.png (Neko Aurora 1920x1200 PNG)
+Built-in themes: system/themes/ (Neko Crystal.pth, Neko Basic.pth, Classic.pth)
+System sounds: system/sounds/ (startup.wav, shutdown.wav)
+File associations: system/assoc.ini (pth=cpanel.pxe)
 Notices: system/LICENSE.TXT, system/THIRDPARTY.TXT, system/README.TXT
 
 Loadable PDV drivers in PDEVICE/:

@@ -611,9 +611,14 @@ void splash_run(void)
     draw_happy_neko(v, screen_w / 2, screen_h / 2 - 15);
     copy_fullscreen_to_lfb(v);
 
-    // Play retro vintage boot chord (skip in installer mode)
+    // Play the retro vintage boot chord only for the beeper sound scheme
+    // (Neko Crystal plan 6.1/6.3: the WAV scheme chimes after the desktop is
+    // up, the silent scheme stays quiet). settings_load() runs after the
+    // splash, so peek just the committed sound_scheme byte here.
     if (!installer_mode) {
-        speaker_boot_chord();
+        if (settings_peek_sound_scheme() == (uint8_t)PXE_SOUND_BEEPER) {
+            speaker_boot_chord();
+        }
     }
 
     // Hold Happy Neko for ~700ms (ignore skip for first 250ms to prevent accidental triggers)

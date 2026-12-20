@@ -221,15 +221,17 @@ int cpanel_text_y(int y, int h, const char* s, int small) {
 /* ================================================================== */
 /* Shared drawing helpers                                             */
 /* ================================================================== */
-static void tab_rects(int zh, int x[3], int w[3]) {
+static void tab_rects(int zh, int x[4], int w[4]) {
     if (zh) {
-        x[0] = 8;   w[0] = 106;
-        x[1] = 120; w[1] = 106;
-        x[2] = 232; w[2] = 68;
+        x[0] = 8;   w[0] = 104;
+        x[1] = 118; w[1] = 104;
+        x[2] = 228; w[2] = 62;
+        x[3] = 296; w[3] = 76;
     } else {
-        x[0] = 8;   w[0] = 152;
-        x[1] = 166; w[1] = 146;
-        x[2] = 318; w[2] = 68;
+        x[0] = 8;   w[0] = 146;
+        x[1] = 160; w[1] = 140;
+        x[2] = 306; w[2] = 62;
+        x[3] = 374; w[3] = 98;
     }
 }
 
@@ -237,12 +239,13 @@ void cpanel_draw_tab_bar(const pxe_win_surface_t* surf, int zh, int active_tab) 
     pxe_fill_rect(surf, 0, 0, surf->width, CPANEL_TAB_BAR_H, PXE_COL_LIGHT_GRAY);
     pxe_draw_hline(surf, 0, CPANEL_TAB_BAR_H - 1, surf->width, PXE_COL_DARK_GRAY);
 
-    int tx[3], tw[3];
+    int tx[4], tw[4];
     tab_rects(zh, tx, tw);
-    const char* labels[3];
+    const char* labels[4];
     labels[0] = zh ? "显示与系统" : "Display & System";
     labels[1] = zh ? "网络与代理" : "Network & Proxy";
     labels[2] = "Wi-Fi";
+    labels[3] = zh ? "个性化" : "Personalize";
 
     for (int i = 0; i < CPANEL_TAB_COUNT; i++) {
         if (i == active_tab) {
@@ -263,7 +266,7 @@ void cpanel_draw_tab_bar(const pxe_win_surface_t* surf, int zh, int active_tab) 
 int cpanel_tab_hit(int x, int y, int width, int zh) {
     (void)width;
     if (y < 0 || y >= CPANEL_TAB_BAR_H) return -1;
-    int tx[3], tw[3];
+    int tx[4], tw[4];
     tab_rects(zh, tx, tw);
     for (int i = 0; i < CPANEL_TAB_COUNT; i++) {
         if (pxe_point_in_rect(x, y, tx[i], 0, tw[i], CPANEL_TAB_BAR_H)) {
@@ -437,6 +440,7 @@ typedef struct {
     cpanel_general_t gen;
     cpanel_net_t net;
     cpanel_wifi_t wifi;
+    cpanel_theme_t theme;
 } cpanel_app_t;
 
 static void clamp_range(int* v, int lo, int hi) {
@@ -460,6 +464,11 @@ static void app_update_metrics(cpanel_app_t* app) {
     app->wifi.view_h = body_h;
     app->wifi.content_h = body_h > CPANEL_WIFI_MIN_H ? body_h : CPANEL_WIFI_MIN_H;
     clamp_range(&app->wifi.scroll_y, 0, app->wifi.content_h - body_h);
+
+    app->theme.view_h = body_h;
+    int theme_h = cpanel_theme_content_height(&app->theme);
+    app->theme.content_h = theme_h > body_h ? theme_h : body_h;
+    clamp_range(&app->theme.scroll_y, 0, app->theme.content_h - body_h);
 }
 
 static int app_ensure_fb(cpanel_app_t* app, int w, int h) {
@@ -489,6 +498,7 @@ static void app_sync_zh(cpanel_app_t* app) {
     }
     app->net.zh = app->zh;
     app->wifi.zh = app->zh;
+    cpanel_theme_set_zh(&app->theme, app->zh);
 }
 
 static void app_render(cpanel_app_t* app) {
@@ -509,6 +519,9 @@ static void app_render(cpanel_app_t* app) {
     } else if (app->active_tab == CPANEL_TAB_WIFI) {
         content_h = app->wifi.content_h;
         scroll = app->wifi.scroll_y;
+    } else if (app->active_tab == CPANEL_TAB_THEME) {
+        content_h = app->theme.content_h;
+        scroll = app->theme.scroll_y;
     } else {
         content_h = app->gen.content_h;
         scroll = app->gen.scroll_y;
@@ -527,6 +540,8 @@ static void app_render(cpanel_app_t* app) {
         cpanel_general_render(&app->gen, &panel);
     } else if (app->active_tab == CPANEL_TAB_NET) {
         cpanel_net_render(&app->net, &app->fbs);
+    } else if (app->active_tab == CPANEL_TAB_THEME) {
+        cpanel_theme_render(&app->theme, &app->fbs);
     } else {
         cpanel_wifi_render(&app->wifi, &app->fbs);
     }
@@ -553,6 +568,9 @@ static void app_render(cpanel_app_t* app) {
     if (app->active_tab == CPANEL_TAB_WIFI && app->wifi.modal) {
         cpanel_wifi_render_modal(&app->wifi, &app->surf);
     }
+    if (app->active_tab == CPANEL_TAB_THEME && app->theme.modal != CP_THEME_MODAL_NONE) {
+        cpanel_theme_render_modal(&app->theme, &app->surf);
+    }
 
     pxe_win_present(app->win_id);
 }
@@ -560,27 +578,38 @@ static void app_render(cpanel_app_t* app) {
 static void app_select_tab(cpanel_app_t* app, int tab) {
     if (tab < 0 || tab >= CPANEL_TAB_COUNT) return;
     if (app->active_tab == tab) return;
+    if (app->active_tab == CPANEL_TAB_THEME && tab != CPANEL_TAB_THEME) {
+        /* Unsaved theme changes intercept tab switching (§5.6-5). */
+        if (!cpanel_theme_request_tab(&app->theme, tab)) return;
+    }
     app->active_tab = tab;
     if (tab == CPANEL_TAB_NET) {
         cpanel_net_on_show(&app->net);
     } else if (tab == CPANEL_TAB_WIFI) {
         cpanel_wifi_on_show(&app->wifi);
+    } else if (tab == CPANEL_TAB_THEME) {
+        cpanel_theme_on_show(&app->theme);
     }
     app_update_metrics(app);
 }
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
-
     static cpanel_app_t app;
     memset(&app, 0, sizeof(app));
     app.active_tab = CPANEL_TAB_GENERAL;
+    const char* arg_pth = NULL;
     if (argc > 1 && argv[1]) {
+        size_t alen = strlen(argv[1]);
         if (strcasecmp(argv[1], "net") == 0) {
             app.active_tab = CPANEL_TAB_NET;
         } else if (strcasecmp(argv[1], "wifi") == 0) {
             app.active_tab = CPANEL_TAB_WIFI;
+        } else if (strcasecmp(argv[1], "theme") == 0 ||
+                   strcasecmp(argv[1], "personalize") == 0) {
+            app.active_tab = CPANEL_TAB_THEME;
+        } else if (alen > 4 && strcasecmp(argv[1] + alen - 4, ".pth") == 0) {
+            app.active_tab = CPANEL_TAB_THEME;
+            arg_pth = argv[1];
         }
     }
 
@@ -591,15 +620,16 @@ int main(int argc, char** argv) {
 
     cpanel_net_init(&app.net, app.zh);
     cpanel_wifi_init(&app.wifi, app.zh);
+    cpanel_theme_init(&app.theme, app.zh);
 
     pxe_win_desc_t desc;
     memset(&desc, 0, sizeof(desc));
     desc.x = -1;
     desc.y = -1;
     desc.w = 480;
-    desc.h = 456;
+    desc.h = 480;
     desc.min_w = 480;
-    desc.min_h = 400;
+    desc.min_h = 430;
     desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_CENTERED | PXE_WIN_NO_MAXIMIZE;
     strcpy(desc.title, app.zh ? "控制面板" : "Control Panel");
@@ -609,6 +639,7 @@ int main(int argc, char** argv) {
     pxe_win_set_title(app.win_id, app.zh ? "控制面板" : "Control Panel");
 
     app_update_metrics(&app);
+    if (arg_pth) cpanel_theme_apply_arg(&app.theme, arg_pth);
     app_render(&app);
     app.running = 1;
 
@@ -623,16 +654,22 @@ int main(int argc, char** argv) {
                     app.gen.restart_confirm) {
                     cpanel_general_discard(&app.gen);
                 }
+                if (!cpanel_theme_request_close(&app.theme)) {
+                    dirty = 1;
+                    continue;
+                }
                 app.running = 0;
                 break;
             } else if (ev.type == PXE_EV_REDRAW || ev.type == PXE_EV_ACTIVATE) {
                 if (ev.type == PXE_EV_REDRAW) {
                     cpanel_general_redraw(&app.gen);
+                    cpanel_theme_redraw(&app.theme);
                 }
                 app_sync_zh(&app);
                 if (ev.type == PXE_EV_ACTIVATE) {
                     int old_tab = app.active_tab;
                     if (ev.text[0]) {
+                        size_t tlen = strlen(ev.text);
                         if (strcasecmp(ev.text, "net") == 0) {
                             app_select_tab(&app, CPANEL_TAB_NET);
                         } else if (strcasecmp(ev.text, "wifi") == 0) {
@@ -640,6 +677,15 @@ int main(int argc, char** argv) {
                         } else if (strcasecmp(ev.text, "general") == 0 ||
                                    strcasecmp(ev.text, "display") == 0) {
                             app_select_tab(&app, CPANEL_TAB_GENERAL);
+                        } else if (strcasecmp(ev.text, "theme") == 0 ||
+                                   strcasecmp(ev.text, "personalize") == 0) {
+                            app_select_tab(&app, CPANEL_TAB_THEME);
+                        } else if (tlen > 4 &&
+                                   strcasecmp(ev.text + tlen - 4, ".pth") == 0) {
+                            if (app.active_tab != CPANEL_TAB_THEME) {
+                                app_select_tab(&app, CPANEL_TAB_THEME);
+                            }
+                            cpanel_theme_apply_arg(&app.theme, ev.text);
                         }
                     }
                     if (app.active_tab == old_tab) {
@@ -647,6 +693,8 @@ int main(int argc, char** argv) {
                             cpanel_net_on_show(&app.net);
                         } else if (app.active_tab == CPANEL_TAB_WIFI) {
                             cpanel_wifi_on_show(&app.wifi);
+                        } else if (app.active_tab == CPANEL_TAB_THEME) {
+                            cpanel_theme_on_show(&app.theme);
                         }
                     }
                 }
@@ -659,6 +707,12 @@ int main(int argc, char** argv) {
             } else if (ev.type == PXE_EV_MOUSE_DOWN &&
                        (ev.buttons & PXE_BTN_LEFT) &&
                        ev.y < CPANEL_TAB_BAR_H) {
+                if (app.active_tab == CPANEL_TAB_THEME &&
+                    app.theme.modal != CP_THEME_MODAL_NONE) {
+                    /* Modal dialogs swallow tab-bar clicks. */
+                    dirty = 1;
+                    continue;
+                }
                 int t = cpanel_tab_hit(ev.x, ev.y, app.surf.width, app.zh);
                 if (t >= 0) app_select_tab(&app, t);
                 dirty = 1;
@@ -692,13 +746,35 @@ int main(int argc, char** argv) {
                                       app.surf.height, app.wifi.content_h)) {
                     dirty = 1;
                 }
+            } else if (app.active_tab == CPANEL_TAB_THEME) {
+                if (cpanel_theme_event(&app.theme, &ev, &app.fbs, &app.surf)) {
+                    dirty = 1;
+                }
+                if (app.theme.want_close) {
+                    app.theme.want_close = 0;
+                    app.running = 0;
+                    break;
+                }
+                if (app.theme.want_tab >= 0) {
+                    int tab = app.theme.want_tab;
+                    app.theme.want_tab = -1;
+                    app_select_tab(&app, tab);
+                    dirty = 1;
+                }
             }
         }
         if (rc < 0) break;
         if (!app.running) break;
 
         if (cpanel_general_tick(&app.gen)) dirty = 1;
+        if (app.gen.want_tab >= 0) {
+            int tab = app.gen.want_tab;
+            app.gen.want_tab = -1;
+            app_select_tab(&app, tab);
+            dirty = 1;
+        }
         if (cpanel_wifi_tick(&app.wifi)) dirty = 1;
+        if (cpanel_theme_tick(&app.theme)) dirty = 1;
         if (app.active_tab == CPANEL_TAB_NET && cpanel_net_tick(&app.net)) {
             dirty = 1;
         }
@@ -712,6 +788,7 @@ int main(int argc, char** argv) {
     }
 
     if (app.fb) free(app.fb);
+    cpanel_theme_close(&app.theme);
     pxe_win_destroy(app.win_id);
     return 0;
 }

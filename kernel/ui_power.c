@@ -5,15 +5,38 @@
 #include "font.h"
 #include "log.h"
 #include "port.h"
-#include "speaker.h"
+#include "sys_sound.h"
 #include "wm.h"
+
+/* Global shutdown latch (see include/power.h). Latched before any audio or
+ * ACPI work so the scheduler stops handing the CPU to Ring 3 / WM threads. */
+volatile int g_shutting_down = 0;
+
+/*
+ * Common prologue for both power paths (Neko Crystal plan 6.4):
+ *   1. latch g_shutting_down so no other thread may run or grab the audio
+ *      device while we are on our way out;
+ *   2. stop any playing media;
+ *   3. flush every pending disk write - after this point the power path never
+ *      touches storage again (the power sound plays from RAM);
+ *   4. shut the disk logger down so nothing can queue new writes behind us.
+ */
+static void power_begin(void) {
+    g_shutting_down = 1;
+    __asm__ volatile("" ::: "memory");
+
+    audio_stop();
+
+    log_disk_flush();
+    fat_flush_all();
+    log_disk_shutdown();
+}
 
 void sys_reboot(void) {
     log_printf("[POWER] Preparing system reboot...\n");
-    audio_stop();
-    speaker_reboot_chord();
-    log_disk_shutdown();
-    fat_flush_all();
+
+    power_begin();
+    sys_sound_play_power(1);
 
     acpi_reboot();
 
@@ -26,17 +49,15 @@ void sys_reboot(void) {
 
 void sys_shutdown(void) {
     log_printf("[POWER] Preparing ACPI S5 shutdown...\n");
-    audio_stop();
-    log_disk_flush();
-    fat_flush_all();
-    speaker_shutdown_chord();
+
+    power_begin();
+    sys_sound_play_power(0);
 
     acpi_shutdown();
 
-    /* If hardware did not power off, display the classic safe power-off screen */
+    /* If hardware did not power off, display the classic safe power-off screen.
+     * Storage has already been flushed and shut down: draw from RAM only. */
     log_printf("[POWER] Safe shutdown fallback screen active\n");
-    log_disk_shutdown();
-    fat_flush_all();
     for (int y = 0; y < screen_h; y++) {
         for (int x = 0; x < screen_w; x++) {
             PUT_PIXEL(backbuffer, x, y, 0);

@@ -9,31 +9,6 @@ static const char* k_bpp_names_zh[4] = {
     "32位 (真彩色)", "24位 (真彩色)", "16位 (增强色)", "8位 (256色)"
 };
 
-/* Phase 2 temporary solid desktop colour presets (Phase 4 replaces this
- * control with the full Personalization page). */
-#define CPANEL_BG_PRESET_COUNT 12
-static const uint32_t k_bg_presets[CPANEL_BG_PRESET_COUNT] = {
-    0xA8A8A8u, /* Classic gray (default) */
-    0x5A7FA8u, /* Slate blue */
-    0x6E8F6Eu, /* Moss green */
-    0x8F7A5Au, /* Sandstone */
-    0x7D6A9Au, /* Soft violet */
-    0xA86A7Au, /* Rosewood */
-    0x4A6F78u, /* Ocean teal */
-    0x2E3440u, /* Midnight */
-    0xC8C0B0u, /* Warm white */
-    0x3C3C3Cu, /* Charcoal */
-    0x8FA8C8u, /* Sky blue */
-    0xB8A0C8u  /* Lavender */
-};
-
-static int bg_preset_find(uint32_t rgb) {
-    for (int i = 0; i < CPANEL_BG_PRESET_COUNT; i++) {
-        if (k_bg_presets[i] == rgb) return i;
-    }
-    return -1;
-}
-
 static uint8_t bpp_idx_to_mask(int b_idx) {
     if (b_idx == 0) return PXE_DISP_BPP_32;
     if (b_idx == 1) return PXE_DISP_BPP_24;
@@ -305,8 +280,6 @@ void cpanel_general_sync(cpanel_general_t* cp) {
     cp->mouse_speed = (int)cp->info.mouse_speed;
     if (cp->mouse_speed < 1) cp->mouse_speed = 1;
     if (cp->mouse_speed > 5) cp->mouse_speed = 5;
-    cp->desktop_color = cp->info.desktop_color & 0x00FFFFFFu;
-    cp->color_preset = bg_preset_find(cp->desktop_color);
     if (!cp->drag_vol) {
         cp->volume = (int)cp->info.volume;
         if (cp->volume < 0) cp->volume = 0;
@@ -453,60 +426,33 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
     snprintf(hz_lbl, sizeof(hz_lbl), "%d Hz", cur_sel_hz);
     draw_combo(surf, 126, 110, 204, 20, hz_lbl);
 
-    /* 4. Solid Desktop Background Colour (y=140) */
-    pxe_draw_text(surf, 10, 140, CP_TR(cp, "背景颜色:", "Background:"), PXE_COL_BLACK);
-    pxe_draw_button(surf, 126, 138, 22, 20, "<", 0, 1);
-    pxe_draw_button(surf, 308, 138, 22, 20, ">", 0, 1);
-    pxe_draw_bevel_box(surf, 150, 138, 156, 20, 1, PXE_COL_WHITE);
-    for (int sy = 0; sy < 12; sy++) {
-        for (int sx = 0; sx < 12; sx++) {
-            pxe_put_rgb32(surf, 156 + sx, 142 + sy, cp->desktop_color);
-        }
-    }
-    pxe_draw_rect(surf, 156, 142, 12, 12, PXE_COL_BLACK);
-    {
-        char bg_hex[16];
-        snprintf(bg_hex, sizeof(bg_hex), "#%06X",
-                 (unsigned)(cp->desktop_color & 0x00FFFFFFu));
-        pxe_draw_text_small(surf, 174, 142, bg_hex, PXE_COL_BLACK);
-    }
+    /* 4. Appearance & clock: desktop background, wallpaper, glass, fonts and
+     *    system sounds moved to the Personalization tab (Phase 4, §5.6). */
+    pxe_draw_text(surf, 10, 140, CP_TR(cp, "外观主题:", "Appearance:"), PXE_COL_BLACK);
+    cpanel_draw_text_clipped(surf, 10, 160, surf->width - 20,
+                             CP_TR(cp, "背景、壁纸、玻璃、字体与声音已移至个性化页。",
+                                       "Background, wallpaper, glass, fonts and sounds are on the Personalize tab."),
+                             PXE_COL_DARK_GRAY, 1);
+    draw_mode_btn(surf, 96, 176, 190, 22, CP_TR(cp, "打开个性化页...", "Open Personalization..."), 0);
 
-    /* 5. Wallpaper Mode / Clear / Browse (y=168) */
-    pxe_draw_text(surf, 10, 168, CP_TR(cp, "桌面壁纸:", "Wallpaper:"), PXE_COL_BLACK);
-    if (cp->info.wallpaper_active) {
-        int m = (int)cp->info.wallpaper_mode;
-        draw_mode_btn(surf, 96,  166, 34, 20, CP_TR(cp, "填充", "Fill"), m == 0);
-        draw_mode_btn(surf, 132, 166, 32, 20, CP_TR(cp, "适应", "Fit"),  m == 1);
-        draw_mode_btn(surf, 166, 166, 40, 20, CP_TR(cp, "拉伸", "Strt"), m == 2);
-        draw_mode_btn(surf, 208, 166, 34, 20, CP_TR(cp, "平铺", "Tile"), m == 3);
-        draw_mode_btn(surf, 244, 166, 40, 20, CP_TR(cp, "居中", "Cntr"), m == 4);
-        draw_mode_btn(surf, 286, 166, 30, 20, CP_TR(cp, "关闭", "Off"),  0);
-        draw_mode_btn(surf, 318, 166, 34, 20, CP_TR(cp, "路径", "Path"), 0);
-    } else {
-        pxe_draw_text_small(surf, 96, 170,
-                            CP_TR(cp, "无 (当前使用纯色背景)", "None (Solid Color Active)"),
-                            PXE_COL_DARK_GRAY);
-        draw_mode_btn(surf, 270, 166, 80, 20, CP_TR(cp, "选择文件..", "Set File.."), 0);
-    }
-
-    /* 6. Default appearance and top-bar clock (y=194) */
-    draw_mode_btn(surf, 96, 194, 102, 20, CP_TR(cp, "默认壁纸", "Default Wall"), 0);
-    draw_mode_btn(surf, 204, 194, 56, 20, CP_TR(cp, "日期", "Date"),
+    /* 5. Top-bar clock (y=202/206) */
+    pxe_draw_text(surf, 10, 206, CP_TR(cp, "顶栏时钟:", "Clock:"), PXE_COL_BLACK);
+    draw_mode_btn(surf, 96, 202, 74, 20, CP_TR(cp, "显示日期", "Date"),
                   cp->info.clock_show_date ? 1 : 0);
-    draw_mode_btn(surf, 264, 194, 74, 20, CP_TR(cp, "显示秒", "Seconds"),
+    draw_mode_btn(surf, 174, 202, 74, 20, CP_TR(cp, "显示秒", "Seconds"),
                   cp->info.clock_show_seconds ? 1 : 0);
 
-    /* 6b. System Language Switch (y=220) */
-    pxe_draw_text(surf, 10, 222, CP_TR(cp, "界面语言:", "Language:"), PXE_COL_BLACK);
-    draw_mode_btn(surf, 126, 220, 88, 20, "简体中文", cp->zh ? 1 : 0);
-    draw_mode_btn(surf, 222, 220, 88, 20, "English",  cp->zh ? 0 : 1);
+    /* 6. System Language Switch (y=226/230) */
+    pxe_draw_text(surf, 10, 230, CP_TR(cp, "界面语言:", "Language:"), PXE_COL_BLACK);
+    draw_mode_btn(surf, 126, 226, 88, 20, "简体中文", cp->zh ? 1 : 0);
+    draw_mode_btn(surf, 222, 226, 88, 20, "English",  cp->zh ? 0 : 1);
 
-    /* 6c. Timezone and SNTP (y=246, 274) */
-    pxe_draw_text(surf, 10, 250, CP_TR(cp, "时区:", "Timezone:"), PXE_COL_BLACK);
-    pxe_draw_button(surf, 126, 246, 22, 20, "<", 0, 1);
-    pxe_draw_bevel_box(surf, 150, 246, 156, 20, 1, PXE_COL_WHITE);
-    pxe_draw_text_small(surf, 158, 250, k_tz_names[cp->tz_index], PXE_COL_BLACK);
-    pxe_draw_button(surf, 308, 246, 22, 20, ">", 0, 1);
+    /* 7. Timezone and SNTP (y=250/254 and 274/278) */
+    pxe_draw_text(surf, 10, 254, CP_TR(cp, "时区:", "Timezone:"), PXE_COL_BLACK);
+    pxe_draw_button(surf, 126, 250, 22, 20, "<", 0, 1);
+    pxe_draw_bevel_box(surf, 150, 250, 156, 20, 1, PXE_COL_WHITE);
+    pxe_draw_text_small(surf, 158, 254, k_tz_names[cp->tz_index], PXE_COL_BLACK);
+    pxe_draw_button(surf, 308, 250, 22, 20, ">", 0, 1);
     pxe_draw_text(surf, 10, 278, CP_TR(cp, "NTP 校时:", "NTP Sync:"), PXE_COL_BLACK);
     draw_mode_btn(surf, 126, 274, 76, 20,
                   cp->ntp_enabled ? CP_TR(cp, "已启用", "Enabled")
@@ -654,26 +600,6 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
         }
     }
 
-    /* 10. Wallpaper File Path Prompt Modal */
-    if (cp->wp_modal) {
-        int dw = 280, dh = 96;
-        int dx = (surf->width - dw) / 2;
-        int dy = (surf->height - dh) / 2;
-        pxe_draw_bevel_box(surf, dx, dy, dw, dh, 0, PXE_COL_LIGHT_GRAY);
-        pxe_fill_rect(surf, dx + 2, dy + 2, dw - 4, 18, PXE_COL_DARK_BLUE);
-        pxe_draw_text(surf, dx + 8, dy + 3, CP_TR(cp, "设置壁纸", "Set Wallpaper"), PXE_COL_WHITE);
-        pxe_draw_text_small(surf, dx + 10, dy + 25, "BMP / PNG / JPG:", PXE_COL_BLACK);
-        pxe_draw_bevel_box(surf, dx + 10, dy + 38, dw - 20, 20, 1, PXE_COL_WHITE);
-        const char* vis = cp->wp_path;
-        while (*vis && pxe_text_width_small(vis) > dw - 30) {
-            (void)utf8_decode_next(&vis);
-        }
-        pxe_draw_text_small(surf, dx + 14, dy + 42, vis, PXE_COL_BLACK);
-        pxe_draw_vline(surf, dx + 14 + pxe_text_width_small(vis), dy + 42, 12, PXE_COL_BLACK);
-        pxe_draw_button(surf, dx + 54, dy + 66, 72, 22, CP_TR(cp, "应用", "Apply"), 0, 1);
-        pxe_draw_button(surf, dx + 154, dy + 66, 72, 22, CP_TR(cp, "取消", "Cancel"), 0, 1);
-    }
-
     if (cp->ntp_modal) {
         int dw = 320, dh = 112;
         int dx = (surf->width - dw) / 2;
@@ -807,10 +733,8 @@ static void confirm_restart_mode(cpanel_general_t* cp) {
 
 void cpanel_general_init(cpanel_general_t* g) {
     memset(g, 0, sizeof(*g));
+    g->want_tab = -1;
     cpanel_general_sync(g);
-    snprintf(g->wp_path, sizeof(g->wp_path), "%c:\\WALLPAPER.BMP",
-             g->info.system_drive ? g->info.system_drive : 'C');
-    g->wp_len = (int)strlen(g->wp_path);
 }
 
 void cpanel_general_redraw(cpanel_general_t* g) {
@@ -959,40 +883,6 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    if (ev->type == PXE_EV_KEY_DOWN && g->wp_modal) {
-        if (ev->key == PXE_KEY_ESC) {
-            g->wp_modal = 0;
-        } else if (ev->key == PXE_KEY_ENTER) {
-            g->wp_modal = 0;
-            int mode = g->info.wallpaper_active ? (int)g->info.wallpaper_mode : 0;
-            if (pxe_desktop_set_wallpaper(g->wp_path, mode) == 0) {
-                pxe_settings_save();
-                cpanel_general_sync(g);
-                snprintf(g->notice, sizeof(g->notice), "Wallpaper applied.");
-            } else {
-                pxe_beep();
-                snprintf(g->notice, sizeof(g->notice), "Failed to load wallpaper.");
-            }
-        } else if (ev->key == PXE_KEY_BACKSPACE) {
-            if (g->wp_len > 0) {
-                int d = utf8_prev_char_bytes(g->wp_path, g->wp_len);
-                g->wp_len -= d;
-                g->wp_path[g->wp_len] = '\0';
-            }
-        } else if (ev->key == PXE_KEY_UTF8 && ev->text[0]) {
-            int tl = (int)strlen(ev->text);
-            if (g->wp_len + tl < 120) {
-                memcpy(g->wp_path + g->wp_len, ev->text, (size_t)tl);
-                g->wp_len += tl;
-                g->wp_path[g->wp_len] = '\0';
-            }
-        } else if (ev->key >= 32 && ev->key <= 126 && g->wp_len < 120) {
-            g->wp_path[g->wp_len++] = (char)ev->key;
-            g->wp_path[g->wp_len] = '\0';
-        }
-        return 1;
-    }
-
     if (ev->type == PXE_EV_KEY_DOWN && g->res_open) {
         if (ev->key == PXE_KEY_ESC || ev->key == PXE_KEY_ENTER) {
             g->res_open = 0;
@@ -1130,27 +1020,6 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    if (g->wp_modal) {
-        int dw = 280, dh = 96;
-        int dx = (surf->width - dw) / 2;
-        int dy = (surf->height - dh) / 2;
-        if (pxe_point_in_rect(mx, my, dx + 54, dy + 66, 72, 22)) {
-            g->wp_modal = 0;
-            int mode = g->info.wallpaper_active ? (int)g->info.wallpaper_mode : 0;
-            if (pxe_desktop_set_wallpaper(g->wp_path, mode) == 0) {
-                pxe_settings_save();
-                cpanel_general_sync(g);
-                snprintf(g->notice, sizeof(g->notice), "Wallpaper applied.");
-            } else {
-                pxe_beep();
-                snprintf(g->notice, sizeof(g->notice), "Failed to load wallpaper.");
-            }
-        } else if (pxe_point_in_rect(mx, my, dx + 154, dy + 66, 72, 22)) {
-            g->wp_modal = 0;
-        }
-        return 1;
-    }
-
     if (g->res_open) {
         int vis = (g->res_count <= CPANEL_DROPDOWN_VIS)
                   ? g->res_count : CPANEL_DROPDOWN_VIS;
@@ -1281,102 +1150,23 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Solid background colour arrows (y=138) */
-    if (pxe_point_in_rect(mx, my, 126, 138, 22, 20)) {
-        int cur = bg_preset_find(g->desktop_color);
-        int next = (cur < 0) ? (CPANEL_BG_PRESET_COUNT - 1)
-                             : (cur + CPANEL_BG_PRESET_COUNT - 1) % CPANEL_BG_PRESET_COUNT;
-        g->desktop_color = k_bg_presets[next];
-        g->color_preset = next;
-        pxe_desktop_set_color(g->desktop_color);
-        pxe_settings_save();
-        snprintf(g->notice, sizeof(g->notice),
-                 CP_TR(g, "纯色背景已更新。", "Background colour updated."));
-        return 1;
-    }
-    if (pxe_point_in_rect(mx, my, 308, 138, 22, 20)) {
-        int cur = bg_preset_find(g->desktop_color);
-        int next = (cur < 0) ? 0 : (cur + 1) % CPANEL_BG_PRESET_COUNT;
-        g->desktop_color = k_bg_presets[next];
-        g->color_preset = next;
-        pxe_desktop_set_color(g->desktop_color);
-        pxe_settings_save();
-        snprintf(g->notice, sizeof(g->notice),
-                 CP_TR(g, "纯色背景已更新。", "Background colour updated."));
-        return 1;
-    }
-
     int dirty = 0;
 
-    /* Wallpaper row (y=166) */
-    if (g->info.wallpaper_active) {
-        if (pxe_point_in_rect(mx, my, 96, 166, 34, 20)) {
-            pxe_desktop_set_wallpaper_mode(0);
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper mode: Fill.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 132, 166, 32, 20)) {
-            pxe_desktop_set_wallpaper_mode(1);
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper mode: Fit.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 166, 166, 40, 20)) {
-            pxe_desktop_set_wallpaper_mode(2);
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper mode: Stretch.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 208, 166, 34, 20)) {
-            pxe_desktop_set_wallpaper_mode(3);
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper mode: Tile.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 244, 166, 40, 20)) {
-            pxe_desktop_set_wallpaper_mode(4);
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper mode: Center.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 286, 166, 30, 20)) {
-            pxe_desktop_clear_wallpaper();
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice), "Wallpaper cleared.");
-            dirty = 1;
-        } else if (pxe_point_in_rect(mx, my, 318, 166, 34, 20)) {
-            g->wp_modal = 1;
-            dirty = 1;
-        }
-    } else if (pxe_point_in_rect(mx, my, 270, 166, 80, 20)) {
-        g->wp_modal = 1;
-        dirty = 1;
-    }
-
-    /* Default appearance and clock options (y=194) */
-    if (pxe_point_in_rect(mx, my, 96, 194, 102, 20)) {
-        if (pxe_desktop_restore_default_wallpaper() == 0) {
-            pxe_settings_save();
-            cpanel_general_sync(g);
-            snprintf(g->notice, sizeof(g->notice),
-                     "Default wallpaper restored.");
-        } else {
-            pxe_beep();
-            snprintf(g->notice, sizeof(g->notice),
-                     "Failed to restore default wallpaper.");
-        }
+    /* Appearance: jump to the Personalization tab (y=176) */
+    if (pxe_point_in_rect(mx, my, 96, 176, 190, 22)) {
+        g->want_tab = CPANEL_TAB_THEME;
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 204, 194, 56, 20)) {
+
+    /* Clock options (y=202) */
+    if (pxe_point_in_rect(mx, my, 96, 202, 74, 20)) {
         pxe_clock_set_options(!g->info.clock_show_date,
                               g->info.clock_show_seconds);
         pxe_settings_save();
         cpanel_general_sync(g);
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 264, 194, 74, 20)) {
+    if (pxe_point_in_rect(mx, my, 174, 202, 74, 20)) {
         pxe_clock_set_options(g->info.clock_show_date,
                               !g->info.clock_show_seconds);
         pxe_settings_save();
@@ -1384,8 +1174,8 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Language selector (y=220) */
-    if (pxe_point_in_rect(mx, my, 126, 220, 88, 20)) {
+    /* Language selector (y=226) */
+    if (pxe_point_in_rect(mx, my, 126, 226, 88, 20)) {
         pxe_set_language(PXE_LANG_ZH);
         pxe_settings_save();
         cpanel_general_sync(g);
@@ -1393,7 +1183,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         snprintf(g->notice, sizeof(g->notice), "界面语言已切换为简体中文。");
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 222, 220, 88, 20)) {
+    if (pxe_point_in_rect(mx, my, 222, 226, 88, 20)) {
         pxe_set_language(PXE_LANG_EN);
         pxe_settings_save();
         cpanel_general_sync(g);
@@ -1402,8 +1192,8 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Timezone selector (y=246) */
-    if (pxe_point_in_rect(mx, my, 126, 246, 22, 20)) {
+    /* Timezone selector (y=250) */
+    if (pxe_point_in_rect(mx, my, 126, 250, 22, 20)) {
         g->tz_index = (g->tz_index + CPANEL_TZ_COUNT - 1) % CPANEL_TZ_COUNT;
         if (pxe_time_set_timezone(k_tz_names[g->tz_index]) == 0) {
             pxe_settings_save();
@@ -1417,7 +1207,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         }
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 308, 246, 22, 20)) {
+    if (pxe_point_in_rect(mx, my, 308, 250, 22, 20)) {
         g->tz_index = (g->tz_index + 1) % CPANEL_TZ_COUNT;
         if (pxe_time_set_timezone(k_tz_names[g->tz_index]) == 0) {
             pxe_settings_save();
@@ -1495,7 +1285,6 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
                 tb != g->info.screen_bpp || thz != g->caps.current_refresh_hz) {
                 start_apply_mode(g);
             } else {
-                pxe_desktop_set_color(g->desktop_color);
                 pxe_mouse_set_speed(g->mouse_speed);
                 pxe_settings_save();
                 g->want_close = 1;

@@ -62,6 +62,12 @@ int      pxe_ime_set_cursor_pos(int client_x, int client_y);
 int      pxe_notify_desktop(void);
 int      pxe_get_ime_phrase_count(void);
 
+/* Phase 4: unified theme session control (SYS_THEME_CTL = 103).
+ * op = PXE_THEME_PREVIEW_BEGIN / PREVIEW_SET / COMMIT / REVERT / APPLY /
+ * GET_CURRENT.  desc and theme_path may be NULL depending on op. */
+int      pxe_theme_ctl(uint32_t op, const pxe_theme_desc_t* desc, const char* theme_path);
+int      pxe_theme_get_current(pxe_theme_desc_t* out_desc, char* out_path, uint32_t out_path_cap);
+
 /* Cryptographic random bytes from the kernel CSPRNG (Phase 0). */
 int      pxe_getrandom(void* buf, size_t len);
 

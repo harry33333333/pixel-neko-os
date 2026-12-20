@@ -723,6 +723,13 @@ trap_frame_t* scheduler_handle_irq(trap_frame_t* frame) {
     thread_t* current = (thread_t*)cpu->current_thread;
     if (!g_scheduler_ready || !current) return frame;
 
+    /* Power-path isolation (Neko Crystal plan 6.4): once sys_shutdown() /
+     * sys_reboot() latches g_shutting_down no thread may be switched in, so
+     * no Ring 3 task, compositor or kernel worker can run again and touch the
+     * disk or steal the audio device while the power sound plays.  Hardware
+     * IRQs still reach audio_service_dma_irq() through the LAPIC timer. */
+    if (g_shutting_down) return frame;
+
     /* Only perform timer accounting and preemption on Vector 32 (LAPIC Timer) */
     bool is_timer = (frame && frame->int_no == 32);
 
@@ -844,6 +851,9 @@ trap_frame_t* scheduler_handle_ipi_resched(trap_frame_t* frame) {
     thread_t* current = (thread_t*)cpu->current_thread;
     if (!g_scheduler_ready || !current) return frame;
 
+    /* See scheduler_handle_irq(): no context switch during power-off. */
+    if (g_shutting_down) return frame;
+
     uint64_t flags = spin_lock_irqsave(&g_sched_lock);
     cpu->resched_ipi_pending = 0;
 
@@ -896,6 +906,10 @@ trap_frame_t* scheduler_reschedule_from_syscall(trap_frame_t* frame) {
     per_cpu_t* cpu = this_cpu();
     thread_t* current = (thread_t*)cpu->current_thread;
     if (!current) return frame;
+
+    /* Yield/reschedule requests are ignored while shutting down so the power
+     * path keeps the CPU until the machine actually powers off. */
+    if (g_shutting_down) return frame;
 
     uint64_t flags = spin_lock_irqsave(&g_sched_lock);
     if (current->state != THREAD_ZOMBIE) {

@@ -27,6 +27,12 @@
 #include "vmm.h"
 #include <stddef.h>
 
+extern int pxe_kern_theme_ctl(process_t* proc, uint32_t op,
+                              const pxe_theme_desc_t* desc,
+                              const char* theme_path);
+extern int pxe_kern_theme_get_current(pxe_theme_desc_t* out_desc,
+                                      char* out_path, uint32_t out_path_cap);
+
 static void syscall_pump_audio(thread_t* thread) {
     if (!audio_is_playing()) return;
     if (thread) {
@@ -1390,6 +1396,59 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
                 }
             }
             result = (int64_t)NEKO_TTF_FONT_R3_VA;
+            break;
+        }
+
+        case NEKO_SYSCALL_THEME_CTL: {
+            uint32_t op = (uint32_t)frame->rdi;
+            if (op == PXE_THEME_GET_CURRENT) {
+                pxe_theme_desc_t out_desc;
+                memset(&out_desc, 0, sizeof(out_desc));
+                char out_path[256];
+                out_path[0] = '\0';
+                int rc = pxe_kern_theme_get_current(&out_desc, out_path,
+                                                    (uint32_t)sizeof(out_path));
+                if (rc < 0) { result = rc; break; }
+                if (frame->rsi &&
+                    !process_copy_to_user(process, frame->rsi, &out_desc,
+                                          sizeof(out_desc))) {
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+                uint64_t cap = frame->r10;
+                if (frame->rdx && cap > 0) {
+                    size_t len = strlen(out_path) + 1;
+                    if (len > cap) len = (size_t)cap;
+                    if (!process_copy_to_user(process, frame->rdx, out_path, len)) {
+                        result = -NEKO_EFAULT;
+                        break;
+                    }
+                }
+                result = PXE_THEME_RC_OK;
+                break;
+            }
+            pxe_theme_desc_t desc;
+            memset(&desc, 0, sizeof(desc));
+            const pxe_theme_desc_t* dptr = NULL;
+            if (frame->rsi) {
+                if (!process_copy_from_user(process, &desc, frame->rsi,
+                                            sizeof(desc))) {
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+                dptr = &desc;
+            }
+            char kpath[256];
+            kpath[0] = '\0';
+            const char* pptr = NULL;
+            if (frame->rdx) {
+                if (!copy_user_string(process, frame->rdx, kpath, sizeof(kpath))) {
+                    result = -NEKO_EFAULT;
+                    break;
+                }
+                pptr = kpath;
+            }
+            result = pxe_kern_theme_ctl(process, op, dptr, pptr);
             break;
         }
 

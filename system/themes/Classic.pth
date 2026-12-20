@@ -1,0 +1,21 @@
+; Pixel Neko OS Theme
+[theme]
+format=1
+name=Classic
+name_zh=经典
+author=Virtual_Desktop
+builtin=1
+
+[visual]
+tier=classic
+font_aa=bitmap
+
+[desktop]
+mode=color
+color=#A8A8A8
+
+[sounds]
+scheme=wav
+startup=%SYSTEM%\sounds\startup.wav
+shutdown=%SYSTEM%\sounds\shutdown.wav
+volume=80

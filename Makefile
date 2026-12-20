@@ -98,6 +98,7 @@ C_SRCS   = kernel/core/main.c \
            kernel/ui_timer.c \
            kernel/ui_settings.c \
            kernel/ui_power.c \
+           kernel/sys_sound.c \
            kernel/firmware.c \
            kernel/desktop.c \
            drivers/bus/device.c \
@@ -198,6 +199,7 @@ PXE_SDK_DEPS = sdk/pxe_app.mk \
                sdk/libpxe/runtime_r3.c sdk/libpxe/runtime_r0.c \
                sdk/libpxe/thread.c sdk/libpxe/pthread.c sdk/libpxe/bsdsock.c \
                sdk/libpxe/gfx.c sdk/libpxe/gfx_ttf.c sdk/libpxe/str.c \
+               sdk/libpxe/theme.c sdk/include/pxe/theme.h \
                include/font_ttf_engine.h include/font_gamma_lut.h \
                third_party/freetype/neko/ftsystem_neko.c \
                third_party/freetype/neko/ft_setjmp_x64.asm \

@@ -362,14 +362,15 @@ static void pse_init_v3_defaults(pse_config_t* config, uint32_t sequence) {
     config->checksum = 0;
 }
 
-static bool read_slot(int slot, pse_config_t* config) {
-    if (slot < 0 || slot > 1 || !config) return false;
+static bool read_slot_path(const char* path, pse_config_t* config,
+                           uint16_t* out_src_version) {
+    if (!path || !path[0] || !config) return false;
     pse_config_t buffer;
     memset(&buffer, 0, sizeof(buffer));
-    int read = vfs_read_file(g_config_path[slot], (unsigned char*)&buffer,
-                             sizeof(buffer));
+    int read = vfs_read_file(path, (unsigned char*)&buffer, sizeof(buffer));
     if (read == (int)sizeof(pse_config_t) && pse_valid_v3(&buffer)) {
         *config = buffer;
+        if (out_src_version) *out_src_version = PSE_VERSION;
         return true;
     }
     if (read == (int)sizeof(pse_config_v2_t)) {
@@ -392,6 +393,7 @@ static bool read_slot(int slot, pse_config_t* config) {
         config->reserved3[0] = v2.reserved3[0];
         config->reserved3[1] = v2.reserved3[1];
         memcpy(config->tz_name, v2.tz_name, sizeof(config->tz_name));
+        if (out_src_version) *out_src_version = PSE_VERSION_V2;
         return true;
     }
     if (read == (int)sizeof(pse_config_v1_t)) {
@@ -411,9 +413,19 @@ static bool read_slot(int slot, pse_config_t* config) {
         config->tz_offset_min = 0;
         config->tz_valid = 0;
         config->tz_name[0] = '\0';
+        if (out_src_version) *out_src_version = PSE_VERSION_V1;
         return true;
     }
     return false;
+}
+
+static bool read_slot_ex(int slot, pse_config_t* config, uint16_t* out_src_version) {
+    if (slot < 0 || slot > 1) return false;
+    return read_slot_path(g_config_path[slot], config, out_src_version);
+}
+
+static bool read_slot(int slot, pse_config_t* config) {
+    return read_slot_ex(slot, config, NULL);
 }
 
 static bool pse_resolution_known(int width, int height, int bpp) {
@@ -608,50 +620,6 @@ fallback:
     g_saved_refresh_hz = old_hz;
 }
 
-static void resolve_wallpaper_path(const char* stored, char* output,
-                                   unsigned int capacity) {
-    if (!output || capacity == 0) return;
-    output[0] = '\0';
-    if (!stored || !stored[0]) return;
-    if (stored[1] == ':') {
-        copy_text(output, capacity, stored);
-    } else if (g_system_drive) {
-        make_drive_path(output, capacity, g_system_drive, stored);
-    } else {
-        copy_text(output, capacity, stored);
-    }
-}
-
-static bool apply_wallpaper(const pse_config_t* config) {
-    wallpaper_clear();
-    if (!config->wallpaper_active || !config->wallpaper_path[0]) return true;
-
-    char path[PSE_WALLPAPER_PATH_MAX + 4];
-    resolve_wallpaper_path(config->wallpaper_path, path, sizeof(path));
-    if (!file_exists(path)) {
-        log_printf("[SETTINGS] wallpaper missing: %s; using fallback\n", path);
-        return false;
-    }
-
-    image_t image;
-    memset(&image, 0, sizeof(image));
-    char error[64];
-    error[0] = '\0';
-    if (image_load_from_file(path, &image, error, sizeof(error)) != 0 ||
-        wallpaper_set_image(&image, (wallpaper_mode_t)config->wallpaper_mode) !=
-            0) {
-        log_printf("[SETTINGS] wallpaper load failed: %s; using fallback\n",
-                   error[0] ? error : path);
-        image_free(&image);
-        wallpaper_clear();
-        return false;
-    }
-    image_free(&image);
-    copy_text(g_wallpaper_path, sizeof(g_wallpaper_path),
-              config->wallpaper_path);
-    return true;
-}
-
 void settings_set_boot_mode(settings_boot_mode_t mode) {
     g_boot_mode = mode;
 }
@@ -716,18 +684,243 @@ bool settings_storage_available(void) {
            g_config_path[0][0] != '\0';
 }
 
+int settings_is_system_readonly(void) {
+    if (g_boot_mode != SETTINGS_BOOT_LOCAL) return 1;
+    if (!g_system_drive) return 1;
+    vfs_drive_t* drive = vfs_get_drive(g_system_drive);
+    if (!drive || !drive->present || !drive->mounted) return 1;
+    if (!drive->is_supported || drive->is_readonly) return 1;
+    return 0;
+}
+
+uint8_t settings_peek_sound_scheme(void) {
+    /* Peek only the committed v3 theme snapshot's sound_scheme byte without
+     * triggering a full settings_load() (boot chime selection in §6.3). */
+    static pse_config_t buffer;
+    if (!g_config_path[0][0] && !g_config_path[1][0]) return PXE_SOUND_WAV;
+    int best = -1;
+    uint32_t best_seq = 0;
+    uint8_t scheme = PXE_SOUND_WAV;
+    for (int s = 0; s < 2; s++) {
+        if (!g_config_path[s][0]) continue;
+        memset(&buffer, 0, sizeof(buffer));
+        int rd = vfs_read_file(g_config_path[s], (unsigned char*)&buffer,
+                               sizeof(buffer));
+        if (rd != (int)sizeof(pse_config_t) || !pse_valid_v3(&buffer)) continue;
+        if (best < 0 || buffer.sequence > best_seq) {
+            best = s;
+            best_seq = buffer.sequence;
+            pxe_theme_desc_t desc;
+            memcpy(&desc, (const void*)&buffer.committed_theme, sizeof(desc));
+            if (wm_theme_desc_validate(&desc)) {
+                scheme = desc.sound_scheme;
+            } else {
+                scheme = PXE_SOUND_WAV;
+            }
+        }
+    }
+    if (scheme > PXE_SOUND_SILENT) scheme = PXE_SOUND_WAV;
+    return scheme;
+}
+
+void settings_theme_on_commit(const pxe_theme_desc_t* desc, const char* theme_path) {
+    settings_set_committed_theme(desc, theme_path);
+}
+
+const char* settings_get_committed_theme_path(void) {
+    return g_theme_path;
+}
+
+static const char k_migrated_theme_name[] =
+    "\xe6\x88\x91\xe7\x9a\x84\xe4\xb8\xbb\xe9\xa2\x98"
+    " (\xe5\x8d\x87\xe7\xba\xa7\xe8\xbf\x81\xe7\xa7\xbb)";
+static const char k_migrated_theme_file[] =
+    "\xe6\x88\x91\xe7\x9a\x84\xe4\xb8\xbb\xe9\xa2\x98"
+    " (\xe5\x8d\x87\xe7\xba\xa7\xe8\xbf\x81\xe7\xa7\xbb).pth";
+
+static void make_drive_path2(char* out, unsigned int cap, char drive,
+                             const char* suffix1, const char* suffix2) {
+    if (!out || cap < 4) return;
+    out[0] = drive ? drive : 'C';
+    out[1] = ':';
+    out[2] = '\0';
+    append_text(out, cap, suffix1);
+    if (suffix2) append_text(out, cap, suffix2);
+}
+
+static void settings_ensure_builtin_themes(void) {
+    if (settings_is_system_readonly()) return;
+    char drive = g_system_drive;
+    if (!drive) return;
+    char dir[40];
+    make_drive_path2(dir, sizeof(dir), drive, "\\system\\themes", NULL);
+    vfs_dirent_t ent;
+    if (vfs_find_file(dir, &ent) != VFS_OK || !ent.is_dir) {
+        (void)vfs_mkdir(dir);
+    }
+    for (int i = 0; i < WM_THEME_BUILTIN_COUNT; i++) {
+        char path[96];
+        make_drive_path2(path, sizeof(path), drive, "\\system\\themes\\",
+                         wm_theme_builtin_filename(i));
+        if (vfs_find_file(path, &ent) == VFS_OK && !ent.is_dir) continue;
+        const char* text = wm_theme_builtin_text(i);
+        unsigned int len = (unsigned int)strlen(text);
+        if (vfs_write_file(path, (const unsigned char*)text, len) == VFS_OK) {
+            log_printf("[THEME] restored built-in theme %s\n", path);
+        } else {
+            log_printf("[THEME] failed to restore built-in theme %s\n", path);
+        }
+    }
+}
+
+static void settings_resolve_legacy_wallpaper(const pse_config_t* rec, char drive,
+                                              char* out, unsigned int cap) {
+    out[0] = '\0';
+    if (!rec || !rec->wallpaper_path[0]) return;
+    if (rec->wallpaper_path[1] == ':') {
+        copy_text(out, cap, rec->wallpaper_path);
+        return;
+    }
+    out[0] = drive ? drive : 'C';
+    out[1] = ':';
+    out[2] = '\0';
+    append_text(out, cap, rec->wallpaper_path);
+}
+
+static void settings_theme_make_migration(const pse_config_t* rec, char drive,
+                                          pxe_theme_desc_t* desc,
+                                          char* out_path, unsigned int path_cap) {
+    wm_theme_builtin_desc(1, desc);
+    copy_text(desc->theme_name, sizeof(desc->theme_name), k_migrated_theme_name);
+    desc->desktop_color = WM_DESKTOP_COLOR_DEFAULT;
+    desc->sound_scheme = PXE_SOUND_WAV;
+    desc->sound_volume = 80u;
+    if (rec->wallpaper_active && rec->wallpaper_path[0]) {
+        desc->desktop_mode = PXE_DESKTOP_MODE_WALLPAPER;
+        settings_resolve_legacy_wallpaper(rec, drive, desc->wallpaper_path,
+                                          sizeof(desc->wallpaper_path));
+        desc->wallpaper_mode = (rec->wallpaper_mode <= WP_MODE_CENTER)
+                                   ? rec->wallpaper_mode : WP_MODE_FILL;
+    } else {
+        desc->desktop_mode = PXE_DESKTOP_MODE_COLOR;
+        desc->wallpaper_path[0] = '\0';
+        desc->wallpaper_mode = WP_MODE_FILL;
+    }
+    make_drive_path2(out_path, path_cap, drive, "\\system\\themes\\",
+                     k_migrated_theme_file);
+}
+
+static void settings_theme_make_v3_default(const pse_config_t* rec, char drive,
+                                           pxe_theme_desc_t* desc,
+                                           char* out_path, unsigned int path_cap) {
+    wm_theme_builtin_desc(1, desc);
+    if (rec->wallpaper_active && rec->wallpaper_path[0]) {
+        desc->desktop_mode = PXE_DESKTOP_MODE_WALLPAPER;
+        settings_resolve_legacy_wallpaper(rec, drive, desc->wallpaper_path,
+                                          sizeof(desc->wallpaper_path));
+        desc->wallpaper_mode = (rec->wallpaper_mode <= WP_MODE_CENTER)
+                                   ? rec->wallpaper_mode : WP_MODE_FILL;
+    } else if (rec->desktop_color != WM_DESKTOP_COLOR_DEFAULT) {
+        desc->desktop_mode = PXE_DESKTOP_MODE_COLOR;
+        desc->desktop_color = rec->desktop_color & 0x00FFFFFFu;
+        desc->wallpaper_path[0] = '\0';
+    }
+    make_drive_path2(out_path, path_cap, drive, "\\system\\themes\\",
+                     wm_theme_builtin_filename(1));
+}
+
+static void settings_write_migration_file(const pxe_theme_desc_t* desc,
+                                          char drive, const char* path) {
+    if (settings_is_system_readonly() || !drive || !path || !path[0]) return;
+    char text[2048];
+    int len = wm_theme_serialize_desc(desc, drive, text, (int)sizeof(text));
+    if (len <= 0) return;
+    if (vfs_write_file(path, (const unsigned char*)text, (unsigned int)len) == VFS_OK) {
+        log_printf("[THEME] wrote migration theme %s\n", path);
+    } else {
+        log_printf("[THEME] failed to write migration theme %s\n", path);
+    }
+}
+
+/* Read-only media (LiveCD / write-protected system volume): locate a valid
+ * PIXEL.pse on any readable system partition so legacy configs can still be
+ * migrated in memory without any disk writes. */
+static int settings_find_readonly_theme_config(pse_config_t* out, uint16_t* out_ver,
+                                               char* out_drive) {
+    for (char d = 'C'; d <= 'Z'; d++) {
+        vfs_drive_t* drv = vfs_get_drive(d);
+        if (!drv || !drv->present || !drv->mounted || !drv->is_supported) continue;
+        char p0[48], p1[48];
+        make_drive_path2(p0, sizeof(p0), d, "\\system\\PIXEL.pse", NULL);
+        make_drive_path2(p1, sizeof(p1), d, "\\system\\PIXEL2.pse", NULL);
+        pse_config_t r0, r1;
+        uint16_t v0 = 0, v1 = 0;
+        bool ok0 = read_slot_path(p0, &r0, &v0);
+        bool ok1 = read_slot_path(p1, &r1, &v1);
+        if (!ok0 && !ok1) continue;
+        int sel = 0;
+        if (ok0 && ok1) sel = (r1.sequence > r0.sequence) ? 1 : 0;
+        else if (ok1) sel = 1;
+        if (out) *out = sel ? r1 : r0;
+        if (out_ver) *out_ver = sel ? v1 : v0;
+        if (out_drive) *out_drive = d;
+        return 1;
+    }
+    return 0;
+}
+
 bool settings_load(void) {
     g_saved_width = screen_w;
     g_saved_height = screen_h;
     g_saved_bpp = screen_bpp;
     if (!settings_storage_available()) {
+        /* LiveCD / read-only / installer fallback: apply the theme in memory
+         * only; never write .pth or PIXEL.pse on read-only media. */
+        if (g_boot_mode == SETTINGS_BOOT_INSTALLER) return false;
+        pxe_theme_desc_t desc;
+        char path[256];
+        path[0] = '\0';
+        char drive = (char)wm_theme_find_system_drive();
+        if (!drive) drive = 'C';
+        pse_config_t rec;
+        uint16_t srcver = 0;
+        char recdrive = 0;
+        int found = settings_find_readonly_theme_config(&rec, &srcver, &recdrive);
+        if (found) {
+            char sysdrv = recdrive ? recdrive : drive;
+            if (srcver <= PSE_VERSION_V2) {
+                settings_theme_make_migration(&rec, sysdrv, &desc, path, sizeof(path));
+                log_printf("[THEME] read-only legacy v%u config: migrated in memory only (no writes)\n",
+                           (unsigned)srcver);
+            } else {
+                pxe_theme_desc_t snap;
+                memcpy(&snap, (const void*)&rec.committed_theme, sizeof(snap));
+                copy_text(path, sizeof(path), rec.theme_path);
+                if (wm_theme_desc_validate(&snap)) {
+                    desc = snap;
+                } else {
+                    settings_theme_make_v3_default(&rec, sysdrv, &desc, path, sizeof(path));
+                }
+                log_printf("[THEME] read-only v3 config: applied in memory only (no writes)\n");
+            }
+        } else {
+            wm_theme_builtin_desc(1, &desc);
+            make_drive_path2(path, sizeof(path), drive, "\\system\\themes\\",
+                             wm_theme_builtin_filename(1));
+        }
+        (void)wm_theme_boot_apply_desc(&desc, path);
+        settings_set_committed_theme(&desc, path);
+        log_printf("[THEME] read-only/live boot: applied theme in memory only (%s)\n", path);
         return false;
     }
 
+    settings_ensure_builtin_themes();
+
     pse_config_t records[2];
     bool valid[2];
-    valid[0] = read_slot(0, &records[0]);
-    valid[1] = read_slot(1, &records[1]);
+    uint16_t srcver[2] = { 0, 0 };
+    valid[0] = read_slot_ex(0, &records[0], &srcver[0]);
+    valid[1] = read_slot_ex(1, &records[1], &srcver[1]);
     int selected = -1;
     if (valid[0] && valid[1]) {
         selected = records[1].sequence > records[0].sequence ? 1 : 0;
@@ -743,6 +936,19 @@ bool settings_load(void) {
             log_printf("[SETTINGS] no valid .pse record; using defaults\n");
             g_missing_notice_logged = true;
         }
+        /* §5.8: fresh install / missing or corrupt PIXEL.pse -> Neko Basic.pth
+         * (Neko Aurora + WAV) and commit it to PIXEL.pse v3. */
+        pxe_theme_desc_t def;
+        char path[256];
+        wm_theme_builtin_desc(1, &def);
+        make_drive_path2(path, sizeof(path), g_system_drive, "\\system\\themes\\",
+                         wm_theme_builtin_filename(1));
+        (void)wm_theme_boot_apply_desc(&def, path);
+        settings_set_committed_theme(&def, path);
+        if (!settings_is_system_readonly()) {
+            (void)settings_save();
+        }
+        log_printf("[THEME] default theme applied: Neko Basic (%s)\n", path);
         return false;
     }
 
@@ -752,10 +958,6 @@ bool settings_load(void) {
         log_printf("[SETTINGS] recovered valid .pse slot %d\n", selected + 1);
     }
     mouse_set_speed(records[selected].mouse_speed);
-    g_desktop_color = records[selected].desktop_color & 0x00FFFFFFu;
-    g_committed_theme = records[selected].committed_theme;
-    g_theme_path[0] = '\0';
-    copy_text(g_theme_path, sizeof(g_theme_path), records[selected].theme_path);
     g_clock_show_date =
         (records[selected].reserved[0] & PSE_CLOCK_HIDE_DATE) == 0;
     g_clock_show_seconds =
@@ -776,8 +978,48 @@ bool settings_load(void) {
         audio_set_muted((records[selected].reserved[0] & PSE_VOLUME_MUTED) != 0);
     }
     apply_resolution(&records[selected]);
-    if (!apply_wallpaper(&records[selected])) {
-        g_wallpaper_path[0] = '\0';
+
+    /* Theme resolution & legacy migration (§5.8). */
+    {
+        pxe_theme_desc_t desc;
+        char path[256];
+        path[0] = '\0';
+        int needs_persist = 0;
+        int needs_migration_file = 0;
+        if (srcver[selected] <= PSE_VERSION_V2) {
+            settings_theme_make_migration(&records[selected], g_system_drive,
+                                          &desc, path, sizeof(path));
+            needs_migration_file = 1;
+            needs_persist = 1;
+            log_printf("[THEME] migrating legacy v%u PIXEL.pse (%s)\n",
+                       (unsigned)srcver[selected],
+                       records[selected].wallpaper_active ? "wallpaper" : "solid #A8A8A8");
+        } else {
+            pxe_theme_desc_t snap;
+            memcpy(&snap, (const void*)&records[selected].committed_theme,
+                   sizeof(snap));
+            copy_text(path, sizeof(path), records[selected].theme_path);
+            if (wm_theme_desc_validate(&snap)) {
+                desc = snap;
+            } else {
+                settings_theme_make_v3_default(&records[selected], g_system_drive,
+                                               &desc, path, sizeof(path));
+                needs_persist = 1;
+                log_printf("[THEME] v3 config without committed snapshot; rebuilt defaults\n");
+            }
+        }
+        if (needs_migration_file) {
+            settings_write_migration_file(&desc, g_system_drive, path);
+        }
+        (void)wm_theme_boot_apply_desc(&desc, path);
+        settings_set_committed_theme(&desc, path);
+        if (needs_persist && !settings_is_system_readonly()) {
+            if (!settings_save()) {
+                log_printf("[THEME] warning: could not persist theme state\n");
+            }
+        }
+        g_committed_theme = desc;
+        copy_text(g_theme_path, sizeof(g_theme_path), path);
     }
     log_printf("[SETTINGS] loaded slot=%d seq=%u v%u mouse=%d wallpaper=%s "
                "desktop_color=0x%06x tier=%u\n",

@@ -115,6 +115,10 @@
 /* Phase 1 (Aero/TrueType): map shared read-only system TTF pool into Ring 3 */
 #define NEKO_SYSCALL_FONT_GET_SHM   102
 
+/* Phase 4: unified theme session / PIXE.pse v3 theme control */
+#define NEKO_SYSCALL_THEME_CTL      103
+#define SYS_THEME_CTL               NEKO_SYSCALL_THEME_CTL
+
 /* Window state ABI (Phase 1) */
 #define NEKO_SYSCALL_WIN_SET_STATE  28
 

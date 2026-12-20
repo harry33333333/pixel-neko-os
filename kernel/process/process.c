@@ -13,6 +13,7 @@
 #include "syscall.h"
 #include "vfs.h"
 #include "wm.h"
+#include "wm_theme.h"
 #include "pxe.h"
 #include "vm.h"
 #include "desktop.h"
@@ -710,6 +711,7 @@ int64_t process_sbrk(process_t* process, int64_t delta) {
 
 static void process_cleanup_immediate_ui_audio(uint32_t pid) {
     if (pid == 0) return;
+    wm_theme_session_on_process_exit(pid);
     wm_pxe_destroy_all_for_pid(pid);
     pxe_audio_on_process_exit(pid);
 }
@@ -729,6 +731,7 @@ void process_cleanup_runtime_resources(process_t* process) {
         }
     }
 
+    wm_theme_session_on_process_exit(process->pid);
     wm_pxe_destroy_all_for_pid(process->pid);
     pxe_audio_on_process_exit(process->pid);
 

@@ -93,4 +93,52 @@ void wm_theme_set_pref_tier(wm_theme_tier_t tier);
 /* Fill *out with the static metrics for the given tier. */
 void wm_theme_get_metrics(wm_theme_tier_t tier, wm_theme_metrics_t* out);
 
+/* ---- Phase 4: unified theme descriptors, built-in themes & session ---- */
+
+/* Built-in themes (index: 0 = Neko Crystal, 1 = Neko Basic, 2 = Classic). */
+#define WM_THEME_BUILTIN_COUNT 3
+const char* wm_theme_builtin_filename(int index);
+const char* wm_theme_builtin_text(int index);
+void wm_theme_builtin_desc(int index, pxe_theme_desc_t* out);
+int  wm_theme_find_system_drive(void);
+
+/* Validates a binary theme descriptor (size/version/enums/strings). */
+int  wm_theme_desc_validate(const pxe_theme_desc_t* desc);
+
+/* Applies a descriptor atomically (background -> blur cache -> metrics/AA).
+ * Returns PXE_THEME_RC_OK, PXE_THEME_RC_CRYSTAL_UNAVAILABLE (fell back to
+ * Basic while pref stays crystal) or a negative RC on invalid input. */
+int  wm_theme_apply_desc(const pxe_theme_desc_t* desc, const char* theme_path);
+
+/* Boot-time application (called from settings_load before wm_init). */
+int  wm_theme_boot_apply_desc(const pxe_theme_desc_t* desc, const char* theme_path);
+int  wm_theme_boot_was_applied(void);
+/* Called from wm_init to push the startup committed descriptor to sys_sound. */
+void wm_theme_boot_commit_sound(void);
+void wm_theme_boot_note_committed(const pxe_theme_desc_t* desc, const char* theme_path);
+
+/* Shared safe_mode=1 probe (Limine kernel cmdline).  Used by wm.c and by
+ * wm_theme_apply_desc() so applying/previewing a theme never clears the
+ * safe-mode Classic fallback. */
+int  wm_theme_safe_mode_requested(void);
+
+/* Kernel theme preview/commit/revert session (§5.5). */
+int  wm_theme_session_begin(uint32_t owner_pid);
+int  wm_theme_session_set(uint32_t owner_pid, const pxe_theme_desc_t* desc,
+                          const char* theme_path);
+int  wm_theme_session_commit(uint32_t owner_pid, const pxe_theme_desc_t* desc,
+                             const char* theme_path);
+int  wm_theme_session_revert(uint32_t owner_pid);
+int  wm_theme_session_apply(uint32_t owner_pid, const pxe_theme_desc_t* desc,
+                            const char* theme_path);
+void wm_theme_session_on_process_exit(uint32_t pid);
+void wm_theme_session_get_current(pxe_theme_desc_t* out_desc, char* out_path,
+                                  uint32_t out_path_cap);
+
+/* Font AA preference (PXE_FONT_AA_*) and serialization helper for migration. */
+void wm_theme_set_font_aa(uint8_t font_aa);
+uint8_t wm_theme_get_font_aa(void);
+int  wm_theme_serialize_desc(const pxe_theme_desc_t* desc, char drive,
+                             char* out, int cap);
+
 #endif /* WM_THEME_H */
