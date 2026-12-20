@@ -434,34 +434,42 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
     draw_mode_btn(surf, 174, 202, 74, 20, CP_TR(cp, "显示秒", "Seconds"),
                   cp->info.clock_show_seconds ? 1 : 0);
 
-    /* 6. System Language Switch (y=226/230) */
-    pxe_draw_text(surf, 10, 230, CP_TR(cp, "界面语言:", "Language:"), PXE_COL_BLACK);
-    draw_mode_btn(surf, 126, 226, 88, 20, "简体中文", cp->zh ? 1 : 0);
-    draw_mode_btn(surf, 222, 226, 88, 20, "English",  cp->zh ? 0 : 1);
+    /* 5b. Window Drag Mode (y=226/230) */
+    int drag_full = (cp->info.theme_pad[0] & PXE_THEME_PAD_DRAG_FULL_WIN) != 0;
+    pxe_draw_text(surf, 10, 230, CP_TR(cp, "窗口拖动:", "Win Drag:"), PXE_COL_BLACK);
+    draw_mode_btn(surf, 126, 226, 98, 20, CP_TR(cp, "显示窗口内容", "Show Contents"),
+                  drag_full ? 1 : 0);
+    draw_mode_btn(surf, 228, 226, 98, 20, CP_TR(cp, "仅显示边框", "Outline Only"),
+                  drag_full ? 0 : 1);
 
-    /* 7. Timezone and SNTP (y=250/254 and 274/278) */
-    pxe_draw_text(surf, 10, 254, CP_TR(cp, "时区:", "Timezone:"), PXE_COL_BLACK);
-    pxe_draw_button(surf, 126, 250, 22, 20, "<", 0, 1);
-    pxe_draw_bevel_box(surf, 150, 250, 156, 20, 1, PXE_COL_WHITE);
-    pxe_draw_text_small(surf, 158, 254, k_tz_names[cp->tz_index], PXE_COL_BLACK);
-    pxe_draw_button(surf, 308, 250, 22, 20, ">", 0, 1);
-    pxe_draw_text(surf, 10, 278, CP_TR(cp, "NTP 校时:", "NTP Sync:"), PXE_COL_BLACK);
-    draw_mode_btn(surf, 126, 274, 76, 20,
+    /* 6. System Language Switch (y=250/254) */
+    pxe_draw_text(surf, 10, 254, CP_TR(cp, "界面语言:", "Language:"), PXE_COL_BLACK);
+    draw_mode_btn(surf, 126, 250, 88, 20, "简体中文", cp->zh ? 1 : 0);
+    draw_mode_btn(surf, 222, 250, 88, 20, "English",  cp->zh ? 0 : 1);
+
+    /* 7. Timezone and SNTP (y=274/278 and 298/302) */
+    pxe_draw_text(surf, 10, 278, CP_TR(cp, "时区:", "Timezone:"), PXE_COL_BLACK);
+    pxe_draw_button(surf, 126, 274, 22, 20, "<", 0, 1);
+    pxe_draw_bevel_box(surf, 150, 274, 156, 20, 1, PXE_COL_WHITE);
+    pxe_draw_text_small(surf, 158, 278, k_tz_names[cp->tz_index], PXE_COL_BLACK);
+    pxe_draw_button(surf, 308, 274, 22, 20, ">", 0, 1);
+    pxe_draw_text(surf, 10, 302, CP_TR(cp, "NTP 校时:", "NTP Sync:"), PXE_COL_BLACK);
+    draw_mode_btn(surf, 126, 298, 76, 20,
                   cp->ntp_enabled ? CP_TR(cp, "已启用", "Enabled")
                                   : CP_TR(cp, "已关闭", "Disabled"),
                   cp->ntp_enabled);
-    draw_mode_btn(surf, 206, 274, 124, 20,
+    draw_mode_btn(surf, 206, 298, 124, 20,
                   CP_TR(cp, "服务器设置...", "Servers..."), 0);
 
     /* 7. Driver / VRAM / Persistence info */
-    pxe_draw_hline(surf, 10, 302, surf->width - 20, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, 10, 303, surf->width - 20, PXE_COL_WHITE);
+    pxe_draw_hline(surf, 10, 326, surf->width - 20, PXE_COL_DARK_GRAY);
+    pxe_draw_hline(surf, 10, 327, surf->width - 20, PXE_COL_WHITE);
 
     const char* drv_name = cp->caps.driver_name[0]
         ? cp->caps.driver_name
         : (cp->info.gfx_backend[0] ? cp->info.gfx_backend : "Framebuffer");
-    pxe_draw_text_small(surf, 10, 310, CP_TR(cp, "显示适配器:", "Display:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 310, drv_name,
+    pxe_draw_text_small(surf, 10, 334, CP_TR(cp, "显示适配器:", "Display:"), PXE_COL_BLACK);
+    pxe_draw_text_small(surf, 82, 334, drv_name,
                         (cp->caps.flags & PXE_DISP_FLAG_DRIVER_ACTIVE)
                             ? PXE_COL_DARK_GREEN : PXE_COL_DARK_BLUE);
 
@@ -481,8 +489,8 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
                  cp->zh ? "固定帧缓冲: %dx%d @ %dHz" : "Fixed LFB: %dx%d @ %dHz",
                  cp->caps.current_w, cp->caps.current_h, cp->caps.current_refresh_hz);
     }
-    pxe_draw_text_small(surf, 10, 328, CP_TR(cp, "能力限制:", "Limits:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 328, cap_line,
+    pxe_draw_text_small(surf, 10, 352, CP_TR(cp, "能力限制:", "Limits:"), PXE_COL_BLACK);
+    pxe_draw_text_small(surf, 82, 352, cap_line,
                         (cp->caps.flags & PXE_DISP_FLAG_DRIVER_ACTIVE)
                             ? PXE_COL_BLACK : PXE_COL_BROWN);
 
@@ -494,34 +502,34 @@ void cpanel_general_render(const cpanel_general_t* cp, const pxe_win_surface_t* 
              (sel_mask & PXE_DISP_BPP_24) ? "24b " : "",
              (sel_mask & PXE_DISP_BPP_32) ? "32b"  : "",
              (sel_mask == 0) ? CP_TR(cp, "无", "None") : "");
-    pxe_draw_text_small(surf, 10, 346, CP_TR(cp, "支持色深:", "BPP Mode:"), PXE_COL_BLACK);
-    pxe_draw_text_small(surf, 82, 346, bpp_line, PXE_COL_DARK_BLUE);
+    pxe_draw_text_small(surf, 10, 370, CP_TR(cp, "支持色深:", "BPP Mode:"), PXE_COL_BLACK);
+    pxe_draw_text_small(surf, 82, 370, bpp_line, PXE_COL_DARK_BLUE);
 
     if (cp->notice[0]) {
-        pxe_draw_text_small(surf, 10, 368, cp->notice, PXE_COL_DARK_GREEN);
+        pxe_draw_text_small(surf, 10, 392, cp->notice, PXE_COL_DARK_GREEN);
     } else if (!cp->info.settings_writable) {
-        pxe_draw_text_small(surf, 10, 368,
+        pxe_draw_text_small(surf, 10, 392,
                             CP_TR(cp, "实时模式: 设置仅在本次会话生效",
                                       "Live Mode: settings apply for this session"),
                             PXE_COL_BROWN);
     } else {
-        pxe_draw_text_small(surf, 10, 368,
+        pxe_draw_text_small(surf, 10, 392,
                             CP_TR(cp, "设置变更将持久保存至 SYSTEM.PSE",
                                       "Changes persist to SYSTEM.PSE"),
                             PXE_COL_DARK_GRAY);
     }
 
-    /* 8. Bottom Actions (y=394) */
+    /* 8. Bottom Actions (y=418) */
     if (cp->revert_sec > 0) {
         char rbuf[32];
         snprintf(rbuf, sizeof(rbuf),
                  CP_TR(cp, "%2d 秒后还原...", "Revert in %2ds..."), cp->revert_sec);
-        pxe_draw_text(surf, 12, 398, rbuf, PXE_COL_DARK_RED);
-        pxe_draw_button(surf, 188, 394, 156, 24, CP_TR(cp, "保留更改", "Keep (OK)"), 0, 1);
+        pxe_draw_text(surf, 12, 422, rbuf, PXE_COL_DARK_RED);
+        pxe_draw_button(surf, 188, 418, 156, 24, CP_TR(cp, "保留更改", "Keep (OK)"), 0, 1);
     } else {
-        pxe_draw_button(surf, 10,  394, 108, 24, CP_TR(cp, "应用模式", "Apply Mode"), 0, 1);
-        pxe_draw_button(surf, 126, 394, 108, 24, CP_TR(cp, "保存 (.pse)", "Save (.pse)"), 0, 1);
-        pxe_draw_button(surf, 242, 394, 108, 24, CP_TR(cp, "确定", "OK"), 0, 1);
+        pxe_draw_button(surf, 10,  418, 108, 24, CP_TR(cp, "应用模式", "Apply Mode"), 0, 1);
+        pxe_draw_button(surf, 126, 418, 108, 24, CP_TR(cp, "保存 (.pse)", "Save (.pse)"), 0, 1);
+        pxe_draw_button(surf, 242, 418, 108, 24, CP_TR(cp, "确定", "OK"), 0, 1);
     }
 
     /* 9. Open Dropdowns on top */
@@ -1166,8 +1174,26 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Language selector (y=226) */
-    if (pxe_point_in_rect(mx, my, 126, 226, 88, 20)) {
+    /* Window drag mode (y=226) */
+    if (pxe_point_in_rect(mx, my, 126, 226, 98, 20)) {
+        pxe_set_drag_full_window(1);
+        pxe_settings_save();
+        cpanel_general_sync(g);
+        snprintf(g->notice, sizeof(g->notice),
+                 CP_TR(g, "已启用拖动时显示窗口内容。", "Show window contents while dragging: ON."));
+        return 1;
+    }
+    if (pxe_point_in_rect(mx, my, 228, 226, 98, 20)) {
+        pxe_set_drag_full_window(0);
+        pxe_settings_save();
+        cpanel_general_sync(g);
+        snprintf(g->notice, sizeof(g->notice),
+                 CP_TR(g, "已切换为拖动时仅显示边框。", "Show window contents while dragging: OFF."));
+        return 1;
+    }
+
+    /* Language selector (y=250) */
+    if (pxe_point_in_rect(mx, my, 126, 250, 88, 20)) {
         pxe_set_language(PXE_LANG_ZH);
         pxe_settings_save();
         cpanel_general_sync(g);
@@ -1175,7 +1201,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         snprintf(g->notice, sizeof(g->notice), "界面语言已切换为简体中文。");
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 222, 226, 88, 20)) {
+    if (pxe_point_in_rect(mx, my, 222, 250, 88, 20)) {
         pxe_set_language(PXE_LANG_EN);
         pxe_settings_save();
         cpanel_general_sync(g);
@@ -1184,8 +1210,8 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Timezone selector (y=250) */
-    if (pxe_point_in_rect(mx, my, 126, 250, 22, 20)) {
+    /* Timezone selector (y=274) */
+    if (pxe_point_in_rect(mx, my, 126, 274, 22, 20)) {
         g->tz_index = (g->tz_index + CPANEL_TZ_COUNT - 1) % CPANEL_TZ_COUNT;
         if (pxe_time_set_timezone(k_tz_names[g->tz_index]) == 0) {
             pxe_settings_save();
@@ -1199,7 +1225,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         }
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 308, 250, 22, 20)) {
+    if (pxe_point_in_rect(mx, my, 308, 274, 22, 20)) {
         g->tz_index = (g->tz_index + 1) % CPANEL_TZ_COUNT;
         if (pxe_time_set_timezone(k_tz_names[g->tz_index]) == 0) {
             pxe_settings_save();
@@ -1214,12 +1240,12 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* SNTP controls (y=274) */
-    if (pxe_point_in_rect(mx, my, 126, 274, 76, 20)) {
+    /* SNTP controls (y=298) */
+    if (pxe_point_in_rect(mx, my, 126, 298, 76, 20)) {
         ntp_save(g, !g->ntp_enabled, g->ntp_servers);
         return 1;
     }
-    if (pxe_point_in_rect(mx, my, 206, 274, 124, 20)) {
+    if (pxe_point_in_rect(mx, my, 206, 298, 124, 20)) {
         g->ntp_modal = 1;
         g->scroll_y = 0;
         cpanel_edit_init(&g->ntp_edit, g->ntp_servers,
@@ -1227,9 +1253,9 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
         return 1;
     }
 
-    /* Bottom actions (y=394) */
+    /* Bottom actions (y=418) */
     if (g->revert_sec > 0) {
-        if (pxe_point_in_rect(mx, my, 188, 394, 156, 24)) {
+        if (pxe_point_in_rect(mx, my, 188, 418, 156, 24)) {
             g->revert_sec = 0;
             if (g->pending_reboot) {
                 g->restart_confirm = 1;
@@ -1252,10 +1278,10 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
             return 1;
         }
     } else {
-        if (pxe_point_in_rect(mx, my, 10, 394, 108, 24)) {
+        if (pxe_point_in_rect(mx, my, 10, 418, 108, 24)) {
             start_apply_mode(g);
             return 1;
-        } else if (pxe_point_in_rect(mx, my, 126, 394, 108, 24)) {
+        } else if (pxe_point_in_rect(mx, my, 126, 418, 108, 24)) {
             if (pxe_settings_save() == 0) {
                 snprintf(g->notice, sizeof(g->notice),
                          CP_TR(g, "已保存设置到 .pse 文件。", "Saved settings to .pse."));
@@ -1265,7 +1291,7 @@ int cpanel_general_event(cpanel_general_t* g, const pxe_event_t* ev,
                          CP_TR(g, "保存失败 (当前介质只读?)。", "Save failed (read-only medium?)."));
             }
             return 1;
-        } else if (pxe_point_in_rect(mx, my, 242, 394, 108, 24)) {
+        } else if (pxe_point_in_rect(mx, my, 242, 418, 108, 24)) {
             int tw = (g->sel_res >= 0 && g->sel_res < g->res_count)
                      ? (int)g->res_w[g->sel_res] : g->info.screen_w;
             int th = (g->sel_res >= 0 && g->sel_res < g->res_count)

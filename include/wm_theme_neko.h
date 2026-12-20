@@ -44,6 +44,20 @@ void wm_neko_draw_glass_popup(unsigned char* buf, int x, int y, int w, int h);
 /* Menu item hover highlight: 4px rounded rgba(120,160,230,0.35). */
 void wm_neko_draw_hover_item(unsigned char* buf, int x, int y, int w, int h);
 
+/* Windows-style translucent rounded glass selection / hover tile
+ * (used by desktop icons, Alt+Tab switcher rows, IME selected candidate). */
+void wm_neko_draw_selection_box(unsigned char* buf, int x, int y, int w, int h,
+                                int selected);
+
+/* Frosted glass modal dialog card (shadow + glass body + optional title bar). */
+void wm_neko_draw_dialog_card(unsigned char* buf, int x, int y, int w, int h,
+                              const char* title);
+
+/* Themed rounded crystal button for modal dialogs (style: 0=neutral, 1=primary
+ * blue, 2=danger crimson). */
+void wm_neko_draw_button(unsigned char* buf, int x, int y, int w, int h,
+                         const char* label, int style, int hovered, int pressed);
+
 /* 1px translucent highlight line helper (e.g. menubar separators). */
 void wm_neko_draw_highlight_line(unsigned char* buf, int x, int y, int w, uint32_t argb);
 

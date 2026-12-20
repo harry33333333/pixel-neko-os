@@ -21,7 +21,7 @@
 
 /* Fixed width of the legacy general/display panel inside the wider window */
 #define CPANEL_GENERAL_PANEL_W 360
-#define CPANEL_GENERAL_MIN_H   426
+#define CPANEL_GENERAL_MIN_H   450
 #define CPANEL_NET_MIN_H       360
 #define CPANEL_WIFI_MIN_H      360
 #define CPANEL_THEME_MIN_H     500

@@ -197,6 +197,208 @@ void wm_neko_draw_hover_item(unsigned char* buf, int x, int y, int w, int h) {
     rounded_fill_argb(buf, x, y, w, h, 4, NEKO_HOVER_ARG);
 }
 
+/* Windows Vista/7/10 Aero Glass style rounded selection / hover tile. */
+void wm_neko_draw_selection_box(unsigned char* buf, int x, int y, int w, int h,
+                                int selected) {
+    if (!buf || w < 6 || h < 6) return;
+    int pitch = screen_pitch;
+    int bpp = screen_bpp;
+    int r = (g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL) ? 5 : 4;
+    if (r > WM_THEME_CORNER_RADIUS) r = WM_THEME_CORNER_RADIUS;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r < 1) r = 1;
+
+    /* Vertical gradient stops (ARGB): brighter glass sheen at top. */
+    uint32_t top_r = selected ? 216u : 232u;
+    uint32_t top_g = selected ? 238u : 244u;
+    uint32_t top_b = selected ? 255u : 255u;
+    uint32_t top_a = selected ? 122u : 74u;
+
+    uint32_t bot_r = selected ? 168u : 196u;
+    uint32_t bot_g = selected ? 212u : 226u;
+    uint32_t bot_b = selected ? 252u : 252u;
+    uint32_t bot_a = selected ? 92u  : 52u;
+
+    uint32_t border_rgb = selected ? 0x0066AAE8u : 0x0096C4ECu;
+    uint32_t border_a   = selected ? 216u : 148u;
+    uint32_t hilite_a   = selected ? 150u : 112u;
+
+    int denom = (h > 1) ? (h - 1) : 1;
+    for (int py = 0; py < h; py++) {
+        int sy = y + py;
+        if (sy < 0 || sy >= screen_h) continue;
+        uint32_t fr = top_r + (uint32_t)(((int)(bot_r - top_r) * py) / denom);
+        uint32_t fg = top_g + (uint32_t)(((int)(bot_g - top_g) * py) / denom);
+        uint32_t fb = top_b + (uint32_t)(((int)(bot_b - top_b) * py) / denom);
+        uint32_t fa = top_a + (uint32_t)(((int)(bot_a - top_a) * py) / denom);
+        uint32_t fill_rgb = (fr << 16) | (fg << 8) | fb;
+
+        for (int px = 0; px < w; px++) {
+            int sx = x + px;
+            if (sx < 0 || sx >= screen_w) continue;
+            int cx = -1, cy = -1;
+            if (px < r && py < r) { cx = px; cy = py; }
+            else if (px >= w - r && py < r) { cx = w - 1 - px; cy = py; }
+            else if (px < r && py >= h - r) { cx = px; cy = h - 1 - py; }
+            else if (px >= w - r && py >= h - r) { cx = w - 1 - px; cy = h - 1 - py; }
+
+            if (cx >= 0 && cy >= 0) {
+                int mx = (cx * WM_THEME_CORNER_RADIUS) / r;
+                int my = (cy * WM_THEME_CORNER_RADIUS) / r;
+                if (mx >= WM_THEME_CORNER_RADIUS) mx = WM_THEME_CORNER_RADIUS - 1;
+                if (my >= WM_THEME_CORNER_RADIUS) my = WM_THEME_CORNER_RADIUS - 1;
+                uint32_t cov = wm_corner_alpha[my][mx];
+                if (cov > 0u) {
+                    uint32_t a = (fa * cov) / 255u;
+                    if (a > 0u) cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, fill_rgb, (int)a);
+                }
+                uint32_t oa = (border_a * (uint32_t)wm_corner_outline[my][mx]) / 255u;
+                if (oa > 0u) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, border_rgb, (int)oa);
+                }
+                uint32_t ha = (hilite_a * (uint32_t)wm_corner_highlight[my][mx]) / 255u;
+                if (ha > 0u) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, 0x00FFFFFFu, (int)ha);
+                }
+            } else {
+                cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, fill_rgb, (int)fa);
+                if (px == 0 || px == w - 1 || py == 0 || py == h - 1) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, border_rgb, (int)border_a);
+                } else if (px == 1 || px == w - 2 || py == 1 || py == h - 2) {
+                    uint32_t ha = (py == 1) ? hilite_a : (hilite_a * 2u / 3u);
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, 0x00FFFFFFu, (int)ha);
+                }
+            }
+        }
+    }
+}
+
+void wm_neko_draw_dialog_card(unsigned char* buf, int x, int y, int w, int h,
+                              const char* title) {
+    if (!buf || w <= 0 || h <= 0) return;
+    int pitch = screen_pitch;
+    int bpp = screen_bpp;
+    wm_neko_draw_shadow(buf, x, y, w, h);
+    wm_neko_draw_glass_popup(buf, x, y, w, h);
+
+    /* Subtle inner glass specular highlight along top/sides/bottom. */
+    int r = WM_THEME_CORNER_RADIUS;
+    if (w > r * 2) {
+        cpu_blend_argb_rect(buf, pitch, bpp, x + r, y + 1, w - r * 2, 1, 0x90FFFFFFu);
+        cpu_blend_argb_rect(buf, pitch, bpp, x + r, y + h - 2, w - r * 2, 1, 0x55FFFFFFu);
+    }
+    if (h > r * 2) {
+        cpu_blend_argb_rect(buf, pitch, bpp, x + 1, y + r, 1, h - r * 2, 0x60FFFFFFu);
+        cpu_blend_argb_rect(buf, pitch, bpp, x + w - 2, y + r, 1, h - r * 2, 0x60FFFFFFu);
+    }
+
+    if (title && title[0] && h >= 32) {
+        int hdr_h = 28;
+        /* Soft translucent sheen on header band. */
+        cpu_blend_argb_rect(buf, pitch, bpp, x + 2, y + 2, w - 4, hdr_h - 2, 0x30FFFFFFu);
+        cpu_blend_argb_rect(buf, pitch, bpp, x + 2, y + hdr_h, w - 4, 1, 0x26000000u);
+        cpu_blend_argb_rect(buf, pitch, bpp, x + 2, y + hdr_h + 1, w - 4, 1, 0x70FFFFFFu);
+
+        int fpx = g_theme.title_font_px > 0 ? g_theme.title_font_px : 13;
+        uint32_t flags = neko_text_flags(1, 0);
+        char clipped[128];
+        neko_clip_title(title, w - 24, fpx, flags, clipped, sizeof(clipped));
+        int ty = y + (hdr_h - fpx) / 2;
+        if (ty < y + 4) ty = y + 4;
+        font_draw_text_ttf(buf, x + 12, ty, clipped, 0x001A1E2Au, fpx, flags);
+    }
+}
+
+void wm_neko_draw_button(unsigned char* buf, int x, int y, int w, int h,
+                         const char* label, int style, int hovered, int pressed) {
+    if (!buf || w < 8 || h < 8) return;
+    int pitch = screen_pitch;
+    int bpp = screen_bpp;
+    int r = (g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL) ? 5 : 4;
+    if (r > WM_THEME_CORNER_RADIUS) r = WM_THEME_CORNER_RADIUS;
+
+    uint32_t top_rgb, bot_rgb, border_argb, text_rgb;
+    if (style == 1) { /* primary accent blue */
+        if (pressed)      { top_rgb = 0x2B6DC4u; bot_rgb = 0x2258A8u; }
+        else if (hovered) { top_rgb = 0x559EF8u; bot_rgb = 0x357EE0u; }
+        else              { top_rgb = 0x4590F0u; bot_rgb = 0x2D74D4u; }
+        border_argb = 0xCC1E55A0u;
+        text_rgb    = 0x00FFFFFFu;
+    } else if (style == 2) { /* danger crimson */
+        if (pressed)      { top_rgb = 0xB83232u; bot_rgb = 0x992424u; }
+        else if (hovered) { top_rgb = 0xEC5E5Eu; bot_rgb = 0xD43E3Eu; }
+        else              { top_rgb = 0xE04C4Cu; bot_rgb = 0xC43434u; }
+        border_argb = 0xCC8F2020u;
+        text_rgb    = 0x00FFFFFFu;
+    } else { /* neutral frosted glass */
+        if (pressed)      { top_rgb = 0xD2DAE6u; bot_rgb = 0xC4CEDEu; }
+        else if (hovered) { top_rgb = 0xF6FAFFu; bot_rgb = 0xE2EEFCu; }
+        else              { top_rgb = 0xF8FAFCu; bot_rgb = 0xE6ECF4u; }
+        border_argb = hovered ? 0xB05A94D8u : 0x70000000u;
+        text_rgb    = 0x001A1E2Au;
+    }
+
+    uint32_t tr = (top_rgb >> 16) & 0xFFu, tg = (top_rgb >> 8) & 0xFFu, tb = top_rgb & 0xFFu;
+    uint32_t br = (bot_rgb >> 16) & 0xFFu, bg = (bot_rgb >> 8) & 0xFFu, bb = bot_rgb & 0xFFu;
+    uint32_t ba = (border_argb >> 24) & 0xFFu;
+    uint32_t brgb = border_argb & 0x00FFFFFFu;
+    int denom = (h > 1) ? (h - 1) : 1;
+
+    for (int py = 0; py < h; py++) {
+        int sy = y + py;
+        if (sy < 0 || sy >= screen_h) continue;
+        uint32_t cr = tr + (uint32_t)(((int)(br - tr) * py) / denom);
+        uint32_t cg = tg + (uint32_t)(((int)(bg - tg) * py) / denom);
+        uint32_t cb = tb + (uint32_t)(((int)(bb - tb) * py) / denom);
+        uint32_t rgb = (cr << 16) | (cg << 8) | cb;
+        for (int px = 0; px < w; px++) {
+            int sx = x + px;
+            if (sx < 0 || sx >= screen_w) continue;
+            int cx = -1, cy = -1;
+            if (px < r && py < r) { cx = px; cy = py; }
+            else if (px >= w - r && py < r) { cx = w - 1 - px; cy = py; }
+            else if (px < r && py >= h - r) { cx = px; cy = h - 1 - py; }
+            else if (px >= w - r && py >= h - r) { cx = w - 1 - px; cy = h - 1 - py; }
+            if (cx >= 0 && cy >= 0) {
+                int mx = (cx * WM_THEME_CORNER_RADIUS) / r;
+                int my = (cy * WM_THEME_CORNER_RADIUS) / r;
+                if (mx >= WM_THEME_CORNER_RADIUS) mx = WM_THEME_CORNER_RADIUS - 1;
+                if (my >= WM_THEME_CORNER_RADIUS) my = WM_THEME_CORNER_RADIUS - 1;
+                uint32_t cov = wm_corner_alpha[my][mx];
+                if (cov > 0u) cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, rgb, (int)cov);
+                uint32_t oa = (ba * (uint32_t)wm_corner_outline[my][mx]) / 255u;
+                if (oa > 0u) cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, brgb, (int)oa);
+                if (!pressed) {
+                    uint32_t ha = (120u * (uint32_t)wm_corner_highlight[my][mx]) / 255u;
+                    if (ha > 0u) cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, 0x00FFFFFFu, (int)ha);
+                }
+            } else {
+                cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, rgb, 240);
+                if (px == 0 || px == w - 1 || py == 0 || py == h - 1) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, brgb, (int)ba);
+                } else if (!pressed && py == 1) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, 0x00FFFFFFu, 115);
+                } else if (!pressed && py < h / 2 && style != 0) {
+                    cpu_blend_weighted_pixel(buf, pitch, bpp, sx, sy, 0x00FFFFFFu, 28);
+                }
+            }
+        }
+    }
+
+    if (label && label[0]) {
+        int fpx = g_theme.menu_font_px > 0 ? g_theme.menu_font_px : 13;
+        uint32_t flags = neko_text_flags(0, 0);
+        int tw = font_measure_text_ttf(label, fpx, flags);
+        if (tw <= 0) tw = font_text_width(label);
+        int tx = x + (w - tw) / 2;
+        int ty = y + (h - fpx) / 2 + (pressed ? 1 : 0);
+        if (tx < x + 4) tx = x + 4;
+        if (ty < y + 2) ty = y + 2;
+        font_draw_text_ttf(buf, tx, ty, label, text_rgb, fpx, flags);
+    }
+}
+
 /* Pure integer ARGB lerp between the normal and hover bead atlas bitmaps
  * (progress 0..4 = 3-4 frame smooth hover glow/fade). */
 static uint32_t neko_lerp_argb(uint32_t a, uint32_t b, int extra) {

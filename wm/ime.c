@@ -1,6 +1,9 @@
 #include "ime.h"
 #include "ime_core.h"
 #include "wm.h"
+#include "wm_theme.h"
+#include "wm_theme_neko.h"
+#include "compositor_cpu.h"
 #include "font.h"
 #include "utf8.h"
 #include "vfs.h"
@@ -867,6 +870,61 @@ void ime_draw_popup(unsigned char* v, int anchor_x, int anchor_y) {
     g_popup_y = py;
     g_popup_w = pw;
     g_popup_h = ph;
+
+    if (g_theme.glass) {
+        int fpx = g_theme.menu_font_px > 0 ? g_theme.menu_font_px : 13;
+        uint32_t tflags = (screen_bpp >= 24) ? FONT_FLAG_CLEARTYPE : FONT_FLAG_GRAYSCALE;
+
+        wm_neko_draw_shadow(v, px, py, pw, ph);
+        wm_neko_draw_glass_popup(v, px, py, pw, ph);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, px + 4, py + 1, pw - 8, 1, 0x80FFFFFFu);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, px + 6, py + 22, pw - 12, 1, 0x26000000u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, px + 6, py + 23, pw - 12, 1, 0x60FFFFFFu);
+
+        char raw_disp[48];
+        utf8_clip_by_pixels(g_raw, pw - 68, 0, raw_disp, sizeof(raw_disp));
+        font_draw_text_ttf(v, px + 8, py + 4, raw_disp, 0x001E56A8u, fpx, tflags | FONT_FLAG_BOLD);
+        int rw = font_measure_text_ttf(raw_disp, fpx, tflags | FONT_FLAG_BOLD);
+        if (rw <= 0) rw = font_text_width(raw_disp);
+        int cur_x = px + 8 + rw;
+        if (cur_x < px + pw - 56) {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, cur_x + 2, py + 4, 1, 14, 0xCC2870D0u);
+        }
+
+        int total_pages = (g_cand_count + IME_PAGE_SIZE - 1) / IME_PAGE_SIZE;
+        if (total_pages < 1) total_pages = 1;
+        char pind[24];
+        int pi = 0;
+        pind[pi++] = '<';
+        pind[pi++] = ' ';
+        pi += append_uint_str(pind + pi, g_cand_page + 1);
+        pind[pi++] = '/';
+        pi += append_uint_str(pind + pi, total_pages);
+        pind[pi++] = ' ';
+        pind[pi++] = '>';
+        pind[pi] = '\0';
+        int piw = font_measure_text_ttf(pind, 11, tflags);
+        if (piw <= 0) piw = font_text_width_small(pind);
+        font_draw_text_ttf(v, px + pw - piw - 8, py + 5, pind, 0x00586070u, 11, tflags);
+
+        int cx = px + 8;
+        for (int i = 0; i < on_page; i++) {
+            int lw = font_measure_text_ttf(labels[i], fpx, tflags);
+            if (lw <= 0) lw = font_text_width(labels[i]);
+            if (cx + lw + 8 > px + pw - 4) break;
+            g_cand_hit_x0[i] = cx - 4;
+            g_cand_hit_x1[i] = cx + lw + 6;
+            if (i == g_cand_sel) {
+                wm_neko_draw_selection_box(v, cx - 4, py + 24, lw + 8, 19, 1);
+                font_draw_text_ttf(v, cx, py + 26, labels[i], 0x00102850u, fpx,
+                                   tflags | FONT_FLAG_BOLD);
+            } else {
+                font_draw_text_ttf(v, cx, py + 26, labels[i], 0x001E222Eu, fpx, tflags);
+            }
+            cx += lw + 12;
+        }
+        return;
+    }
 
     /* Drop shadow + beveled white card */
     for (int y = py + 2; y < py + ph + 2; y++) {

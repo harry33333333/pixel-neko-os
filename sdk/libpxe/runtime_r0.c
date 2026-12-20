@@ -114,6 +114,12 @@ int pxe_system_reboot(void) {
                                    (const char*)0) : -1;
 }
 
+int pxe_set_drag_full_window(int enabled) {
+    return (__pxe_r0_api && __pxe_r0_api->sys_config)
+        ? __pxe_r0_api->sys_config(PXE_CFG_SET_DRAG_FULL_WIN, enabled ? 1 : 0, 0,
+                                   (const char*)0) : -1;
+}
+
 int pxe_system_shutdown(void) {
     return (__pxe_r0_api && __pxe_r0_api->sys_config)
         ? __pxe_r0_api->sys_config(PXE_CFG_SYSTEM_SHUTDOWN, 0, 0,

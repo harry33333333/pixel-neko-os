@@ -21,7 +21,7 @@
 #define WM_GPU_MAX_CLOSE_ANIMS 4
 
 /* Window open/close transition veil colours (pure integer fade). */
-#define WM_GPU_ANIM_OPEN_RGB   0x00E8F0FFu
+#define WM_GPU_ANIM_OPEN_RGB   0x0032405Au
 #define WM_GPU_ANIM_CLOSE_RGB  0x0032405Au
 
 typedef struct {

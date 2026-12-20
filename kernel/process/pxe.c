@@ -392,7 +392,8 @@ int pxe_kern_get_basic_sysinfo(pxe_basic_sysinfo_t* out) {
     out->desktop_color      = g_desktop_color & 0x00FFFFFFu;
     out->ui_theme_pref      = (uint8_t)wm_theme_get_pref_tier();
     out->ui_theme_active    = (uint8_t)wm_theme_get_active_tier();
-    out->theme_pad[0]       = 0;
+    out->theme_pad[0]       = (uint8_t)(settings_get_drag_full_window()
+                                        ? PXE_THEME_PAD_DRAG_FULL_WIN : 0u);
     out->theme_pad[1]       = 0;
     {
         uint32_t online_cpus = smp_get_online_cpus();
@@ -660,6 +661,9 @@ int pxe_kern_sys_config(process_t* proc, int cmd, int arg0, int arg1, const char
             return 0;
         case PXE_CFG_SET_MOUSE_SPEED:
             settings_set_mouse_speed(arg0);
+            return 0;
+        case PXE_CFG_SET_DRAG_FULL_WIN:
+            settings_set_drag_full_window(arg0 != 0);
             return 0;
         case PXE_CFG_SET_LANG:
             settings_set_language_zh(arg0 != 0);

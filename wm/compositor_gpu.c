@@ -1171,6 +1171,13 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                      w->client_h,
                                      ((uint32_t)w->open_veil_alpha << 24) |
                                      WM_GPU_ANIM_OPEN_RGB);
+                uint32_t ba = (uint32_t)w->open_veil_alpha * 2u;
+                if (ba > 255u) ba = 255u;
+                ops->draw_quad_solid(w->client_x, w->client_y, w->client_w, 1,
+                                     (ba << 24) | 0x00FFFFFFu);
+                ops->draw_quad_solid(w->client_x, w->client_y + w->client_h - 1,
+                                     w->client_w, 1,
+                                     (ba << 24) | 0x00D8E0F0u);
             }
             continue;
         }
@@ -1221,6 +1228,13 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
             ops->draw_quad_solid(w->frame_x, w->frame_y, w->frame_w, w->frame_h,
                                  ((uint32_t)w->open_veil_alpha << 24) |
                                  WM_GPU_ANIM_OPEN_RGB);
+            uint32_t ba = (uint32_t)w->open_veil_alpha * 2u;
+            if (ba > 255u) ba = 255u;
+            ops->draw_quad_solid(w->frame_x, w->frame_y, w->frame_w, 1,
+                                 (ba << 24) | 0x00FFFFFFu);
+            ops->draw_quad_solid(w->frame_x, w->frame_y + w->frame_h - 1,
+                                 w->frame_w, 1,
+                                 (ba << 24) | 0x00D8E0F0u);
         }
     }
 

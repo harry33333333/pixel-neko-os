@@ -721,12 +721,21 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         stub_last_update_w = bw;
         stub_last_update_h = bh;
         if (s && s->mobid) {
-            size_t row = (size_t)s->w * 4U;
-            for (int r = 0; r < bh; r++) {
-                for (int c = 0; c < bw; c++) {
-                    uint32_t v = stub_mob_read32(s->mobid,
-                        (size_t)(unsigned int)(y + r) * row + (size_t)(unsigned int)(x + c) * 4U);
-                    s->px[(size_t)(y + r) * (size_t)s->w + (size_t)(x + c)] = v;
+            if (s->format == SVGA3D_BUFFER) {
+                /* 1-byte elements (e.g. vertex buffers): copy dword-aligned spans. */
+                uint8_t* dst = (uint8_t*)s->px;
+                for (int c = 0; c + 4 <= bw; c += 4) {
+                    uint32_t v = stub_mob_read32(s->mobid, (size_t)(unsigned int)(x + c));
+                    memcpy(dst + (size_t)(unsigned int)(x + c), &v, 4);
+                }
+            } else {
+                size_t row = (size_t)s->w * 4U;
+                for (int r = 0; r < bh; r++) {
+                    for (int c = 0; c < bw; c++) {
+                        uint32_t v = stub_mob_read32(s->mobid,
+                            (size_t)(unsigned int)(y + r) * row + (size_t)(unsigned int)(x + c) * 4U);
+                        s->px[(size_t)(y + r) * (size_t)s->w + (size_t)(x + c)] = v;
+                    }
                 }
             }
         }
@@ -749,8 +758,14 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         break;
     }
     case SVGA3D_CMD_DEFINE_GB_CONTEXT:
-    case SVGA3D_CMD_BIND_GB_CONTEXT:
         break;
+    case SVGA3D_CMD_BIND_GB_CONTEXT: {
+        uint32_t mobid = w[3];
+        /* Real VMware requires the context MOB to be >= SVGA3D_CONTEXT_DATA_SIZE. */
+        CHECK(mobid < STUB_MAX_MOB && vgpu_mobs[mobid].used &&
+              vgpu_mobs[mobid].size >= 32768U);
+        break;
+    }
     case SVGA3D_CMD_DEFINE_GB_SHADER: {
         uint32_t shid = w[2];
         if (shid < 64) {
@@ -809,23 +824,35 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
     case SVGA3D_CMD_SURFACE_DMA: {
         uint32_t gmr = w[2], off = w[3], pitch = w[4], sid = w[5], transfer = w[8];
         vgpu_surf_t* s = stub_surf(sid);
-        if (!s) break;
+        /* SVGA3dCmdSurfaceDMA must include at least one trailing SVGA3dCopyBox. */
+        CHECK(total >= 18U);
+        if (!s || total < 18U) break;
+        int bx = (int)w[9], by = (int)w[10], bw = (int)w[12], bh = (int)w[13];
         if (transfer == SVGA3D_WRITE_HOST_VRAM) {
             stub_dma_writes++;
-            stub_dma_write_pixels += (unsigned int)(s->w * s->h);
-            for (int r = 0; r < s->h; r++) {
-                for (int c = 0; c < s->w; c++) {
-                    uint32_t v = stub_gmr_read32(gmr,
-                        (size_t)off + (size_t)(unsigned int)r * pitch + (size_t)(unsigned int)c * 4U);
-                    s->px[(size_t)r * (size_t)s->w + (size_t)c] = v;
+            if (s->format == SVGA3D_BUFFER) {
+                uint8_t* dst = (uint8_t*)s->px;
+                stub_dma_write_pixels += (unsigned int)(bw / 4);
+                for (int c = 0; c + 4 <= bw; c += 4) {
+                    uint32_t v = stub_gmr_read32(gmr, (size_t)off + (size_t)(unsigned int)(bx + c));
+                    memcpy(dst + (size_t)(unsigned int)(bx + c), &v, 4);
+                }
+            } else {
+                stub_dma_write_pixels += (unsigned int)(bw * bh);
+                for (int r = 0; r < bh; r++) {
+                    for (int c = 0; c < bw; c++) {
+                        uint32_t v = stub_gmr_read32(gmr,
+                            (size_t)off + (size_t)(unsigned int)r * pitch + (size_t)(unsigned int)c * 4U);
+                        s->px[(size_t)(by + r) * (size_t)s->w + (size_t)(bx + c)] = v;
+                    }
                 }
             }
         } else {
             stub_dma_reads++;
-            stub_dma_read_pixels += (unsigned int)(s->w * s->h);
-            for (int r = 0; r < s->h; r++) {
-                for (int c = 0; c < s->w; c++) {
-                    uint32_t v = s->px[(size_t)r * (size_t)s->w + (size_t)c];
+            stub_dma_read_pixels += (unsigned int)(bw * bh);
+            for (int r = 0; r < bh; r++) {
+                for (int c = 0; c < bw; c++) {
+                    uint32_t v = s->px[(size_t)(by + r) * (size_t)s->w + (size_t)(bx + c)];
                     if (stub_corrupt_readback) v ^= 0x00010101U;
                     stub_gmr_write32(gmr,
                         (size_t)off + (size_t)(unsigned int)r * pitch + (size_t)(unsigned int)c * 4U, v);
@@ -872,10 +899,22 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         stub_rt_w = (int)w[5];
         stub_rt_h = (int)w[6];
         break;
+    case SVGA3D_CMD_SETZRANGE:
+    case SVGA3D_CMD_SETSCISSORRECT:
+        break;
     case SVGA3D_CMD_CLEAR: {
         vgpu_surf_t* s = stub_surf(stub_cur_rt_sid);
-        if (s && (w[3] & 1U)) {
-            for (int i = 0; i < s->w * s->h; i++) s->px[i] = w[4];
+        /* SVGA3dCmdClear only clears rects appended after the 20-byte header. */
+        CHECK(total >= 11U);
+        if (s && total >= 11U && (w[3] & 1U)) {
+            int rx = (int)w[7], ry = (int)w[8], rw = (int)w[9], rh = (int)w[10];
+            for (int y = ry; y < ry + rh && y < s->h; y++) {
+                if (y < 0) continue;
+                for (int x = rx; x < rx + rw && x < s->w; x++) {
+                    if (x < 0) continue;
+                    s->px[(size_t)y * (size_t)s->w + (size_t)x] = w[4];
+                }
+            }
         }
         break;
     }
@@ -904,7 +943,12 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         }
         const uint32_t* rng = d0 + nd * 9;
         vgpu_surf_t* vb = stub_surf(pos_sid);
-        if (have_pos && vb && rng[0] == 5U && rng[1] == 2U) {
+        /* Real VMware requires VB format == SVGA3D_BUFFER and non-indexed draws
+         * to pass indexArray.surfaceId == SVGA3D_INVALID_ID (never sid 0). */
+        CHECK(vb != NULL && vb->format == SVGA3D_BUFFER);
+        CHECK(rng[2] == SVGA3D_INVALID_ID);
+        if (have_pos && vb && vb->format == SVGA3D_BUFFER &&
+            rng[0] == 5U && rng[1] == 2U && rng[2] == SVGA3D_INVALID_ID) {
             stub_vertex_t v[4];
             memset(v, 0, sizeof(v));
             for (int i = 0; i < 4; i++) {
@@ -2418,6 +2462,13 @@ static void test_gb_win7_zero_hwversion_allow_2d(void) {
         CHECK((ops->get_caps() & PDV_GFX_CAP_DWM_BLUR) != 0U);
         CHECK(ops->has_faulted() == 0);
     }
+    /* Verify ps_blur_separable reads weights from c1 (reg 1), never c0. */
+    unsigned int c1_reads = 0;
+    for (unsigned int i = 0; i < sizeof(svga3d_ps_blur_separable) / sizeof(uint32_t); i++) {
+        uint32_t t = svga3d_ps_blur_separable[i];
+        if (t == 0xA0000001U || t == 0xA0550001U || t == 0xA0AA0001U) c1_reads++;
+    }
+    CHECK(c1_reads == 5U);
 }
 
 int main(void) {

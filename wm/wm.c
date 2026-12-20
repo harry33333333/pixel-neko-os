@@ -152,6 +152,8 @@ typedef struct {
     int             dirty_rw;
     int             dirty_rh;
     uint32_t        open_anim_start; /* tick when the open fade started (0=none) */
+    uint32_t        open_anim_create_tick; /* tick at window creation (timeout guard) */
+    uint8_t         open_anim_pending;     /* waiting for first frame present */
     uint8_t         hover_anim[3];   /* 0..4 smooth bead hover progress */
     uint32_t        create_seq;      /* unique per window instance (GPU token) */
     pxe_event_t     ev_queue[WM_EV_QUEUE_CAP];
@@ -173,10 +175,12 @@ static int g_mouse_x = -1;
 static int g_mouse_y = -1;
 static int g_hover_btn_win = -1;
 static int g_hover_btn = 0;
+static int g_hover_icon = -1;
+static int in_icon(int mx, int my, int i);
 static int g_first_frame_drawn = 0;
 static int g_first_frame_notified = 0;
 
-#define WM_ANIM_TICKS        12   /* ~120 ms at the 100 Hz tick */
+#define WM_ANIM_TICKS        15   /* ~150 ms at the 100 Hz tick */
 #define WM_HOVER_ANIM_MAX    4    /* 4 animation steps */
 #define WM_CLOSE_ANIM_MAX    4
 typedef struct {
@@ -205,11 +209,13 @@ static inline uint32_t wm_anim_now(void) {
 }
 
 static int wm_open_veil_alpha(const wm_dyn_win_t* dw) {
-    if (!dw || !dw->open_anim_start || !wm_animations_enabled()) return 0;
+    if (!dw || !wm_animations_enabled()) return 0;
+    if (dw->open_anim_pending && !dw->open_anim_start) return 120;
+    if (!dw->open_anim_start) return 0;
     uint32_t now = wm_anim_now();
     uint32_t elapsed = now >= dw->open_anim_start ? now - dw->open_anim_start : 0;
     if (elapsed >= WM_ANIM_TICKS) return 0;
-    int alpha = (int)((WM_ANIM_TICKS - elapsed) * 130u / WM_ANIM_TICKS);
+    int alpha = (int)((WM_ANIM_TICKS - elapsed) * 120u / WM_ANIM_TICKS);
     return alpha > 0 ? alpha : 0;
 }
 
@@ -460,7 +466,7 @@ static int desktop_rename_ok_pressed=0;
 static int desktop_rename_cancel_pressed=0;
 
 static void icon(unsigned char* v, int x, int y, int desktop_index,
-                 unsigned char bg, const char* lb, int sel, bool shortcut);
+                 unsigned char bg, const char* lb, int sel, int hovered, bool shortcut);
 
 static unsigned char cmos_read(unsigned char a){outb(0x70,a);return inb(0x71);}
 static int bcd_to_int(unsigned char b){return(b>>4)*10+(b&0x0F);}
@@ -933,14 +939,44 @@ static void draw_volume_popup(unsigned char* v) {
     int track_y = y + 28;
     int track_w = 8;
     int track_h = 78;
+    int eff_vol = audio_is_muted() ? 0 : volume;
+    int thumb_y = track_y + track_h - 1 -
+                  (eff_vol * (track_h - 1) + 50) / 100;
+    int button_x = x + 5;
+    int button_y = y + 114;
+
+    if (g_theme.glass) {
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, track_x + 1, track_y,
+                            track_w - 2, track_h, 0x40000000u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, track_x + 2, track_y + 1,
+                            track_w - 4, track_h - 2, 0x50FFFFFFu);
+        if (eff_vol > 0) {
+            int fill_top = thumb_y;
+            if (fill_top < track_y + 1) fill_top = track_y + 1;
+            int fill_h = (track_y + track_h - 1) - fill_top;
+            if (fill_h > 0) {
+                cpu_blend_argb_rect(v, screen_pitch, screen_bpp, track_x + 2, fill_top,
+                                    track_w - 4, fill_h, 0xE03A86E8u);
+            }
+        }
+        int ty0 = thumb_y - 4;
+        if (ty0 < track_y) ty0 = track_y;
+        if (ty0 + 9 > track_y + track_h) ty0 = track_y + track_h - 9;
+        wm_neko_draw_button(v, track_x - 5, ty0, track_w + 10, 9, NULL, 0,
+                            volume_drag_active ? 1 : 0, 0);
+        int mhov = (g_mouse_x >= button_x && g_mouse_x < button_x + 46 &&
+                    g_mouse_y >= button_y && g_mouse_y < button_y + 22);
+        wm_neko_draw_button(v, button_x, button_y, 46, 22,
+                            WM_TR("静音", "Mute"),
+                            audio_is_muted() ? 1 : 0, mhov, 0);
+        return;
+    }
+
     for (int py = track_y; py < track_y + track_h; py++) {
         for (int px = track_x; px < track_x + track_w; px++) {
             PUT_PIXEL(v, px, py, 8);
         }
     }
-    int eff_vol = audio_is_muted() ? 0 : volume;
-    int thumb_y = track_y + track_h - 1 -
-                  (eff_vol * (track_h - 1) + 50) / 100;
     if (eff_vol > 0) {
         int fill_top = thumb_y;
         if (fill_top < track_y + 1) fill_top = track_y + 1;
@@ -959,8 +995,6 @@ static void draw_volume_popup(unsigned char* v) {
         }
     }
 
-    int button_x = x + 5;
-    int button_y = y + 114;
     for (int py = button_y; py < button_y + 22; py++) {
         for (int px = button_x; px < button_x + 46; px++) {
             PUT_PIXEL(v, px, py,
@@ -1175,10 +1209,108 @@ static unsigned char desktop_fallback_icon(const desktop_item_t* item) {
                      (sizeof(alternate) / sizeof(alternate[0]))];
 }
 
+static void wrap_desktop_label_ttf(const char* label, int fpx, uint32_t flags,
+                                   int max_px, char* line1, char* line2) {
+    line1[0] = '\0';
+    line2[0] = '\0';
+    if (!label || !label[0]) return;
+    int full_w = font_measure_text_ttf(label, fpx, flags);
+    if (full_w <= 0) {
+        wrap_desktop_label(label, line1, line2);
+        return;
+    }
+    if (full_w <= max_px) {
+        strncpy(line1, label, 47);
+        line1[47] = '\0';
+        return;
+    }
+    const char* p = label;
+    const char* last_space = NULL;
+    const char* fit_end = label;
+    char tmp[64];
+    while (*p) {
+        const char* prev = p;
+        uint32_t cp = utf8_decode_next(&p);
+        if (cp == 0u) break;
+        size_t len = (size_t)(p - label);
+        if (len >= sizeof(tmp)) break;
+        memcpy(tmp, label, len);
+        tmp[len] = '\0';
+        if (font_measure_text_ttf(tmp, fpx, flags) > max_px) break;
+        fit_end = p;
+        if (cp == ' ') last_space = prev;
+    }
+    const char* split_end = (last_space && last_space > label) ? last_space : fit_end;
+    if (split_end == label && *label) {
+        const char* one = label;
+        (void)utf8_decode_next(&one);
+        split_end = one;
+    }
+    size_t len1 = (size_t)(split_end - label);
+    while (len1 > 0 && label[len1 - 1] == ' ') len1--;
+    if (len1 > 47) len1 = 47;
+    for (size_t i = 0; i < len1; i++) line1[i] = label[i];
+    line1[len1] = '\0';
+
+    const char* rest = split_end;
+    while (*rest == ' ') rest++;
+    if (*rest) {
+        size_t used = 0;
+        const char* rp = rest;
+        while (*rp) {
+            const char* rprev = rp;
+            uint32_t cp = utf8_decode_next(&rp);
+            if (cp == 0u) break;
+            size_t adv = (size_t)(rp - rprev);
+            if (used + adv >= 47) break;
+            memcpy(tmp, rest, used + adv);
+            tmp[used + adv] = '\0';
+            if (font_measure_text_ttf(tmp, fpx, flags) > max_px) break;
+            used += adv;
+        }
+        if (used == 0 && *rest) {
+            const char* one = rest;
+            (void)utf8_decode_next(&one);
+            used = (size_t)(one - rest);
+            if (used > 47) used = 47;
+        }
+        memcpy(line2, rest, used);
+        line2[used] = '\0';
+    }
+}
+
 static void icon(unsigned char* v, int x, int y, int desktop_index,
-                 unsigned char bg, const char* lb, int sel, bool shortcut)
+                 unsigned char bg, const char* lb, int sel, int hovered, bool shortcut)
 {
-    if (sel) {
+    char line1[48];
+    char line2[48];
+    line1[0] = '\0';
+    line2[0] = '\0';
+    int neko_fpx = 12;
+    uint32_t neko_flags = wm_ttf_flags(FONT_FLAG_GLOW);
+    int tw1 = 0, tw2 = 0;
+
+    if (g_theme.glass) {
+        if (lb) {
+            wrap_desktop_label_ttf(lb, neko_fpx, neko_flags, 66, line1, line2);
+            tw1 = line1[0] ? font_measure_text_ttf(line1, neko_fpx, neko_flags) : 0;
+            tw2 = line2[0] ? font_measure_text_ttf(line2, neko_fpx, neko_flags) : 0;
+            if (tw1 <= 0 && line1[0]) tw1 = font_text_width(line1);
+            if (tw2 <= 0 && line2[0]) tw2 = font_text_width(line2);
+        }
+        if (sel || hovered) {
+            int max_tw = tw1 > tw2 ? tw1 : tw2;
+            int tile_w = max_tw + 14;
+            if (tile_w < 64) tile_w = 64;
+            if (tile_w > 82) tile_w = 82;
+            int tile_x = x + 16 - tile_w / 2;
+            if (tile_x < 0) tile_x = 0;
+            if (tile_x + tile_w > screen_w) tile_x = screen_w - tile_w;
+            int tile_y = y - 4;
+            int tile_h = line2[0] ? 68 : 54;
+            wm_neko_draw_selection_box(v, tile_x, tile_y, tile_w, tile_h, sel ? 1 : 0);
+        }
+    } else if (sel) {
         for(int i=y-4; i<y+70; i++) for(int j=x-4; j<x+36; j++) PUT_PIXEL(v, j, i, 11);
     }
     
@@ -1323,55 +1455,192 @@ static void icon(unsigned char* v, int x, int y, int desktop_index,
     }
 
     if (shortcut) {
-        for (int i = 22; i < 32; i++) {
-            for (int j = 22; j < 32; j++) PUT_PIXEL(v, x + j, y + i, 15);
+        if (g_theme.glass) {
+            /* Clean Windows-style white rounded badge with blue diagonal arrow. */
+            int bx = x + 21, by = y + 21;
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by, 11, 11, 0xF0FFFFFFu);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by, 11, 1, 0x70607898u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by + 10, 11, 1, 0x70607898u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx, by, 1, 11, 0x70607898u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx + 10, by, 1, 11, 0x70607898u);
+            /* Blue up-right shortcut arrow inside badge */
+            uint32_t arrow_argb = 0xFF1E78D8u;
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx + 4, by + 3, 4, 1, arrow_argb);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, bx + 7, by + 3, 1, 4, arrow_argb);
+            for (int k = 0; k < 5; k++) {
+                cpu_blend_argb_pixel(v, screen_pitch, screen_bpp, bx + 3 + k, by + 7 - k, arrow_argb);
+                if (k < 4) cpu_blend_argb_pixel(v, screen_pitch, screen_bpp, bx + 4 + k, by + 7 - k, arrow_argb);
+            }
+        } else {
+            for (int i = 22; i < 32; i++) {
+                for (int j = 22; j < 32; j++) PUT_PIXEL(v, x + j, y + i, 15);
+            }
+            for (int i = 0; i < 10; i++) {
+                PUT_PIXEL(v, x + 22 + i, y + 22, 0);
+                PUT_PIXEL(v, x + 22 + i, y + 31, 0);
+                PUT_PIXEL(v, x + 22, y + 22 + i, 0);
+                PUT_PIXEL(v, x + 31, y + 22 + i, 0);
+            }
+            for (int i = 0; i < 5; i++) {
+                PUT_PIXEL(v, x + 25 + i, y + 26 + i, 0);
+                PUT_PIXEL(v, x + 25 + i, y + 28 + i, 0);
+            }
+            PUT_PIXEL(v, x + 23, y + 28, 0);
+            PUT_PIXEL(v, x + 24, y + 27, 0);
         }
-        for (int i = 0; i < 10; i++) {
-            PUT_PIXEL(v, x + 22 + i, y + 22, 0);
-            PUT_PIXEL(v, x + 22 + i, y + 31, 0);
-            PUT_PIXEL(v, x + 22, y + 22 + i, 0);
-            PUT_PIXEL(v, x + 31, y + 22 + i, 0);
-        }
-        for (int i = 0; i < 5; i++) {
-            PUT_PIXEL(v, x + 25 + i, y + 26 + i, 0);
-            PUT_PIXEL(v, x + 25 + i, y + 28 + i, 0);
-        }
-        PUT_PIXEL(v, x + 23, y + 28, 0);
-        PUT_PIXEL(v, x + 24, y + 27, 0);
     }
     
     if (lb) {
-        char line1[48];
-        char line2[48];
-        wrap_desktop_label(lb, line1, line2);
-        int tw1 = font_text_width(line1);
-        int tw2 = font_text_width(line2);
-        int tx1 = x + 16 - tw1 / 2;
-        int tx2 = x + 16 - tw2 / 2;
-        int y1 = line2[0] ? y + 34 : y + 36;
-        if (sel) {
-            int label_w = tw1 > tw2 ? tw1 : tw2;
-            int label_left = x + 16 - label_w / 2 - 2;
-            int label_right = x + 16 + (label_w + 1) / 2 + 2;
-            for(int yy=y1-2; yy<y+68; yy++) {
-                for(int xx=label_left; xx<label_right; xx++) {
-                    PUT_PIXEL(v, xx, yy, 1);
+        if (g_theme.glass) {
+            /* Adapt label contrast for dark solid desktops vs bright Aurora/light walls. */
+            int dark_bg = 0;
+            if (!wallpaper_is_active()) {
+                uint32_t dc = g_desktop_color & 0x00FFFFFFu;
+                int lum = ((int)((dc >> 16) & 0xFFu) * 30 +
+                           (int)((dc >> 8) & 0xFFu) * 59 +
+                           (int)(dc & 0xFFu) * 11) / 100;
+                if (lum < 110) dark_bg = 1;
+            }
+            int tx1 = x + 16 - tw1 / 2;
+            int tx2 = x + 16 - tw2 / 2;
+            int y1 = line2[0] ? (y + 35) : (y + 36);
+            int y2 = y + 49;
+            if (dark_bg) {
+                uint32_t plain_f = wm_ttf_flags(0u);
+                font_draw_text_ttf(v, tx1 + 1, y1 + 1, line1, 0x00080C14u, neko_fpx, plain_f);
+                font_draw_text_ttf(v, tx1, y1, line1, 0x00FFFFFFu, neko_fpx, plain_f);
+                if (line2[0]) {
+                    font_draw_text_ttf(v, tx2 + 1, y2 + 1, line2, 0x00080C14u, neko_fpx, plain_f);
+                    font_draw_text_ttf(v, tx2, y2, line2, 0x00FFFFFFu, neko_fpx, plain_f);
+                }
+            } else {
+                uint32_t fg = sel ? 0x00102038u : 0x00181E2Cu;
+                font_draw_text_ttf(v, tx1, y1, line1, fg, neko_fpx, neko_flags);
+                if (line2[0]) {
+                    font_draw_text_ttf(v, tx2, y2, line2, fg, neko_fpx, neko_flags);
                 }
             }
-            font_draw_text(v, tx1, y1, line1, 15);
-            if (line2[0]) font_draw_text(v, tx2, y+50, line2, 15);
         } else {
-            font_draw_text(v, tx1, y1, line1, 0);
-            if (line2[0]) font_draw_text(v, tx2, y+50, line2, 0);
+            wrap_desktop_label(lb, line1, line2);
+            tw1 = font_text_width(line1);
+            tw2 = font_text_width(line2);
+            int tx1 = x + 16 - tw1 / 2;
+            int tx2 = x + 16 - tw2 / 2;
+            int y1 = line2[0] ? y + 34 : y + 36;
+            if (sel) {
+                int label_w = tw1 > tw2 ? tw1 : tw2;
+                int label_left = x + 16 - label_w / 2 - 2;
+                int label_right = x + 16 + (label_w + 1) / 2 + 2;
+                for(int yy=y1-2; yy<y+68; yy++) {
+                    for(int xx=label_left; xx<label_right; xx++) {
+                        PUT_PIXEL(v, xx, yy, 1);
+                    }
+                }
+                font_draw_text(v, tx1, y1, line1, 15);
+                if (line2[0]) font_draw_text(v, tx2, y+50, line2, 15);
+            } else {
+                font_draw_text(v, tx1, y1, line1, 0);
+                if (line2[0]) font_draw_text(v, tx2, y+50, line2, 0);
+            }
         }
     }
 }
 
-static void draw_power_dialog(unsigned char* v)
-{
-    int dw = 220, dh = 80;
+static void power_dialog_geom(int* out_dx, int* out_dy, int* out_dw, int* out_dh,
+                              int* out_cbx, int* out_obx, int* out_oby,
+                              int* out_bw, int* out_bh) {
+    int dw = g_theme.glass ? 304 : 220;
+    int dh = g_theme.glass ? 132 : 80;
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
+    int bw = g_theme.glass ? 112 : 80;
+    int bh = g_theme.glass ? 28  : 22;
+    int cbx = g_theme.glass ? (dx + 30) : (dx + 20);
+    int obx = g_theme.glass ? (dx + dw - 30 - bw) : (dx + 110);
+    int oby = g_theme.glass ? (dy + dh - 40) : (dy + 48);
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dw) *out_dw = dw;
+    if (out_dh) *out_dh = dh;
+    if (out_cbx) *out_cbx = cbx;
+    if (out_obx) *out_obx = obx;
+    if (out_oby) *out_oby = oby;
+    if (out_bw) *out_bw = bw;
+    if (out_bh) *out_bh = bh;
+}
+
+static void draw_power_dialog(unsigned char* v)
+{
+    int dx = 0, dy = 0, dw = 0, dh = 0, cbx = 0, obx = 0, oby = 0, bw = 0, bh = 0;
+    power_dialog_geom(&dx, &dy, &dw, &dh, &cbx, &obx, &oby, &bw, &bh);
+
+    if (g_theme.glass) {
+        const char* title = (power_confirm == 1)
+            ? WM_TR("重新启动计算机", "Restart Computer")
+            : WM_TR("关闭计算机", "Shut Down Computer");
+        const char* msg = (power_confirm == 1)
+            ? WM_TR("确定要立即重新启动系统吗？", "Are you sure you want to restart now?")
+            : WM_TR("确定要立即关闭系统吗？", "Are you sure you want to shut down now?");
+        const char* sub = WM_TR("请先保存正在进行的工作。", "Any unsaved work will be lost.");
+        const char* ok_lbl = (power_confirm == 1)
+            ? WM_TR("重新启动", "Restart")
+            : WM_TR("关机", "Shut Down");
+
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh, title);
+
+        /* Circular power / restart emblem on the left. */
+        int icx = dx + 34, icy = dy + 58;
+        uint32_t badge_rgb = (power_confirm == 1) ? 0x003A86E8u : 0x00D94646u;
+        for (int py = -14; py <= 14; py++) {
+            for (int px = -14; px <= 14; px++) {
+                int d2 = px * px + py * py;
+                if (d2 <= 196) {
+                    int a = (d2 <= 169) ? 232 : 130;
+                    cpu_blend_weighted_pixel(v, screen_pitch, screen_bpp,
+                                             icx + px, icy + py, badge_rgb, a);
+                }
+            }
+        }
+        /* White power glyph (ring + stem) or restart glyph (arc + arrow). */
+        for (int py = -7; py <= 7; py++) {
+            for (int px = -7; px <= 7; px++) {
+                int d2 = px * px + py * py;
+                if (d2 >= 25 && d2 <= 49) {
+                    if (power_confirm == 1) {
+                        if (!(py < -2 && px > 2)) {
+                            cpu_blend_weighted_pixel(v, screen_pitch, screen_bpp,
+                                                     icx + px, icy + py, 0x00FFFFFFu, 240);
+                        }
+                    } else {
+                        if (!(py < -3 && px >= -3 && px <= 3)) {
+                            cpu_blend_weighted_pixel(v, screen_pitch, screen_bpp,
+                                                     icx + px, icy + py, 0x00FFFFFFu, 240);
+                        }
+                    }
+                }
+            }
+        }
+        if (power_confirm == 1) {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, icx + 3, icy - 7, 4, 2, 0xF5FFFFFFu);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, icx + 5, icy - 7, 2, 4, 0xF5FFFFFFu);
+        } else {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, icx - 1, icy - 8, 2, 7, 0xF5FFFFFFu);
+        }
+
+        uint32_t tf = wm_ttf_flags(0u);
+        font_draw_text_ttf(v, dx + 60, dy + 42, msg, 0x00181C28u, 13, tf | FONT_FLAG_BOLD);
+        font_draw_text_ttf(v, dx + 60, dy + 61, sub, 0x00545C6Cu, 12, tf);
+
+        int cancel_hov = (g_mouse_x >= cbx && g_mouse_x < cbx + bw &&
+                          g_mouse_y >= oby && g_mouse_y < oby + bh);
+        int ok_hov = (g_mouse_x >= obx && g_mouse_x < obx + bw &&
+                      g_mouse_y >= oby && g_mouse_y < oby + bh);
+        wm_neko_draw_button(v, cbx, oby, bw, bh, WM_TR("取消", "Cancel"),
+                            0, cancel_hov, power_cancel_pressed);
+        wm_neko_draw_button(v, obx, oby, bw, bh, ok_lbl,
+                            (power_confirm == 1) ? 1 : 2, ok_hov, power_ok_pressed);
+        return;
+    }
 
     for(int y=dy;y<dy+dh;y++)for(int x=dx;x<dx+dw;x++)PUT_PIXEL(v, x, y, 8);
     for(int y=dy+2;y<dy+dh-2;y++)for(int x=dx+2;x<dx+dw-2;x++)PUT_PIXEL(v, x, y, 7);
@@ -1384,22 +1653,22 @@ static void draw_power_dialog(unsigned char* v)
         font_draw_text(v,dx+52,dy+10,WM_TR("关闭系统？", "Shutdown?"),0);
         font_draw_text(v,dx+46,dy+28,WM_TR("确定要关机吗？", "Are you sure?"),0);
     }
-    int bx=dx+20,by=dy+48;
-    for(int y=by;y<by+22;y++)for(int x=bx;x<bx+80;x++)PUT_PIXEL(v, x, y, power_cancel_pressed?0:7);
-    for(int x=bx;x<bx+80;x++){PUT_PIXEL(v, x, by, power_cancel_pressed?0:15);PUT_PIXEL(v, x, by+21, power_cancel_pressed?15:0);}
-    for(int y=by;y<by+22;y++){PUT_PIXEL(v, bx, y, power_cancel_pressed?0:15);PUT_PIXEL(v, bx+79, y, power_cancel_pressed?15:0);}
+    int bx=cbx,by=oby;
+    for(int y=by;y<by+bh;y++)for(int x=bx;x<bx+bw;x++)PUT_PIXEL(v, x, y, power_cancel_pressed?0:7);
+    for(int x=bx;x<bx+bw;x++){PUT_PIXEL(v, x, by, power_cancel_pressed?0:15);PUT_PIXEL(v, x, by+bh-1, power_cancel_pressed?15:0);}
+    for(int y=by;y<by+bh;y++){PUT_PIXEL(v, bx, y, power_cancel_pressed?0:15);PUT_PIXEL(v, bx+bw-1, y, power_cancel_pressed?15:0);}
     {
         const char* cancel_lbl = WM_TR("取消", "Cancel");
-        font_draw_text(v, bx + (80 - font_text_width(cancel_lbl)) / 2, by + 3, cancel_lbl, power_cancel_pressed ? 15 : 0);
+        font_draw_text(v, bx + (bw - font_text_width(cancel_lbl)) / 2, by + 3, cancel_lbl, power_cancel_pressed ? 15 : 0);
     }
 
-    bx=dx+110;
-    for(int y=by;y<by+22;y++)for(int x=bx;x<bx+80;x++)PUT_PIXEL(v, x, y, power_ok_pressed?4:4);
-    for(int x=bx;x<bx+80;x++){PUT_PIXEL(v, x, by, power_ok_pressed?0:12);PUT_PIXEL(v, x, by+21, power_ok_pressed?12:0);}
-    for(int y=by;y<by+22;y++){PUT_PIXEL(v, bx, y, power_ok_pressed?0:12);PUT_PIXEL(v, bx+79, y, power_ok_pressed?12:0);}
+    bx=obx;
+    for(int y=by;y<by+bh;y++)for(int x=bx;x<bx+bw;x++)PUT_PIXEL(v, x, y, power_ok_pressed?4:4);
+    for(int x=bx;x<bx+bw;x++){PUT_PIXEL(v, x, by, power_ok_pressed?0:12);PUT_PIXEL(v, x, by+bh-1, power_ok_pressed?12:0);}
+    for(int y=by;y<by+bh;y++){PUT_PIXEL(v, bx, y, power_ok_pressed?0:12);PUT_PIXEL(v, bx+bw-1, y, power_ok_pressed?12:0);}
     {
         const char* ok_lbl = WM_TR("确定", "OK");
-        font_draw_text(v, bx + (80 - font_text_width(ok_lbl)) / 2, by + 3, ok_lbl, 15);
+        font_draw_text(v, bx + (bw - font_text_width(ok_lbl)) / 2, by + 3, ok_lbl, 15);
     }
 }
 
@@ -1408,6 +1677,24 @@ static void draw_uninit_disk_dialog(unsigned char* v)
     int dw = 280, dh = 86;
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
+    int cbx = dx + 24, oby = dy + 52, obx = dx + 156;
+
+    if (g_theme.glass) {
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh,
+                                 WM_TR("检测到未初始化磁盘", "Uninitialized Disk Detected"));
+        font_draw_text_ttf(v, dx + 14, dy + 33,
+                           WM_TR("是否立即初始化该磁盘？", "Initialize this drive now?"),
+                           0x00242A38u, 12, wm_ttf_flags(0u));
+        int ihov = (g_mouse_x >= cbx && g_mouse_x < cbx + 100 &&
+                    g_mouse_y >= oby && g_mouse_y < oby + 22);
+        int okhov = (g_mouse_x >= obx && g_mouse_x < obx + 100 &&
+                     g_mouse_y >= oby && g_mouse_y < oby + 22);
+        wm_neko_draw_button(v, cbx, oby, 100, 22, WM_TR("忽略", "Ignore"),
+                            0, ihov, uninit_ignore_pressed);
+        wm_neko_draw_button(v, obx, oby, 100, 22, WM_TR("初始化", "Initialize"),
+                            1, okhov, uninit_init_pressed);
+        return;
+    }
 
     for(int y=dy;y<dy+dh;y++)for(int x=dx;x<dx+dw;x++)PUT_PIXEL(v, x, y, 8);
     for(int y=dy+2;y<dy+dh-2;y++)for(int x=dx+2;x<dx+dw-2;x++)PUT_PIXEL(v, x, y, 7);
@@ -1417,7 +1704,6 @@ static void draw_uninit_disk_dialog(unsigned char* v)
     font_draw_text(v, dx+24, dy+12, WM_TR("检测到未初始化磁盘", "Uninitialized Disk Detected"), 0);
     font_draw_text(v, dx+32, dy+28, WM_TR("是否立即初始化该磁盘？", "Initialize this drive now?"), 0);
 
-    int cbx = dx + 24, oby = dy + 52;
     for(int y=oby;y<oby+22;y++)for(int x=cbx;x<cbx+100;x++)PUT_PIXEL(v, x, y, uninit_ignore_pressed?0:7);
     for(int x=cbx;x<cbx+100;x++){PUT_PIXEL(v, x, oby, uninit_ignore_pressed?0:15);PUT_PIXEL(v, x, oby+21, uninit_ignore_pressed?15:0);}
     for(int y=oby;y<oby+22;y++){PUT_PIXEL(v, cbx, y, uninit_ignore_pressed?0:15);PUT_PIXEL(v, cbx+99, y, uninit_ignore_pressed?15:0);}
@@ -1426,7 +1712,6 @@ static void draw_uninit_disk_dialog(unsigned char* v)
         font_draw_text(v, cbx + (100 - font_text_width(ign)) / 2, oby + 3, ign, uninit_ignore_pressed ? 15 : 0);
     }
 
-    int obx = dx + 156;
     for(int y=oby;y<oby+22;y++)for(int x=obx;x<obx+100;x++)PUT_PIXEL(v, x, y, uninit_init_pressed?0:7);
     for(int x=obx;x<obx+100;x++){PUT_PIXEL(v, x, oby, uninit_init_pressed?0:15);PUT_PIXEL(v, x, oby+21, uninit_init_pressed?15:0);}
     for(int y=oby;y<oby+22;y++){PUT_PIXEL(v, obx, y, uninit_init_pressed?0:15);PUT_PIXEL(v, obx+99, y, uninit_init_pressed?15:0);}
@@ -1472,7 +1757,10 @@ static void alt_tab_commit(int sel_idx) {
 
 static void alt_tab_popup_geom(int* out_x, int* out_y, int* out_w, int* out_h,
                                int* out_vis, int* out_first) {
-    int max_vis = (screen_h - 100) / 20;
+    int row_h = g_theme.glass ? 26 : 20;
+    int hdr_h = g_theme.glass ? 34 : 24;
+    int ftr_h = g_theme.glass ? 26 : 22;
+    int max_vis = (screen_h - 100) / row_h;
     if (max_vis > 10) max_vis = 10;
     if (max_vis < 3) max_vis = 3;
     int vis = alt_tab_count < max_vis ? alt_tab_count : max_vis;
@@ -1482,9 +1770,9 @@ static void alt_tab_popup_geom(int* out_x, int* out_y, int* out_w, int* out_h,
     if (first + vis > alt_tab_count) first = alt_tab_count - vis;
     if (first < 0) first = 0;
 
-    int dw = 300;
+    int dw = g_theme.glass ? 360 : 300;
     if (dw > screen_w - 24) dw = screen_w - 24;
-    int dh = 46 + vis * 20;
+    int dh = hdr_h + ftr_h + vis * row_h;
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
     if (out_x) *out_x = dx;
@@ -1499,6 +1787,69 @@ static void draw_alt_tab_switcher(unsigned char* v) {
     if (!alt_tab_active || alt_tab_count <= 0) return;
     int dx = 0, dy = 0, dw = 0, dh = 0, vis = 0, first = 0;
     alt_tab_popup_geom(&dx, &dy, &dw, &dh, &vis, &first);
+
+    if (g_theme.glass) {
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh,
+                                 WM_TR("切换窗口 (Alt+Tab)", "Switch Window (Alt+Tab)"));
+        int list_y = dy + 34;
+        int row_h = 26;
+        uint32_t tf = wm_ttf_flags(0u);
+        int fpx = g_theme.menu_font_px > 0 ? g_theme.menu_font_px : 13;
+
+        for (int i = 0; i < vis && (first + i) < alt_tab_count; i++) {
+            int idx = first + i;
+            int ry = list_y + i * row_h;
+            int wid = alt_tab_win_ids[idx];
+            const wm_dyn_win_t* w = NULL;
+            if (wid >= WM_DYN_BASE && wid < WM_DYN_BASE + WM_DYN_MAX &&
+                g_dyn_wins[wid - WM_DYN_BASE].used) {
+                w = &g_dyn_wins[wid - WM_DYN_BASE];
+            }
+            bool sel = (idx == alt_tab_sel);
+            bool hov = (!sel && g_mouse_x >= dx + 10 && g_mouse_x < dx + dw - 10 &&
+                        g_mouse_y >= ry && g_mouse_y < ry + row_h - 2);
+            if (sel || hov) {
+                wm_neko_draw_selection_box(v, dx + 10, ry, dw - 20, row_h - 2, sel ? 1 : 0);
+            }
+            /* Mini window icon glyph on the left of each row. */
+            int gx = dx + 18, gy = ry + 5;
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx, gy, 14, 13,
+                                sel ? 0xD8FFFFFFu : 0xB8F0F4FAu);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx, gy, 14, 4,
+                                sel ? 0xE83A86E8u : 0xB07894B8u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx, gy, 14, 1, 0x70284060u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx, gy + 12, 14, 1, 0x70284060u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx, gy, 1, 13, 0x70284060u);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, gx + 13, gy, 1, 13, 0x70284060u);
+
+            char label[64];
+            const char* raw_title = (w && w->title[0]) ? w->title : WM_TR("未命名窗口", "Untitled");
+            if (w && w->shaded) {
+                char clipped[40];
+                utf8_clip_by_pixels(raw_title, dw - 110, 0, clipped, sizeof(clipped));
+                int pos = 0;
+                while (clipped[pos] && pos < (int)sizeof(label) - 16) {
+                    label[pos] = clipped[pos];
+                    pos++;
+                }
+                const char* tag = WM_TR(" (已折叠)", " (Shaded)");
+                while (*tag && pos < (int)sizeof(label) - 1) label[pos++] = *tag++;
+                label[pos] = '\0';
+            } else {
+                utf8_clip_by_pixels(raw_title, dw - 54, 0, label, sizeof(label));
+            }
+            uint32_t text_rgb = sel ? 0x00102038u : 0x00242834u;
+            font_draw_text_ttf(v, dx + 38, ry + (row_h - 2 - fpx) / 2, label,
+                               text_rgb, fpx, sel ? (tf | FONT_FLAG_BOLD) : tf);
+        }
+
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, dx + 10, dy + dh - 24, dw - 20, 1,
+                            0x20000000u);
+        const char* hint = WM_TR("松开 Alt 确认切换  ·  Esc 取消",
+                                 "Release Alt to switch  ·  Esc cancel");
+        font_draw_text_ttf(v, dx + 12, dy + dh - 19, hint, 0x00525A6Au, 11, tf);
+        return;
+    }
 
     for (int y = dy; y < dy + dh; y++) {
         for (int x = dx; x < dx + dw; x++) PUT_PIXEL(v, x, y, 7);
@@ -1829,6 +2180,8 @@ static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active
             if (ba > 255) ba = 255;
             cpu_blend_argb_rect(v, screen_pitch, screen_bpp, vx, vy, vw, 1,
                                 ((uint32_t)ba << 24) | 0x00FFFFFFu);
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, vx, vy + vh - 1, vw, 1,
+                                ((uint32_t)ba << 24) | 0x00D8E0F0u);
         }
     }
 }
@@ -1875,15 +2228,20 @@ static void draw_crash_dialog(unsigned char* v) {
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
 
-    for(int y=dy;y<dy+dh;y++)for(int x=dx;x<dx+dw;x++)PUT_PIXEL(v, x, y, 0);
-    for(int y=dy+2;y<dy+dh-2;y++)for(int x=dx+2;x<dx+dw-2;x++)PUT_PIXEL(v, x, y, 15);
-    for(int y=dy+4;y<dy+dh-4;y++)for(int x=dx+4;x<dx+dw-4;x++) {
-        if (y==dy+4||y==dy+dh-5||x==dx+4||x==dx+dw-5) PUT_PIXEL(v, x, y, 0);
-        else PUT_PIXEL(v, x, y, 7);
+    if (g_theme.glass) {
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh,
+                                 WM_TR("应用程序已停止工作", "Application Crashed"));
+    } else {
+        for(int y=dy;y<dy+dh;y++)for(int x=dx;x<dx+dw;x++)PUT_PIXEL(v, x, y, 0);
+        for(int y=dy+2;y<dy+dh-2;y++)for(int x=dx+2;x<dx+dw-2;x++)PUT_PIXEL(v, x, y, 15);
+        for(int y=dy+4;y<dy+dh-4;y++)for(int x=dx+4;x<dx+dw-4;x++) {
+            if (y==dy+4||y==dy+dh-5||x==dx+4||x==dx+dw-5) PUT_PIXEL(v, x, y, 0);
+            else PUT_PIXEL(v, x, y, 7);
+        }
     }
 
-    /* Classic Mac System Bomb Icon (scaled 2x at dx+16, dy+18) */
-    int bx0 = dx + 16, by0 = dy + 18;
+    /* Classic Mac System Bomb Icon (scaled 2x at dx+16, dy+18 or dy+36 in Neko) */
+    int bx0 = dx + 16, by0 = g_theme.glass ? (dy + 40) : (dy + 18);
     for (int iy = 4; iy < 15; iy++) {
         for (int ix = 2; ix < 13; ix++) {
             int ddx = ix - 7, ddy = iy - 9;
@@ -1903,8 +2261,6 @@ static void draw_crash_dialog(unsigned char* v) {
     PUT_PIXEL(v, bx0+23, by0+3, 14); PUT_PIXEL(v, bx0+24, by0+2, 12);
     PUT_PIXEL(v, bx0+22, by0+2, 12); PUT_PIXEL(v, bx0+25, by0+4, 14);
 
-    font_draw_text(v, dx + 54, dy + 14, WM_TR("抱歉，应用程序发生崩溃。", "Sorry, an application crashed."), 0);
-
     char line1[64];
     line1[0] = '\0';
     size_t p1 = crash_append_str(line1, sizeof(line1), 0, WM_TR("应用: ", "App: "));
@@ -1912,13 +2268,11 @@ static void draw_crash_dialog(unsigned char* v) {
     p1 = crash_append_str(line1, sizeof(line1), p1, " (PID ");
     p1 = crash_append_u32(line1, sizeof(line1), p1, crash_pid);
     (void)crash_append_str(line1, sizeof(line1), p1, ")");
-    font_draw_text(v, dx + 54, dy + 34, line1, 0);
 
     char line2[64];
     line2[0] = '\0';
     size_t p2 = crash_append_str(line2, sizeof(line2), 0, "Fault: ");
     (void)crash_append_str(line2, sizeof(line2), p2, crash_exc_name);
-    font_draw_text(v, dx + 54, dy + 52, line2, 4);
 
     char rip_hex[20];
     format_hex64(crash_rip, rip_hex);
@@ -1926,7 +2280,6 @@ static void draw_crash_dialog(unsigned char* v) {
     line3[0] = '\0';
     size_t p3 = crash_append_str(line3, sizeof(line3), 0, "RIP: ");
     (void)crash_append_str(line3, sizeof(line3), p3, rip_hex);
-    font_draw_text(v, dx + 54, dy + 70, line3, 8);
 
     char cr2_hex[20];
     format_hex64(crash_cr2, cr2_hex);
@@ -1934,9 +2287,27 @@ static void draw_crash_dialog(unsigned char* v) {
     line4[0] = '\0';
     size_t p4 = crash_append_str(line4, sizeof(line4), 0, "CR2: ");
     (void)crash_append_str(line4, sizeof(line4), p4, cr2_hex);
-    font_draw_text(v, dx + 54, dy + 88, line4, 8);
 
     int obx = dx + dw - 96, oby = dy + dh - 32;
+    if (g_theme.glass) {
+        uint32_t tf = wm_ttf_flags(0u);
+        font_draw_text_ttf(v, dx + 54, dy + 36, line1, 0x00181C28u, 13, tf | FONT_FLAG_BOLD);
+        font_draw_text_ttf(v, dx + 54, dy + 54, line2, 0x00C02828u, 12, tf);
+        font_draw_text_ttf(v, dx + 54, dy + 72, line3, 0x004A5260u, 12, tf);
+        font_draw_text_ttf(v, dx + 54, dy + 88, line4, 0x004A5260u, 12, tf);
+        int hov = (g_mouse_x >= obx && g_mouse_x < obx + 80 &&
+                   g_mouse_y >= oby && g_mouse_y < oby + 22);
+        wm_neko_draw_button(v, obx, oby, 80, 22, WM_TR("确定", "OK"),
+                            1, hov, crash_ok_pressed);
+        return;
+    }
+
+    font_draw_text(v, dx + 54, dy + 14, WM_TR("抱歉，应用程序发生崩溃。", "Sorry, an application crashed."), 0);
+    font_draw_text(v, dx + 54, dy + 34, line1, 0);
+    font_draw_text(v, dx + 54, dy + 52, line2, 4);
+    font_draw_text(v, dx + 54, dy + 70, line3, 8);
+    font_draw_text(v, dx + 54, dy + 88, line4, 8);
+
     for(int y=oby;y<oby+22;y++)for(int x=obx;x<obx+80;x++)PUT_PIXEL(v, x, y, crash_ok_pressed?0:7);
     for(int x=obx;x<obx+80;x++){PUT_PIXEL(v, x, oby, crash_ok_pressed?0:15);PUT_PIXEL(v, x, oby+21, crash_ok_pressed?15:0);}
     for(int y=oby;y<oby+22;y++){PUT_PIXEL(v, obx, y, crash_ok_pressed?0:15);PUT_PIXEL(v, obx+79, y, crash_ok_pressed?15:0);}
@@ -1947,6 +2318,40 @@ static void draw_r0_confirm_dialog(unsigned char* v) {
     int dw = 380, dh = 124;
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
+    int cbx = dx + 40, oby = dy + 86, obx = dx + 210;
+
+    char disp_path[128];
+    utf8_clip_by_pixels(r0_confirm_path, 340, 0, disp_path, sizeof(disp_path));
+
+    if (g_theme.glass) {
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh,
+                                 WM_TR("Ring 0 内核可执行程序", "Ring 0 Kernel Executable"));
+        int tx0 = dx + 26, ty0 = dy + 36;
+        for (int r = 0; r < 22; r++) {
+            int half = r / 2;
+            for (int c = -half; c <= half; c++) {
+                uint32_t col = (r == 21 || c == -half || c == half) ? 0xE0B07000u : 0xF0F5C238u;
+                cpu_blend_argb_pixel(v, screen_pitch, screen_bpp, tx0 + c, ty0 + r, col);
+            }
+        }
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, tx0, ty0 + 7, 2, 7, 0xF01E1E28u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, tx0, ty0 + 16, 2, 2, 0xF01E1E28u);
+
+        uint32_t tf = wm_ttf_flags(0u);
+        font_draw_text_ttf(v, dx + 50, dy + 38,
+                           WM_TR("是否授予完全 Ring 0 硬件权限？", "Grant full Ring 0 hardware access?"),
+                           0x00181C28u, 13, tf | FONT_FLAG_BOLD);
+        font_draw_text_ttf(v, dx + 50, dy + 58, disp_path, 0x00245AA8u, 12, tf);
+        int chov = (g_mouse_x >= cbx && g_mouse_x < cbx + 110 &&
+                    g_mouse_y >= oby && g_mouse_y < oby + 22);
+        int ohov = (g_mouse_x >= obx && g_mouse_x < obx + 130 &&
+                    g_mouse_y >= oby && g_mouse_y < oby + 22);
+        wm_neko_draw_button(v, cbx, oby, 110, 22, WM_TR("取消", "Cancel"),
+                            0, chov, r0_cancel_pressed);
+        wm_neko_draw_button(v, obx, oby, 130, 22, WM_TR("运行 (Ring 0)", "Run (Ring 0)"),
+                            2, ohov, r0_run_pressed);
+        return;
+    }
 
     for(int y=dy;y<dy+dh;y++)for(int x=dx;x<dx+dw;x++)PUT_PIXEL(v, x, y, 8);
     for(int y=dy+2;y<dy+dh-2;y++)for(int x=dx+2;x<dx+dw-2;x++)PUT_PIXEL(v, x, y, 7);
@@ -1968,11 +2373,8 @@ static void draw_r0_confirm_dialog(unsigned char* v) {
     font_draw_text(v, dx + 52, dy + 14, WM_TR("Ring 0 内核可执行程序", "Ring 0 Kernel Executable"), 4);
     font_draw_text(v, dx + 52, dy + 34, WM_TR("是否授予完全 Ring 0 硬件权限？", "Grant full Ring 0 hardware access?"), 0);
 
-    char disp_path[128];
-    utf8_clip_by_pixels(r0_confirm_path, 340, 0, disp_path, sizeof(disp_path));
     font_draw_text(v, dx + 20, dy + 56, disp_path, 1);
 
-    int cbx = dx + 40, oby = dy + 86;
     for(int y=oby;y<oby+22;y++)for(int x=cbx;x<cbx+110;x++)PUT_PIXEL(v, x, y, r0_cancel_pressed?0:7);
     for(int x=cbx;x<cbx+110;x++){PUT_PIXEL(v, x, oby, r0_cancel_pressed?0:15);PUT_PIXEL(v, x, oby+21, r0_cancel_pressed?15:0);}
     for(int y=oby;y<oby+22;y++){PUT_PIXEL(v, cbx, y, r0_cancel_pressed?0:15);PUT_PIXEL(v, cbx+109, y, r0_cancel_pressed?15:0);}
@@ -1981,7 +2383,6 @@ static void draw_r0_confirm_dialog(unsigned char* v) {
         font_draw_text(v, cbx + (110 - font_text_width(cl)) / 2, oby + 3, cl, r0_cancel_pressed ? 15 : 0);
     }
 
-    int obx = dx + 210;
     for(int y=oby;y<oby+22;y++)for(int x=obx;x<obx+130;x++)PUT_PIXEL(v, x, y, 4);
     for(int x=obx;x<obx+130;x++){PUT_PIXEL(v, x, oby, r0_run_pressed?0:12);PUT_PIXEL(v, x, oby+21, r0_run_pressed?12:0);}
     for(int y=oby;y<oby+22;y++){PUT_PIXEL(v, obx, y, r0_run_pressed?0:12);PUT_PIXEL(v, obx+129, y, r0_run_pressed?12:0);}
@@ -2768,9 +3169,11 @@ static void wm_update_hover(unsigned char* v, int mx, int my) {
     if (!g_theme.glass) return;
     int new_win = -1;
     int new_btn = 0;
+    int over_any_win = 0;
+    int new_icon = -1;
     if (!wm_is_dragging() && !menu_open && !power_confirm && !crash_dialog_active &&
         !r0_confirm_active && !uninit_dialog_active && !volume_popup_open &&
-        !alt_tab_active && !desktop_rename_active) {
+        !alt_tab_active && !desktop_rename_active && !desktop_menu_mode) {
         /* Scan Z-order from the top so hovering an inactive window's bead
          * restores its colour as well. */
         for (int z = WM_Z_COUNT - 1; z >= 0; z--) {
@@ -2783,25 +3186,38 @@ static void wm_update_hover(unsigned char* v, int mx, int my) {
             if (!vis || min) continue;
             if (win_is_fullscreen(dw)) {
                 /* Opaque fullscreen window covers everything below it. */
-                if (mx >= rx && mx < rx + rw && my >= ry && my < ry + rh) break;
+                if (mx >= rx && mx < rx + rw && my >= ry && my < ry + rh) {
+                    over_any_win = 1;
+                    break;
+                }
                 continue;
             }
             new_btn = wm_hit_title_button(rx, ry, rw, dw, mx, my);
             if (new_btn) new_win = id;
             if (new_btn || (mx >= rx && mx < rx + rw && my >= ry && my < ry + rh)) {
+                over_any_win = 1;
                 break; /* pointer is over this window (opaque client or bead) */
             }
         }
+        if (!over_any_win && desktop_shell_is_active() &&
+            !ui_install_mode_requested() && my >= g_theme.menubar_h) {
+            int num_icons = desktop_count();
+            for (int i = num_icons - 1; i >= 0; i--) {
+                if (in_icon(mx, my, i)) {
+                    new_icon = i;
+                    break;
+                }
+            }
+        }
     }
-    if (new_win == g_hover_btn_win && new_btn == g_hover_btn) return;
-    int old_win = g_hover_btn_win;
+    int changed = (new_win != g_hover_btn_win || new_btn != g_hover_btn ||
+                   new_icon != g_hover_icon);
+    if (!changed) return;
     g_hover_btn_win = new_win;
     g_hover_btn = new_btn;
+    g_hover_icon = new_icon;
     (void)v;
-    (void)old_win;
-    if (!g_theme.glass) return;
-    /* Button hover changes require a clean Z-ordered recomposition so the
-     * translucent title bar is never tinted twice in place. */
+    /* Hover changes require a clean Z-ordered recomposition. */
     redraw = 1;
     need_mr = 1;
 }
@@ -2911,6 +3327,7 @@ static void wm_render_desktop_icons(unsigned char* v) {
         unsigned char fallback_bg = desktop_fallback_icon(item);
         icon(v, item->x, item->y, i, fallback_bg,
              item->display_name, last_click_icon == i,
+             (g_theme.glass && g_hover_icon == i),
              item->kind == DESKTOP_ITEM_SHORTCUT);
     }
 }
@@ -2958,6 +3375,7 @@ static int wm_gpu_prepare_desktop(unsigned char* v) {
         isig = wm_gpu_hash_u32(isig, rev);
         isig = wm_gpu_hash_u32(isig, (uint32_t)desktop_count());
         isig = wm_gpu_hash_u32(isig, (uint32_t)(last_click_icon + 1));
+        isig = wm_gpu_hash_u32(isig, (uint32_t)(g_hover_icon + 1));
         int n = desktop_count();
         for (int i = 0; i < n; i++) {
             desktop_item_t* item = desktop_get(i);
@@ -3509,7 +3927,12 @@ void wm_draw(unsigned char* v){
 
 static int in_icon(int mx, int my, int i) {
     desktop_item_t* item = desktop_get(i);
-    return item && mx >= item->x - 4 && mx < item->x + 36 &&
+    if (!item) return 0;
+    if (g_theme.glass) {
+        return mx >= item->x - 16 && mx < item->x + 48 &&
+               my >= item->y - 4 && my < item->y + 66;
+    }
+    return mx >= item->x - 4 && mx < item->x + 36 &&
            my >= item->y - 4 && my < item->y + 72;
 }
 
@@ -3580,6 +4003,40 @@ static void draw_desktop_rename_dialog(unsigned char* v) {
     int dw = 300, dh = 112;
     int dx = (screen_w - dw) / 2;
     int dy = (screen_h - dh) / 2;
+    int ix = dx + 14, iy = dy + 36, iw = dw - 28, ih = 22;
+    int oby = dy + 74;
+    int cbx = dx + 46, obx = dx + 164;
+
+    if (g_theme.glass) {
+        wm_neko_draw_dialog_card(v, dx, dy, dw, dh,
+                                 WM_TR("重命名桌面项目", "Rename Desktop Item"));
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, ix, iy, iw, ih, 0xF8FFFFFFu);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, ix, iy, iw, 1, 0xCC4590F0u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, ix, iy + ih - 1, iw, 1, 0xCC4590F0u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, ix, iy, 1, ih, 0xCC4590F0u);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, ix + iw - 1, iy, 1, ih, 0xCC4590F0u);
+        uint32_t tf = wm_ttf_flags(0u);
+        int fpx = wm_menu_font_px();
+        font_draw_text_ttf(v, ix + 6, iy + (ih - fpx) / 2, desktop_rename_buf,
+                           0x00181C28u, fpx, tf);
+        int bw_text = font_measure_text_ttf(desktop_rename_buf, fpx, tf);
+        if (bw_text <= 0 && desktop_rename_buf[0]) bw_text = font_text_width(desktop_rename_buf);
+        int cur_x = ix + 6 + bw_text;
+        if (cur_x < ix + iw - 4) {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, cur_x + 1, iy + 4, 1, ih - 8,
+                                0xE02468C8u);
+        }
+        int chov = (g_mouse_x >= cbx && g_mouse_x < cbx + 90 &&
+                    g_mouse_y >= oby && g_mouse_y < oby + 22);
+        int ohov = (g_mouse_x >= obx && g_mouse_x < obx + 90 &&
+                    g_mouse_y >= oby && g_mouse_y < oby + 22);
+        wm_neko_draw_button(v, cbx, oby, 90, 22, WM_TR("取消", "Cancel"),
+                            0, chov, desktop_rename_cancel_pressed);
+        wm_neko_draw_button(v, obx, oby, 90, 22, WM_TR("确定", "OK"),
+                            1, ohov, desktop_rename_ok_pressed);
+        return;
+    }
+
     for (int y = dy + 2; y < dy + dh + 2 && y < screen_h; y++) {
         for (int x = dx + 2; x < dx + dw + 2 && x < screen_w; x++) {
             PUT_PIXEL(v, x, y, 0);
@@ -3614,7 +4071,6 @@ static void draw_desktop_rename_dialog(unsigned char* v) {
     font_draw_text(v, dx + 10, dy + 4,
                    WM_TR("重命名桌面项目", "Rename Desktop Item"), 15);
 
-    int ix = dx + 14, iy = dy + 36, iw = dw - 28, ih = 22;
     for (int y = iy; y < iy + ih; y++) {
         for (int x = ix; x < ix + iw; x++) {
             PUT_PIXEL(v, x, y, 15);
@@ -3634,8 +4090,6 @@ static void draw_desktop_rename_dialog(unsigned char* v) {
         for (int y = iy + 3; y < iy + ih - 3; y++) PUT_PIXEL(v, cur_x, y, 0);
     }
 
-    int oby = dy + 74;
-    int cbx = dx + 46, obx = dx + 164;
     for (int y = oby; y < oby + 22; y++) {
         for (int x = cbx; x < cbx + 90; x++) {
             PUT_PIXEL(v, x, y, desktop_rename_cancel_pressed ? 8 : 7);
@@ -3674,6 +4128,7 @@ static void draw_desktop_context_menu(unsigned char* v) {
     int rows = 7;
     int height = rows * 18 + 4;
     draw_menu_popup(v, desktop_menu_x, desktop_menu_y, width, height);
+    wm_menu_popup_hover(v, desktop_menu_x, desktop_menu_y, width, rows, desktop_menu_y + 4);
     bool mut = desktop_is_mutable();
     if (desktop_menu_mode == 1) {
         desktop_item_t* item = desktop_get(desktop_menu_item);
@@ -3689,8 +4144,8 @@ static void draw_desktop_context_menu(unsigned char* v) {
         };
         for (int r = 0; r < 7; r++) {
             int disabled = ((r == 2 || r == 4 || r == 5) && locked) ? 1 : 0;
-            font_draw_text(v, desktop_menu_x + 8, desktop_menu_y + 4 + r * 18,
-                           labels[r], disabled ? 8 : 0);
+            wm_text_pal(v, desktop_menu_x + 8, desktop_menu_y + 4 + r * 18,
+                        labels[r], disabled ? 8 : 0);
         }
     } else {
         bool can_paste = mut && desktop_clipboard_can_paste();
@@ -3705,8 +4160,8 @@ static void draw_desktop_context_menu(unsigned char* v) {
         };
         int dis[7] = { !can_paste, !mut, !mut, 0, 0, !mut, 0 };
         for (int r = 0; r < 7; r++) {
-            font_draw_text(v, desktop_menu_x + 8, desktop_menu_y + 4 + r * 18,
-                           labels[r], dis[r] ? 8 : 0);
+            wm_text_pal(v, desktop_menu_x + 8, desktop_menu_y + 4 + r * 18,
+                        labels[r], dis[r] ? 8 : 0);
         }
     }
 }
@@ -4096,11 +4551,21 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             wm_dyn_win_t* adw = &g_dyn_wins[s];
             if (!adw->used) continue;
             if (!anim_on) {
+                adw->open_anim_pending = 0;
                 adw->open_anim_start = 0;
                 adw->hover_anim[0] = 0;
                 adw->hover_anim[1] = 0;
                 adw->hover_anim[2] = 0;
                 continue;
+            }
+            if (adw->open_anim_pending && !adw->open_anim_start) {
+                uint32_t now = wm_anim_now();
+                anim_running = 1;
+                if (now >= adw->open_anim_create_tick &&
+                    now - adw->open_anim_create_tick >= 30u) {
+                    adw->open_anim_pending = 0;
+                    adw->open_anim_start = now;
+                }
             }
             if (adw->open_anim_start) {
                 uint32_t now = wm_anim_now();
@@ -4146,17 +4611,16 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
 
     if (g_theme.glass) {
         wm_update_hover(v, mx, my);
-        if (menu_open) {
-            static int last_menu_hover_y = -999;
-            static int last_menu_hover_x = -999;
-            int hy = my;
-            if (hy != last_menu_hover_y || mx != last_menu_hover_x) {
-                last_menu_hover_y = hy;
-                last_menu_hover_x = mx;
-                if (my >= g_theme.menubar_h + 4) {
-                    redraw = 1;
-                    need_mr = 1;
-                }
+        if (menu_open || desktop_menu_mode || power_confirm || alt_tab_active ||
+            uninit_dialog_active || r0_confirm_active || crash_dialog_active ||
+            desktop_rename_active || volume_popup_open) {
+            static int last_overlay_hover_y = -999;
+            static int last_overlay_hover_x = -999;
+            if (my != last_overlay_hover_y || mx != last_overlay_hover_x) {
+                last_overlay_hover_y = my;
+                last_overlay_hover_x = mx;
+                redraw = 1;
+                need_mr = 1;
             }
         }
     }
@@ -4417,23 +4881,33 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     }
 
     if(power_confirm){
-        int dw = 220, dh = 80;
-        int dx = (screen_w - dw) / 2;
-        int dy = (screen_h - dh) / 2;
-        int cbx = dx + 20, oby = dy + 48, obx = dx + 110;
+        int dx = 0, dy = 0, dw = 0, dh = 0, cbx = 0, obx = 0, oby = 0, bw = 0, bh = 0;
+        power_dialog_geom(&dx, &dy, &dw, &dh, &cbx, &obx, &oby, &bw, &bh);
+        (void)dx; (void)dy; (void)dw; (void)dh;
 
-        if(mb_press && mx>=cbx && mx<cbx+80 && my>=oby && my<oby+22){power_cancel_pressed=1;redraw=1;need_mr=1;}
+        if(mb_press && mx>=cbx && mx<cbx+bw && my>=oby && my<oby+bh){power_cancel_pressed=1;redraw=1;need_mr=1;}
         if(mb_release && power_cancel_pressed){power_cancel_pressed=0;
-            if(mx>=cbx && mx<cbx+80 && my>=oby && my<oby+22){power_confirm=0;redraw=1;}else{redraw=1;}}
-        if(mb_press && mx>=obx && mx<obx+80 && my>=oby && my<oby+22){power_ok_pressed=1;redraw=1;need_mr=1;}
+            if(mx>=cbx && mx<cbx+bw && my>=oby && my<oby+bh){power_confirm=0;redraw=1;}else{redraw=1;}}
+        if(mb_press && mx>=obx && mx<obx+bw && my>=oby && my<oby+bh){power_ok_pressed=1;redraw=1;need_mr=1;}
         if(mb_release && power_ok_pressed){power_ok_pressed=0;
-            if(mx>=obx && mx<obx+80 && my>=oby && my<oby+22){
+            if(mx>=obx && mx<obx+bw && my>=oby && my<oby+bh){
                 if(power_confirm==1) {
                     sys_reboot();
                 } else {
                     sys_shutdown();
                 }
             }else{redraw=1;}}
+        int pkey = keyboard_get_key();
+        if (pkey == 27) {
+            power_confirm = 0;
+            power_cancel_pressed = 0;
+            power_ok_pressed = 0;
+            redraw = 1;
+            need_mr = 1;
+        } else if (pkey == INPUT_CODE_ENTER || pkey == '\n' || pkey == '\r') {
+            if (power_confirm == 1) sys_reboot();
+            else sys_shutdown();
+        }
         if(redraw) { need_mr=1; }
         return;
     }
@@ -4770,9 +5244,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             } else if (mb_press) {
                 int dx = 0, dy = 0, dw = 0, dh = 0, vis = 0, first = 0;
                 alt_tab_popup_geom(&dx, &dy, &dw, &dh, &vis, &first);
-                if (mx >= dx + 6 && mx < dx + dw - 6 &&
-                    my >= dy + 24 && my < dy + 24 + vis * 20) {
-                    int row = (my - (dy + 24)) / 20;
+                int row_h = g_theme.glass ? 26 : 20;
+                int list_y = dy + (g_theme.glass ? 34 : 24);
+                int pad_x = g_theme.glass ? 10 : 6;
+                if (mx >= dx + pad_x && mx < dx + dw - pad_x &&
+                    my >= list_y && my < list_y + vis * row_h) {
+                    int row = (my - list_y) / row_h;
                     if (first + row < alt_tab_count) {
                         alt_tab_commit(first + row);
                         return;
@@ -5260,28 +5737,47 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         return;
     }
 
-    // Handle active window title-bar drag (fast outline box)
+    // Handle active window title-bar drag (live window move or fast outline box)
     if (dragging) {
         if (mb & 1) {
             int nwx = mx - dgo;
             int nwy = my - dgoy;
             int nww = 100, nwh = win_shaded_h();
             int win_id = dgw - 1;
+            wm_dyn_win_t* dw = NULL;
             if (win_id >= WM_DYN_BASE && win_id < WM_DYN_BASE + WM_DYN_MAX) {
-                wm_dyn_win_t* dw = &g_dyn_wins[win_id - WM_DYN_BASE];
-                nww = win_frame_w(dw->client_w);
-                nwh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
+                dw = &g_dyn_wins[win_id - WM_DYN_BASE];
+                if (dw->used) {
+                    nww = win_frame_w(dw->client_w);
+                    nwh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
+                } else {
+                    dw = NULL;
+                }
             }
             if (nwx + nww > screen_w) nwx = screen_w - nww;
             if (nwy + nwh > screen_h) nwy = screen_h - nwh;
             if (nwx < 0) nwx = 0;
             if (nwy < g_theme.menubar_h) nwy = g_theme.menubar_h;
 
-            drag_bx = nwx;
-            drag_by = nwy;
-            drag_bw = nww;
-            drag_bh = nwh;
-            drag_active = 1;
+            if (settings_get_drag_full_window() && dw) {
+                drag_active = 0;
+                if (dw->x != nwx || dw->y != nwy) {
+                    dw->x = nwx;
+                    dw->y = nwy;
+                    if (dw->win_state != PXE_WIN_STATE_NORMAL) {
+                        dw->win_state = PXE_WIN_STATE_NORMAL;
+                    }
+                    wm_bump_geom_generation();
+                    redraw = 1;
+                    need_mr = 1;
+                }
+            } else {
+                drag_bx = nwx;
+                drag_by = nwy;
+                drag_bw = nww;
+                drag_bh = nwh;
+                drag_active = 1;
+            }
         } else {
             if (drag_active) {
                 int win_id = dgw - 1;
@@ -5766,7 +6262,9 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
     dw->slot_bytes = slot_sz;
     strncpy(dw->title, desc->title, sizeof(dw->title) - 1);
     dw->title[sizeof(dw->title) - 1] = '\0';
-    dw->open_anim_start = wm_animations_enabled() ? wm_anim_now() : 0;
+    dw->open_anim_pending = wm_animations_enabled() ? 1 : 0;
+    dw->open_anim_start = 0;
+    dw->open_anim_create_tick = wm_anim_now();
     dw->create_seq = ++g_win_create_seq;
     dw->hover_anim[0] = 0;
     dw->hover_anim[1] = 0;
@@ -5815,6 +6313,14 @@ void wm_pxe_destroy_all_for_pid(uint32_t pid) {
     if (pid == 0) return;
     for (int i = 0; i < WM_DYN_MAX; i++) {
         if (g_dyn_wins[i].used && g_dyn_wins[i].owner_pid == pid) {
+            if (wm_animations_enabled() && !g_shutting_down) {
+                wm_dyn_win_t* dw = &g_dyn_wins[i];
+                int fs = win_is_fullscreen(dw);
+                int ww = fs ? dw->client_w : win_frame_w(dw->client_w);
+                int wh = fs ? dw->client_h :
+                         (dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h));
+                wm_close_anim_push(dw->x, dw->y, ww, wh);
+            }
             wm_pxe_destroy_slot(i);
         }
     }
@@ -5923,6 +6429,11 @@ int wm_pxe_win_swap_buffer(struct process* proc, int win_id, pxe_win_surface_t* 
     dw->dirty_rw = cw;
     dw->dirty_rh = ch;
     dw->present_dirty = true;
+    if (dw->open_anim_pending) {
+        dw->open_anim_pending = 0;
+        dw->open_anim_start = wm_anim_now();
+        g_pxe_layout_dirty = 1;
+    }
     g_pxe_present_dirty = 1;
     if (out_surf) {
         size_t draw_off = (size_t)dw->back_buf * dw->slot_bytes;
@@ -5999,6 +6510,11 @@ int wm_pxe_win_present(uint32_t owner_pid, int win_id, int rx, int ry, int rw, i
             dw->dirty_rh = y1 - y0;
         }
         dw->present_dirty = true;
+        if (dw->open_anim_pending) {
+            dw->open_anim_pending = 0;
+            dw->open_anim_start = wm_anim_now();
+            g_pxe_layout_dirty = 1;
+        }
         g_pxe_present_dirty = 1;
     }
     wm_irq_restore(flags);
