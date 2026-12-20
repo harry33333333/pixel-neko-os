@@ -996,6 +996,20 @@ int exfat_read(exfat_handle_t* h, void* buffer, uint32_t size) {
         h->current_offset += amount;
         h->cluster_offset += amount;
     }
+
+    /* Same invariant as FAT: when a read ends exactly on a cluster boundary
+     * the deferred chain advance must be resolved now, otherwise a following
+     * forward exfat_seek() resumes one cluster early. */
+    if (h->cluster_offset >= fs->cluster_size &&
+        h->current_offset < h->valid_size) {
+        uint32_t nxt = h->no_fat_chain
+                           ? (h->current_cluster + 1u)
+                           : fat_next(fs, h->current_cluster);
+        if (nxt >= 2 && nxt < 0xFFFFFFF8u && nxt < fs->cluster_count + 2) {
+            h->current_cluster = nxt;
+            h->cluster_offset = 0;
+        }
+    }
     return (int)copied;
 }
 
@@ -1085,6 +1099,11 @@ int exfat_seek(exfat_handle_t* h, uint64_t offset) {
     }
 
     uint64_t cur_cidx = h->current_offset / fs->cluster_size;
+    /* A handle stopped on a cluster boundary keeps the previous cluster in
+     * current_cluster until the next read advances the chain. */
+    if (h->cluster_offset >= fs->cluster_size && cur_cidx > 0) {
+        cur_cidx--;
+    }
     uint64_t tgt_cidx = offset / fs->cluster_size;
     if (h->no_fat_chain) {
         h->current_cluster = (uint32_t)h->first_cluster + (uint32_t)tgt_cidx;

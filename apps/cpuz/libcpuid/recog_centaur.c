@@ -85,6 +85,8 @@ const struct match_entry_t cpudb_centaur[] = {
 //     F   M   S  EF    EM #cores  L2$    L3$  Pattern                              Codename                         Technology
 };
 
+const int cpudb_centaur_count = (int)COUNT_OF(cpudb_centaur);
+
 int cpuid_identify_centaur(struct cpu_raw_data_t* raw, struct cpu_id_t* data, struct internal_id_info_t* internal)
 {
 	if (raw->basic_cpuid[0][EAX] >= 4)

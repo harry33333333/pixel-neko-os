@@ -487,6 +487,8 @@ const struct match_entry_t cpudb_amd[] = {
 //     F   M   S  EF    EM #cores  L2$    L3$  Pattern                          Codename                          Technology
 };
 
+const int cpudb_amd_count = (int)COUNT_OF(cpudb_amd);
+
 
 static void load_amd_features(struct cpu_raw_data_t* raw, struct cpu_id_t* data)
 {

@@ -954,23 +954,27 @@ static void render_cpu(const pxe_win_surface_t* surf, cpuz_app_t* app) {
     int right_x = CONTENT_X + left_w + 12;
     int right_w = surf->width - right_x - CONTENT_X;
     draw_group(surf, right_x, lower_y, right_w, 116, "Topology");
+    /* "Environment" is 11 small-font characters (66 px); the previous 58 px
+     * label column let the value ("VMware", ...) overlap the label text. */
+    const int topo_label_w = 70;
+    const int topo_value_w = right_w - 86;
     snprintf(value, sizeof(value), "%d cores / %d logical CPUs",
              app->cpu.num_cores, app->cpu.num_logical_cpus);
-    draw_kv(surf, right_x + 8, lower_y + 22, 58,
-            right_w - 74, "CPU", value, PXE_COL_BLACK);
-    draw_kv(surf, right_x + 8, lower_y + 38, 58,
-            right_w - 74, "Purpose", cpu_purpose_str(app->cpu.purpose),
+    draw_kv(surf, right_x + 8, lower_y + 22, topo_label_w,
+            topo_value_w, "CPU", value, PXE_COL_BLACK);
+    draw_kv(surf, right_x + 8, lower_y + 38, topo_label_w,
+            topo_value_w, "Purpose", cpu_purpose_str(app->cpu.purpose),
             PXE_COL_DARK_BLUE);
-    draw_kv(surf, right_x + 8, lower_y + 54, 58,
-            right_w - 74, "Environment", hypervisor_name(app->hypervisor),
+    draw_kv(surf, right_x + 8, lower_y + 54, topo_label_w,
+            topo_value_w, "Environment", hypervisor_name(app->hypervisor),
             PXE_COL_BLACK);
-    draw_kv(surf, right_x + 8, lower_y + 70, 58,
-            right_w - 74, "Build", text_or(app->basic.os_build, "Unknown"),
+    draw_kv(surf, right_x + 8, lower_y + 70, topo_label_w,
+            topo_value_w, "Build", text_or(app->basic.os_build, "Unknown"),
             PXE_COL_BLACK);
-    draw_kv(surf, right_x + 8, lower_y + 86, 58,
-            right_w - 74, "Ring", "0 (privileged)", PXE_COL_DARK_GREEN);
-    draw_kv(surf, right_x + 8, lower_y + 102, 58,
-            right_w - 74, "Status", app->identify_ok ? "Recognized" :
+    draw_kv(surf, right_x + 8, lower_y + 86, topo_label_w,
+            topo_value_w, "Ring", "0 (privileged)", PXE_COL_DARK_GREEN);
+    draw_kv(surf, right_x + 8, lower_y + 102, topo_label_w,
+            topo_value_w, "Status", app->identify_ok ? "Recognized" :
             text_or(app->cpu_error, "Unknown CPU"), app->identify_ok ?
             PXE_COL_DARK_GREEN : PXE_COL_DARK_RED);
 }

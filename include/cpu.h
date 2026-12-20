@@ -7,6 +7,7 @@
 // 1. CPU Extended Features (EAX = 0x80000001)
 #define CPUID_EXT_SYSCALL   (1u << 11)   // EDX Bit 11: 64-bit SYSCALL / SYSRET support
 #define CPUID_EXT_NX        (1u << 20)   // EDX Bit 20: No-Execute page protection
+#define CPUID_EXT_RDTSCP    (1u << 27)   // EDX Bit 27: RDTSCP instruction
 #define CPUID_EXT_LM        (1u << 29)   // EDX Bit 29: Long Mode (64-bit)
 
 // 2. CPU Basic Features (EAX = 0x00000001)
@@ -16,6 +17,10 @@
 #define CPUID_FEAT_CX16     (1u << 13)   // ECX Bit 13: CMPXCHG16B (128-bit atomic)
 #define CPUID_FEAT_XSAVE    (1u << 26)   // ECX Bit 26: XSAVE/XRSTOR support
 #define CPUID_FEAT_AVX      (1u << 28)   // ECX Bit 28: AVX support
+#define CPUID_FEAT_RDRAND   (1u << 30)   // ECX Bit 30: RDRAND instruction
+
+// 3. CPU Structured Extended Feature Leaf (EAX = 0x00000007, ECX = 0)
+#define CPUID_FEAT7_RDSEED  (1u << 18)   // EBX Bit 18: RDSEED instruction
 
 // Common MSRs
 #define MSR_IA32_APIC_BASE  0x0000001B
@@ -57,6 +62,9 @@ typedef struct {
     bool has_xsave;
     bool has_avx;
     bool has_avx2;
+    bool has_rdtscp;
+    bool has_rdrand;
+    bool has_rdseed;
     uint64_t tsc_freq_hz;
 } cpu_info_t;
 

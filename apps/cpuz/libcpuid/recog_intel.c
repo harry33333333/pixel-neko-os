@@ -44,6 +44,88 @@ const struct match_entry_t cpudb_intel[] = {
 //     F   M   S  EF    EM #cores L2$    L3$ Pattern                 Codename                   Technology
 	{ -1, -1, -1, -1, -1,   1,    -1,    -1, { "",              0 }, "Unknown Intel CPU",       UNKN_STR },
 
+	/*
+	 * Generic microarchitecture rows for Family 6 (one per ext_model present
+	 * in the table below, no marketing brand pattern).
+	 *
+	 * Engineering samples and OEM parts frequently expose an unusable brand
+	 * string such as "Genuine Intel(R) 0000", and the brand-specific rows
+	 * further down then fail to match.  Without these rows the CPU was
+	 * classified by whatever older entry happened to share the model nibble,
+	 * the core count and the L2 cache size (e.g. a 13th/14th gen Raptor Lake
+	 * ES with ext_model 0xB7 was reported as a 45 nm "Core 2 Quad
+	 * (Yorkfield-6M)" whose ext_model is 0x17).
+	 *
+	 * They are listed first so that an ES part ties with - and beats - any
+	 * brand-specific row of the same ext_model when the brand string does not
+	 * match; real products still win through their brand score.
+	 */
+	{  6, 14, -1, -1,  14,  -1,    -1,    -1, { "",              0 }, "Core Duo (Yonah)",                "65 nm" },
+	{  6, 15, -1, -1,  15,  -1,    -1,    -1, { "",              0 }, "Core 2 (Conroe/Merom)",           "65 nm" },
+	{  6,  6, -1, -1,  22,  -1,    -1,    -1, { "",              0 }, "Celeron (Conroe-L)",              "65 nm" },
+	{  6,  7, -1, -1,  23,  -1,    -1,    -1, { "",              0 }, "Core 2 (Penryn)",                 "45 nm" },
+	{  6, 10, -1, -1,  26,  -1,    -1,    -1, { "",              0 }, "Nehalem",                         "45 nm" },
+	{  6, 12, -1, -1,  28,  -1,    -1,    -1, { "",              0 }, "Atom (Diamondville)",             "45 nm" },
+	{  6, 13, -1, -1,  29,  -1,    -1,    -1, { "",              0 }, "Xeon (Dunnington)",               "45 nm" },
+	{  6, 14, -1, -1,  30,  -1,    -1,    -1, { "",              0 }, "Nehalem (Lynnfield)",             "45 nm" },
+	{  6,  5, -1, -1,  37,  -1,    -1,    -1, { "",              0 }, "Westmere (Clarkdale/Arrandale)",  "32 nm" },
+	{  6,  6, -1, -1,  38,  -1,    -1,    -1, { "",              0 }, "Atom (Lincroft)",                 "45 nm" },
+	{  6,  7, -1, -1,  39,  -1,    -1,    -1, { "",              0 }, "Atom (Penwell)",                  "32 nm" },
+	{  6, 10, -1, -1,  42,  -1,    -1,    -1, { "",              0 }, "Sandy Bridge",                    "32 nm" },
+	{  6, 12, -1, -1,  44,  -1,    -1,    -1, { "",              0 }, "Westmere (Gulftown)",             "32 nm" },
+	{  6, 13, -1, -1,  45,  -1,    -1,    -1, { "",              0 }, "Sandy Bridge-E",                  "32 nm" },
+	{  6, 14, -1, -1,  46,  -1,    -1,    -1, { "",              0 }, "Westmere (Beckton)",              "32 nm" },
+	{  6, 15, -1, -1,  47,  -1,    -1,    -1, { "",              0 }, "Westmere-EX",                     "32 nm" },
+	{  6,  6, -1, -1,  54,  -1,    -1,    -1, { "",              0 }, "Atom (Cedarview)",                "32 nm" },
+	{  6,  7, -1, -1,  55,  -1,    -1,    -1, { "",              0 }, "Silvermont (Bay Trail)",          "22 nm" },
+	{  6, 10, -1, -1,  58,  -1,    -1,    -1, { "",              0 }, "Ivy Bridge",                      "22 nm" },
+	{  6, 12, -1, -1,  60,  -1,    -1,    -1, { "",              0 }, "Haswell",                         "22 nm" },
+	{  6, 13, -1, -1,  61,  -1,    -1,    -1, { "",              0 }, "Broadwell-U",                     "14 nm" },
+	{  6, 14, -1, -1,  62,  -1,    -1,    -1, { "",              0 }, "Ivy Bridge-E",                    "22 nm" },
+	{  6, 15, -1, -1,  63,  -1,    -1,    -1, { "",              0 }, "Haswell-E",                       "22 nm" },
+	{  6,  5, -1, -1,  69,  -1,    -1,    -1, { "",              0 }, "Haswell (ULT)",                   "22 nm" },
+	{  6,  6, -1, -1,  70,  -1,    -1,    -1, { "",              0 }, "Haswell-H",                       "22 nm" },
+	{  6,  7, -1, -1,  71,  -1,    -1,    -1, { "",              0 }, "Broadwell-H",                     "14 nm" },
+	{  6, 12, -1, -1,  76,  -1,    -1,    -1, { "",              0 }, "Airmont (Braswell/Cherry Trail)", "14 nm" },
+	{  6, 13, -1, -1,  77,  -1,    -1,    -1, { "",              0 }, "Atom (Avoton/Rangeley)",          "22 nm" },
+	{  6, 14, -1, -1,  78,  -1,    -1,    -1, { "",              0 }, "Skylake-U",                       "14 nm" },
+	{  6, 15, -1, -1,  79,  -1,    -1,    -1, { "",              0 }, "Broadwell-E",                     "14 nm" },
+	{  6,  5, -1, -1,  85,  -1,    -1,    -1, { "",              0 }, "Skylake-SP",                      "14 nm" },
+	{  6,  6, -1, -1,  86,  -1,    -1,    -1, { "",              0 }, "Broadwell-DE",                    "14 nm" },
+	{  6, 12, -1, -1,  92,  -1,    -1,    -1, { "",              0 }, "Goldmont (Apollo Lake)",          "14 nm" },
+	{  6, 14, -1, -1,  94,  -1,    -1,    -1, { "",              0 }, "Skylake",                         "14 nm" },
+	{  6, 15, -1, -1,  95,  -1,    -1,    -1, { "",              0 }, "Atom (Denverton)",                "14 nm" },
+	{  6,  6, -1, -1, 102,  -1,    -1,    -1, { "",              0 }, "Cannon Lake",                     "10 nm" },
+	{  6, 10, -1, -1, 106,  -1,    -1,    -1, { "",              0 }, "Ice Lake-SP",                     "10 nm" },
+	{  6, 12, -1, -1, 108,  -1,    -1,    -1, { "",              0 }, "Ice Lake-D",                      "10 nm" },
+	{  6,  5, -1, -1, 117,  -1,    -1,    -1, { "",              0 }, "Airmont (Spreadtrum)",            "14 nm" },
+	{  6, 10, -1, -1, 122,  -1,    -1,    -1, { "",              0 }, "Goldmont Plus (Gemini Lake)",     "14 nm" },
+	{  6, 14, -1, -1, 126,  -1,    -1,    -1, { "",              0 }, "Ice Lake",                        "10 nm" },
+	{  6, 10, -1, -1, 138,  -1,    -1,    -1, { "",              0 }, "Tremont (Lakefield)",             "10 nm" },
+	{  6, 12, -1, -1, 140,  -1,    -1,    -1, { "",              0 }, "Tiger Lake",                      "10SF" },
+	{  6, 13, -1, -1, 141,  -1,    -1,    -1, { "",              0 }, "Tiger Lake-H",                    "10SF" },
+	{  6, 14, -1, -1, 142,  -1,    -1,    -1, { "",              0 }, "Kaby Lake-U",                     "14+ nm" },
+	{  6, 15, -1, -1, 143,  -1,    -1,    -1, { "",              0 }, "Sapphire Rapids",                 "Intel 7" },
+	{  6,  6, -1, -1, 150,  -1,    -1,    -1, { "",              0 }, "Tremont (Elkhart Lake)",          "10 nm" },
+	{  6,  7, -1, -1, 151,  -1,    -1,    -1, { "",              0 }, "Alder Lake",                      "Intel 7" },
+	{  6, 10, -1, -1, 154,  -1,    -1,    -1, { "",              0 }, "Alder Lake-P/U/H",                "Intel 7" },
+	{  6, 12, -1, -1, 156,  -1,    -1,    -1, { "",              0 }, "Tremont (Jasper Lake)",           "10 nm" },
+	{  6, 14, -1, -1, 158,  -1,    -1,    -1, { "",              0 }, "Kaby Lake / Coffee Lake",         "14++ nm" },
+	{  6,  5, -1, -1, 165,  -1,    -1,    -1, { "",              0 }, "Comet Lake",                      "14++ nm" },
+	{  6,  6, -1, -1, 166,  -1,    -1,    -1, { "",              0 }, "Comet Lake-U",                    "14++ nm" },
+	{  6,  7, -1, -1, 167,  -1,    -1,    -1, { "",              0 }, "Rocket Lake",                     "14++ nm" },
+	{  6, 10, -1, -1, 170,  -1,    -1,    -1, { "",              0 }, "Meteor Lake",                     "Intel 4" },
+	{  6, 13, -1, -1, 173,  -1,    -1,    -1, { "",              0 }, "Granite Rapids",                  "Intel 3" },
+	{  6,  5, -1, -1, 181,  -1,    -1,    -1, { "",              0 }, "Arrow Lake-U",                    "TSMC N3B" },
+	{  6,  7, -1, -1, 183,  -1,    -1,    -1, { "",              0 }, "Raptor Lake",                     "Intel 7" },
+	{  6, 10, -1, -1, 186,  -1,    -1,    -1, { "",              0 }, "Raptor Lake-P/U/H",               "Intel 7" },
+	{  6, 13, -1, -1, 189,  -1,    -1,    -1, { "",              0 }, "Lunar Lake",                      "TSMC N3B" },
+	{  6, 14, -1, -1, 190,  -1,    -1,    -1, { "",              0 }, "Alder Lake-N / Twin Lake",        "Intel 7" },
+	{  6, 15, -1, -1, 191,  -1,    -1,    -1, { "",              0 }, "Raptor Lake",                     "Intel 7" },
+	{  6,  5, -1, -1, 197,  -1,    -1,    -1, { "",              0 }, "Arrow Lake-H/HX",                 "TSMC N3B" },
+	{  6,  6, -1, -1, 198,  -1,    -1,    -1, { "",              0 }, "Arrow Lake-S",                    "TSMC N3B" },
+	{  6, 15, -1, -1, 207,  -1,    -1,    -1, { "",              0 }, "Emerald Rapids",                  "Intel 7" },
+
 	/* i486 */
 	{  4, -1, -1, -1, -1,   1,    -1,    -1, { "",              0 }, "Unknown i486",            UNKN_STR },
 	{  4,  0, -1, -1, -1,   1,    -1,    -1, { "",              0 }, "i486 DX-25/33",           "1 µm"   },
@@ -134,12 +216,12 @@ const struct match_entry_t cpudb_intel[] = {
 	{ 15,  6, -1, 15, -1,   1,    -1,    -1, { "Pentium(R)",                 2 }, "Pentium 4 (Cedar Mill)",            "65 nm" },
 	{ 15,  6, -1, 15, -1,   1,    -1,    -1, { "Pentium(R) 4 - M",           6 }, "Mobile P-4 (Cedar Mill)",           "65 nm" },
 	{ 15,  6, -1, 15, -1,   1,    -1,    -1, { "Celeron(R) D",               4 }, "P-4 Celeron D (Cedar Mill)",        "65 nm" },
-	{  6, 14, -1, 14, -1,   1,    -1,    -1, { "Core(TM) [UT]1#[05]0",       6 }, "Core Solo (Yonah)",                 "65 nm" },
-	{  6, 14, -1, 14, -1,   1,    -1,    -1, { "Core(TM) 1#[05]0",           4 }, "Core Solo (Yonah)",                 "65 nm" },
-	{  6, 14, -1, 14, -1,   2,    -1,    -1, { "Core(TM) Duo [UTL]2#[05]#",  6 }, "Core Duo (Yonah)",                  "65 nm" },
-	{  6, 14, -1, 14, -1,   2,    -1,    -1, { "Core(TM) Duo 2#[05]#",       4 }, "Core Duo (Yonah)",                  "65 nm" },
-	{  6, 14, -1, 14, -1,  -1,    -1,    -1, { "Celeron(R) 215",             6 }, "Celeron (Yonah-512)",               "65 nm" },
-	{  6, 14, -1, 14, -1,  -1,    -1,    -1, { "Celeron(R) M",               4 }, "Celeron (Yonah-1024)",              "65 nm" },
+	{  6, 14, -1, -1, -1,   1,    -1,    -1, { "Core(TM) [UT]1#[05]0",       6 }, "Core Solo (Yonah)",                 "65 nm" },
+	{  6, 14, -1, -1, -1,   1,    -1,    -1, { "Core(TM) 1#[05]0",           4 }, "Core Solo (Yonah)",                 "65 nm" },
+	{  6, 14, -1, -1, -1,   2,    -1,    -1, { "Core(TM) Duo [UTL]2#[05]#",  6 }, "Core Duo (Yonah)",                  "65 nm" },
+	{  6, 14, -1, -1, -1,   2,    -1,    -1, { "Core(TM) Duo 2#[05]#",       4 }, "Core Duo (Yonah)",                  "65 nm" },
+	{  6, 14, -1, -1, -1,  -1,    -1,    -1, { "Celeron(R) 215",             6 }, "Celeron (Yonah-512)",               "65 nm" },
+	{  6, 14, -1, -1, -1,  -1,    -1,    -1, { "Celeron(R) M",               4 }, "Celeron (Yonah-1024)",              "65 nm" },
 	{ 15,  6, -1, 15, -1,   1,    -1,    -1, { "Pentium(R) D",               4 }, "Pentium D (Presler)",               "65 nm" },
 	{ 15,  6,  2, 15, -1,   1,    -1,    -1, { "Pentium(R)",                 2 }, "Pentium Extreme Edition (Presler)", "65 nm" },
 	{ 15,  6,  4, 15, -1,   1,    -1,    -1, { "Xeon(TM)",                   2 }, "Xeon (Dempsey)",                    "65 nm" },
@@ -625,14 +707,14 @@ const struct match_entry_t cpudb_intel[] = {
 	{  6,  6, -1, -1, 198, -1,    -1,    -1, { "Core(TM) Ultra 9 2##",    8 }, "Core Ultra 9 (Arrow Lake-S)",  "TSMC N3B" },
 	{  6,  6, -1, -1, 198, -1,    -1,    -1, { "Core(TM) Ultra 7 2##",    8 }, "Core Ultra 7 (Arrow Lake-S)",  "TSMC N3B" },
 	{  6,  6, -1, -1, 198, -1,    -1,    -1, { "Core(TM) Ultra 5 2##",    8 }, "Core Ultra 5 (Arrow Lake-S)",  "TSMC N3B" },
-	{  6,  6, -1, -1, 181, -1,    -1,    -1, { "Core(TM) Ultra 7 2##U",  10 }, "Core Ultra 7 (Arrow Lake-U)",  "TSMC N3B" }, /* Core Ultra 7 255U + Core Ultra 7 265U */
-	{  6,  6, -1, -1, 181, -1,    -1,    -1, { "Core(TM) Ultra 5 2##U",  10 }, "Core Ultra 5 (Arrow Lake-U)",  "TSMC N3B" }, /* Core Ultra 5 225U + Core Ultra 5 235U */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 9 2##H",  10 }, "Core Ultra 9 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 9 285H */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 7 2##H",  10 }, "Core Ultra 7 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 7 255H + Core Ultra 7 265H */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 5 2##H",  10 }, "Core Ultra 5 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 5 225H + Core Ultra 5 235H */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 9 2##HX", 12 }, "Core Ultra 9 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 9 275HX + Core Ultra 9 285HX */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 7 2##HX", 12 }, "Core Ultra 7 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 7 255HX + Core Ultra 7 265HX */
-	{  6,  6, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 5 2##HX", 12 }, "Core Ultra 5 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 5 235HX + Core Ultra 5 245HX */
+	{  6,  5, -1, -1, 181, -1,    -1,    -1, { "Core(TM) Ultra 7 2##U",  10 }, "Core Ultra 7 (Arrow Lake-U)",  "TSMC N3B" }, /* Core Ultra 7 255U + Core Ultra 7 265U */
+	{  6,  5, -1, -1, 181, -1,    -1,    -1, { "Core(TM) Ultra 5 2##U",  10 }, "Core Ultra 5 (Arrow Lake-U)",  "TSMC N3B" }, /* Core Ultra 5 225U + Core Ultra 5 235U */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 9 2##H",  10 }, "Core Ultra 9 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 9 285H */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 7 2##H",  10 }, "Core Ultra 7 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 7 255H + Core Ultra 7 265H */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 5 2##H",  10 }, "Core Ultra 5 (Arrow Lake-H)",  "TSMC N3B" }, /* Core Ultra 5 225H + Core Ultra 5 235H */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 9 2##HX", 12 }, "Core Ultra 9 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 9 275HX + Core Ultra 9 285HX */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 7 2##HX", 12 }, "Core Ultra 7 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 7 255HX + Core Ultra 7 265HX */
+	{  6,  5, -1, -1, 197, -1,    -1,    -1, { "Core(TM) Ultra 5 2##HX", 12 }, "Core Ultra 5 (Arrow Lake-HX)", "TSMC N3B" }, /* Core Ultra 5 235HX + Core Ultra 5 245HX */
 	{  6, 13, -1, -1, 189, -1,    -1,    -1, { "Core(TM) Ultra 9 2##V",  10 }, "Core Ultra 9 (Lunar Lake-V)",  "TSMC N3B" },
 	{  6, 13, -1, -1, 189, -1,    -1,    -1, { "Core(TM) Ultra 7 2##V",  10 }, "Core Ultra 7 (Lunar Lake-V)",  "TSMC N3B" },
 	{  6, 13, -1, -1, 189, -1,    -1,    -1, { "Core(TM) Ultra 5 2##V",  10 }, "Core Ultra 5 (Lunar Lake-V)",  "TSMC N3B" },
@@ -646,6 +728,8 @@ const struct match_entry_t cpudb_intel[] = {
 	{  7, -1, -1, -1, -1,   1,    -1,    -1, { "",  0 }, "Itanium",   UNKN_STR },
 	{ 15, -1, -1, 16, -1,   1,    -1,    -1, { "",  0 }, "Itanium 2", UNKN_STR },
 };
+
+const int cpudb_intel_count = (int)COUNT_OF(cpudb_intel);
 
 
 static void load_intel_features(struct cpu_raw_data_t* raw, struct cpu_id_t* data)
@@ -897,7 +981,7 @@ int cpuid_identify_intel(struct cpu_raw_data_t* raw, struct cpu_id_t* data, stru
 		decode_number_of_cores_x86(raw, data);
 	decode_architecture_version_x86(data);
 	data->purpose = cpuid_identify_purpose_intel(raw);
-	internal->score = match_cpu_codename(cpudb_intel, COUNT_OF(cpudb_intel), data);
+	internal->score = match_cpu_codename_ex(cpudb_intel, COUNT_OF(cpudb_intel), data, 1);
 
 	if (data->flags[CPU_FEATURE_SGX]) {
 		debugf(2, "SGX seems to be present, decoding...\n");

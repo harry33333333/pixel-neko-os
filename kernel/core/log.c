@@ -353,6 +353,33 @@ const char* log_get_line(int index) {
     return g_history[(first + index) % LOG_HISTORY_LINES];
 }
 
+/*
+ * Re-emit the most recent log lines through the normal logger (serial +
+ * disk ring).  Used by the panic path so a crash that happens before the disk
+ * logger is attached still leaves the pre-crash boot trail on COM1.
+ * The lines are snapshotted first because log_printf() appends to the ring.
+ */
+void log_dump_recent(int count) {
+    if (count <= 0) return;
+    if (count > LOG_HISTORY_LINES) count = LOG_HISTORY_LINES;
+    static char snapshot[LOG_HISTORY_LINES][LOG_LINE_SIZE];
+    int total = g_history_count;
+    int start = (total > count) ? (total - count) : 0;
+    int n = 0;
+    for (int i = start; i < total && n < LOG_HISTORY_LINES; i++, n++) {
+        const char* src = log_get_line(i);
+        int j = 0;
+        while (src[j] && j < LOG_LINE_SIZE - 1) {
+            snapshot[n][j] = src[j];
+            j++;
+        }
+        snapshot[n][j] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        log_printf("[HIST ] %s\n", snapshot[i]);
+    }
+}
+
 uint32_t log_ring_pending(void) {
     uint64_t flags = log_irq_save();
     uint32_t pending = g_disk_tail - g_disk_head;

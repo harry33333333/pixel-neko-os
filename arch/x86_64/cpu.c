@@ -162,12 +162,14 @@ bool cpu_detect_and_verify(void) {
         g_cpu_info.has_cx16  = (ecx & CPUID_FEAT_CX16) != 0;
         g_cpu_info.has_xsave = (ecx & CPUID_FEAT_XSAVE) != 0;
         g_cpu_info.has_avx   = (ecx & CPUID_FEAT_AVX) != 0;
+        g_cpu_info.has_rdrand = (ecx & CPUID_FEAT_RDRAND) != 0;
     }
 
-    // 2b. Structured Extended Feature Leaf 0x07: AVX2
+    // 2b. Structured Extended Feature Leaf 0x07: AVX2 / RDSEED
     if (g_cpu_info.max_basic_leaf >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
         g_cpu_info.has_avx2 = (ebx & (1u << 5)) != 0;
+        g_cpu_info.has_rdseed = (ebx & CPUID_FEAT7_RDSEED) != 0;
     }
 
     // 3. Frequency Leaf 0x16 / 0x15
@@ -195,6 +197,7 @@ bool cpu_detect_and_verify(void) {
         g_cpu_info.has_syscall = (edx & CPUID_EXT_SYSCALL) != 0;
         g_cpu_info.has_nx      = (edx & CPUID_EXT_NX) != 0;
         g_cpu_info.has_lm      = (edx & CPUID_EXT_LM) != 0;
+        g_cpu_info.has_rdtscp  = (edx & CPUID_EXT_RDTSCP) != 0;
     }
 
     // 6. Extended Leaves 0x80000002 ~ 0x80000004: Brand String
@@ -241,10 +244,11 @@ bool cpu_detect_and_verify(void) {
     log_printf("[CPU] Family: %u, Model: %u, Stepping: %u, Freq: %u MHz (TSC %llu Hz)\n",
                g_cpu_info.family, g_cpu_info.model, g_cpu_info.stepping, g_cpu_info.mhz,
                (unsigned long long)g_cpu_info.tsc_freq_hz);
-    log_printf("[CPU] Features: LM=%d, NX=%d, APIC=%d, SYSCALL=%d, SSE2=%d, XSAVE=%d, AVX=%d, AVX2=%d\n",
+    log_printf("[CPU] Features: LM=%d, NX=%d, APIC=%d, SYSCALL=%d, SSE2=%d, XSAVE=%d, AVX=%d, AVX2=%d, RDTSCP=%d, RDRAND=%d, RDSEED=%d\n",
                g_cpu_info.has_lm, g_cpu_info.has_nx, g_cpu_info.has_apic,
                g_cpu_info.has_syscall, g_cpu_info.has_sse2,
-               g_cpu_info.has_xsave, g_cpu_info.has_avx, g_cpu_info.has_avx2);
+               g_cpu_info.has_xsave, g_cpu_info.has_avx, g_cpu_info.has_avx2,
+               g_cpu_info.has_rdtscp, g_cpu_info.has_rdrand, g_cpu_info.has_rdseed);
 
     // 8. Verify Mandatory Admission Features (Section 1.3)
     bool pass = true;

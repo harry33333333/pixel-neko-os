@@ -91,12 +91,19 @@ int neko_node_set_text_content(JSContext *ctx, lxb_dom_node_t *node, const char 
     case LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT:
     case LXB_DOM_NODE_TYPE_SHADOW_ROOT: {
         lxb_dom_node_t *child;
-        neko_clear_children_wrappers(js, node);
-        if (len == 0) {
-            while ((child = node->first_child) != NULL)
-                lxb_dom_node_destroy_deep(child);
-        } else {
-            lxb_dom_node_text_content_set(node, (const lxb_char_t *)s, len);
+        /* DOM semantics: replacing the children removes (detaches) the old
+         * nodes; they stay alive while JS still holds references to them
+         * (e.g. jQuery's buildFragment saves childNodes and then clears the
+         * container via textContent = "").  Detach instead of destroying and
+         * keep their wrappers valid. */
+        while ((child = node->first_child) != NULL)
+            lxb_dom_node_remove(child);
+        if (len > 0) {
+            lxb_dom_text_t *text = lxb_dom_document_create_text_node(node->owner_document,
+                                                                     (const lxb_char_t *)s, len);
+            if (!text)
+                return -1;
+            lxb_dom_node_insert_child(node, lxb_dom_interface_node(text));
         }
         neko_mutation_notify(js, node, 0, NULL, NULL);
         return 0;
@@ -205,9 +212,11 @@ int neko_set_inner_html(JSContext *ctx, lxb_dom_node_t *node, const char *html, 
         if (!frag)
             return -1;
     }
-    neko_clear_children_wrappers(js, target);
+    /* Detach the previous children instead of destroying them: script
+     * references to removed nodes must stay usable (DOM tree mutation
+     * semantics). */
     while ((child = target->first_child) != NULL)
-        lxb_dom_node_destroy_deep(child);
+        lxb_dom_node_remove(child);
     while (frag->first_child) {
         child = frag->first_child;
         lxb_dom_node_remove(child);
@@ -1360,7 +1369,9 @@ static JSValue neko_node_method(JSContext *ctx, JSValueConst this_val, int metho
             if (child->type == LXB_DOM_NODE_TYPE_TEXT) {
                 lxb_dom_character_data_t *cd = lxb_dom_interface_character_data(child);
                 if (cd->data.length == 0) {
-                    lxb_dom_node_destroy(child);
+                    /* Detach (do not destroy) merged/empty text nodes: JS may
+                     * still hold a wrapper for them. */
+                    lxb_dom_node_remove(child);
                     child = next;
                     continue;
                 }
@@ -1377,7 +1388,7 @@ static JSValue neko_node_method(JSContext *ctx, JSValueConst this_val, int metho
                     merged[new_len] = 0;
                     lxb_dom_character_data_replace(c2, (const lxb_char_t *)merged, new_len, 0, c2->data.length);
                     free(merged);
-                    lxb_dom_node_destroy(next);
+                    lxb_dom_node_remove(next);
                     next = after;
                 }
             } else if (child->type == LXB_DOM_NODE_TYPE_ELEMENT || child->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) {
@@ -1648,9 +1659,8 @@ static JSValue neko_fragment_method(JSContext *ctx, JSValueConst this_val, int m
             return JS_EXCEPTION;
         if (method_id == NEKO_M_DocumentFragment_replaceChildren) {
             lxb_dom_node_t *c;
-            neko_clear_children_wrappers(js, node);
             while ((c = node->first_child) != NULL)
-                lxb_dom_node_destroy_deep(c);
+                lxb_dom_node_remove(c);
             for (i = 0; i < count; i++)
                 neko_insert_one(js, node, nodes[i], NULL);
             free(nodes);

@@ -80,7 +80,8 @@ void debugf(int verboselevel, const char* format, ...)
 	_warn_fun(buff);
 }
 
-static int score(const struct match_entry_t* entry, const struct cpu_id_t* data)
+static int score(const struct match_entry_t* entry, const struct cpu_id_t* data,
+                 int strict_identity)
 {
 	int i, res = 0;
 	char brand_str[BRAND_STR_MAX];
@@ -94,6 +95,23 @@ static int score(const struct match_entry_t* entry, const struct cpu_id_t* data)
 		{ "l2cache",    entry->l2cache,    data->l2_cache,       1 },
 		{ "l3cache",    entry->l3cache,    data->l3_cache,       1 },
 	};
+
+	/*
+	 * In strict mode the CPUID signature fields identify the microarchitecture
+	 * generation.  An entry that names a different family/model/ext_family/
+	 * ext_model must never be selected for this CPU: core count, cache size or
+	 * a generic brand string may otherwise make an older generation win (e.g.
+	 * a Raptor Lake ES with family 6 / model 7 / ext_model 0xB7 and brand
+	 * "Genuine Intel(R) 0000" was previously classified as a 45 nm Yorkfield
+	 * because both are model 7 quad-cores with a 2 MB L2 cache).
+	 */
+	if (strict_identity) {
+		if ((entry->family >= 0) && (entry->family != data->x86.family)) return -1;
+		if ((entry->model >= 0) && (entry->model != data->x86.model)) return -1;
+		if ((entry->ext_family >= 0) && (entry->ext_family != data->x86.ext_family)) return -1;
+		if ((entry->ext_model >= 0) && (entry->ext_model != data->x86.ext_model)) return -1;
+	}
+
 	for (i = 0; i < (int)COUNT_OF(array); i++) {
 		if ((array[i].entry >= 0) && (array[i].entry == array[i].data)) {
 			res += array[i].score;
@@ -112,13 +130,23 @@ static int score(const struct match_entry_t* entry, const struct cpu_id_t* data)
 		if (match_pattern(brand_str, entry->brand.pattern)) {
 			res += entry->brand.score;
 			debugf(4, "Score: %-12s matches, adding %2i (current score for this entry: %2i)\n", "brand", entry->brand.score, res);
+		} else if (strict_identity) {
+			/*
+			 * Model-specific row (names a concrete product brand) that does
+			 * not match this CPU's brand string: drop the brand bonus so the
+			 * generic microarchitecture row of the same ext_model wins
+			 * instead of an arbitrary SKU picked by core count / cache size.
+			 */
+			res -= entry->brand.score;
+			debugf(4, "Score: %-12s mismatch, removing %2i (current score for this entry: %2i)\n", "brand", entry->brand.score, res);
 		}
 	}
 
 	return res;
 }
 
-int match_cpu_codename(const struct match_entry_t* matchtable, int count, struct cpu_id_t* data)
+static int match_cpu_codename_impl(const struct match_entry_t* matchtable, int count,
+                                   struct cpu_id_t* data, int strict_identity)
 {
 	int bestscore = -1;
 	int bestindex = 0;
@@ -129,7 +157,7 @@ int match_cpu_codename(const struct match_entry_t* matchtable, int count, struct
 		data->x86.ext_model, data->num_cores, data->l2_cache, data->l3_cache);
 
 	for (i = 0; i < count; i++) {
-		t = score(&matchtable[i], data);
+		t = score(&matchtable[i], data, strict_identity);
 		debugf(3, "Entry %d, `%s', score %d\n", i, matchtable[i].name, t);
 		if (t > bestscore) {
 			debugf(2, "Entry `%s' selected - best score so far (%d)\n", matchtable[i].name, t);
@@ -140,6 +168,17 @@ int match_cpu_codename(const struct match_entry_t* matchtable, int count, struct
 	strncpy(data->cpu_codename,    matchtable[bestindex].name,       CODENAME_STR_MAX);
 	strncpy(data->technology_node, matchtable[bestindex].technology, TECHNOLOGY_STR_MAX);
 	return bestscore;
+}
+
+int match_cpu_codename(const struct match_entry_t* matchtable, int count, struct cpu_id_t* data)
+{
+	return match_cpu_codename_impl(matchtable, count, data, 0);
+}
+
+int match_cpu_codename_ex(const struct match_entry_t* matchtable, int count,
+                          struct cpu_id_t* data, int strict_identity)
+{
+	return match_cpu_codename_impl(matchtable, count, data, strict_identity);
 }
 
 void generic_get_cpu_list(const struct match_entry_t* matchtable, int count,
@@ -236,7 +275,7 @@ void collapse_spaces(char* string)
 	const size_t len = strlen(string);
 
 	for (i = 0; i < len; i++) {
-		if (isspace(string[i])) {
+		if (isspace((unsigned char)string[i])) {
 			if (!in_space) {
 				string[j++] = ' ';
 				in_space = true;

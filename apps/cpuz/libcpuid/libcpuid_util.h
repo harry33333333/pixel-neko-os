@@ -55,6 +55,17 @@ struct match_entry_t {
 
 int match_cpu_codename(const struct match_entry_t* matchtable, int count, struct cpu_id_t* data);
 
+/*
+ * Strict variant used by the Intel recognizer: entries that name a different
+ * family/model/ext_family/ext_model are rejected outright and entries whose
+ * marketing brand pattern does not match the CPU brand string lose their brand
+ * score.  This keeps engineering samples ("Genuine Intel(R) 0000") on the
+ * generic microarchitecture row of their own ext_model instead of matching an
+ * unrelated older generation by core-count / cache-size coincidence.
+ */
+int match_cpu_codename_ex(const struct match_entry_t* matchtable, int count,
+                          struct cpu_id_t* data, int strict_identity);
+
 void warnf(const char* format, ...)
 #ifdef __GNUC__
 __attribute__((format(printf, 1, 2)))

@@ -110,6 +110,7 @@ static uint64_t g_chacha_counter;
 static spinlock_t g_random_lock = SPINLOCK_INIT;
 static int g_random_ready = 0;
 static int g_has_hardware = 0;
+static int g_has_rdseed = 0;
 
 static void chacha20_block(const uint32_t key[8], const uint32_t nonce[3],
                            uint64_t counter, uint8_t out[64]) {
@@ -144,17 +145,19 @@ static void chacha20_block(const uint32_t key[8], const uint32_t nonce[3],
 }
 
 static int cpu_has_rdrand(void) {
-    uint32_t eax, ebx, ecx, edx;
-    cpuid(1, 0, &eax, &ebx, &ecx, &edx);
-    return (ecx & (1u << 30)) != 0;
+    /* Cached from cpu_detect_and_verify() (CPUID.01H:ECX[30]). */
+    return g_cpu_info.has_rdrand ? 1 : 0;
 }
 
 static int cpu_has_rdseed(void) {
-    uint32_t eax, ebx, ecx, edx;
-    cpuid(0, 0, &eax, &ebx, &ecx, &edx);
-    if (eax < 7) return 0;
-    cpuid(7, 0, &eax, &ebx, &ecx, &edx);
-    return (ebx & (1u << 18)) != 0;
+    /* Cached from cpu_detect_and_verify() (CPUID.07H:EBX[18]). */
+    return g_cpu_info.has_rdseed ? 1 : 0;
+}
+
+static int cpu_has_rdtscp(void) {
+    /* Cached from cpu_detect_and_verify() (CPUID.80000001H:EDX[27]).
+     * Core 2 (Yorkfield/Kentsfield) lacks RDTSCP; executing it raises #UD. */
+    return g_cpu_info.has_rdtscp ? 1 : 0;
 }
 
 static int rdrand64(uint64_t* out) {
@@ -184,8 +187,15 @@ static inline uint64_t read_tsc(void) {
 }
 
 static inline uint64_t read_tscp(void) {
-    uint32_t lo, hi, aux;
-    __asm__ volatile ("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
+    if (cpu_has_rdtscp()) {
+        uint32_t lo, hi, aux;
+        __asm__ volatile ("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
+        return ((uint64_t)hi << 32) | lo;
+    }
+    /* Serialised RDTSC fallback for CPUs without RDTSCP (Core 2 et al). */
+    uint32_t lo, hi;
+    __asm__ volatile ("lfence" ::: "memory");
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
     return ((uint64_t)hi << 32) | lo;
 }
 
@@ -243,6 +253,7 @@ void random_init(void) {
     }
     if (cpu_has_rdseed()) {
         g_has_hardware = 1;
+        g_has_rdseed = 1;
         for (int i = 0; i < 4; ++i) {
             uint64_t v;
             if (rdseed64(&v)) words[count++] = v;
@@ -274,7 +285,9 @@ int random_has_hardware_source(void) { return g_has_hardware; }
 static void random_fill_locked(uint8_t* out, size_t len) {
     uint8_t block[64];
     while (len) {
-        if (g_has_hardware) {
+        /* Only re-seed from RDSEED when the CPU actually implements it;
+         * RDRAND-only CPUs (e.g. Ivy Bridge) would #UD on RDSEED. */
+        if (g_has_rdseed) {
             uint64_t v;
             if (rdseed64(&v)) {
                 uint8_t ent[8];

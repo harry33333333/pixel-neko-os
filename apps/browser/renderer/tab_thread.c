@@ -251,7 +251,8 @@ static void tab_on_navigate(void *user, const neko_navigation *nav)
 {
     tab_thread_t *t = (tab_thread_t *)user;
     if(!t || !nav) return;
-    if(nav->new_window || nav->target[0] == '_' && strcmp(nav->target, "_self") != 0)
+    const char *target = nav->target ? nav->target : "";
+    if(nav->new_window || (target[0] == '_' && strcmp(target, "_self") != 0))
     {
         bmsg_t m;
         memset(&m, 0, sizeof(m));

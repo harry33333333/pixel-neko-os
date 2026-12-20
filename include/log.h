@@ -18,6 +18,7 @@ void log_set_full_mode(bool full);
 bool log_is_full_mode(void);
 int log_get_count(void);
 const char* log_get_line(int index);
+void log_dump_recent(int count);
 
 uint32_t log_ring_pending(void);
 uint32_t log_ring_peek(uint8_t* dst, uint32_t max_bytes,

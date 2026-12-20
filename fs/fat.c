@@ -896,6 +896,25 @@ int fat_read(file_handle_t* handle, unsigned char* buf, unsigned int size) {
         handle->current_offset += to_read;
         handle->cluster_offset += to_read;
     }
+
+    /*
+     * Keep handle->current_cluster authoritative.  When a read stops exactly
+     * on a cluster boundary the lazy chain advance in the loop above leaves
+     * cluster_offset == bytes_per_cluster with current_cluster still pointing
+     * at the cluster we just finished.  Advancing here keeps the invariant
+     *     current_cluster == cluster( current_offset / bytes_per_cluster )
+     * true for every code path that resumes from the handle (notably
+     * fat_seek()'s forward optimisation, which otherwise lands one cluster
+     * early and corrupts large random-access reads such as PXE ELF loads).
+     */
+    if (handle->cluster_offset >= bytes_per_cluster &&
+        handle->current_offset < handle->size) {
+        unsigned int next = fat_read_entry(vol, handle->current_cluster);
+        if (next >= 2 && next < 0x0FFFFFF8) {
+            handle->current_cluster = next;
+            handle->cluster_offset = 0;
+        }
+    }
     return (int)bytes_read;
 }
 
@@ -982,7 +1001,15 @@ int fat_seek(file_handle_t* handle, uint64_t offset) {
     unsigned int bytes_per_cluster = vol->sectors_per_cluster * 512;
     if (bytes_per_cluster == 0) bytes_per_cluster = 512;
 
+    /* Index of the cluster that handle->current_cluster refers to.
+     * A handle resting exactly on a cluster boundary can carry
+     * cluster_offset == bytes_per_cluster with current_cluster pointing at
+     * the cluster just consumed; in that state the authoritative index is one
+     * lower. */
     uint64_t cur_cluster_idx = handle->current_offset / bytes_per_cluster;
+    if (handle->cluster_offset >= bytes_per_cluster && cur_cluster_idx > 0) {
+        cur_cluster_idx--;
+    }
     uint64_t target_cluster_idx = offset / bytes_per_cluster;
     unsigned int cur_cluster = handle->first_cluster;
     uint64_t steps = target_cluster_idx;

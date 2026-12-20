@@ -60,7 +60,7 @@
 #define SVGA3D_CMD_SETRENDERTARGET        1050U
 #define SVGA3D_CMD_SETTEXTURESTATE        1051U
 #define SVGA3D_CMD_SETVIEWPORT            1055U
-#define SVGA3D_CMD_SETSCISSORRECT         1056U
+/* 1056 is SVGA_3D_CMD_SETCLIPPLANE (never emitted: no clip planes enabled). */
 #define SVGA3D_CMD_CLEAR                  1057U
 #define SVGA3D_CMD_PRESENT                1058U
 #define SVGA3D_CMD_SHADER_DEFINE          1059U
@@ -68,6 +68,7 @@
 #define SVGA3D_CMD_SET_SHADER             1061U
 #define SVGA3D_CMD_SET_SHADER_CONST       1062U
 #define SVGA3D_CMD_DRAW_PRIMITIVES        1063U
+#define SVGA3D_CMD_SETSCISSORRECT         1064U
 #define SVGA3D_CMD_BLIT_SURFACE_TO_SCREEN 1069U
 #define SVGA3D_CMD_READBACK_GB_IMAGE      1103U
 #define SVGA3D_CMD_DEFINE_GB_CONTEXT      1107U
@@ -75,6 +76,11 @@
 #define SVGA3D_CMD_BIND_GB_CONTEXT        1109U
 #define SVGA3D_CMD_DEFINE_GB_SHADER       1112U
 #define SVGA3D_CMD_BIND_GB_SHADER         1114U
+/* Guest-backed contexts take shader constants through the inline GB command.
+ * Its body has the same layout as SVGA3dCmdSetShaderConst (cid, regStart,
+ * shaderType, constType, values...) but the legacy 1062 form is a no-op for a
+ * MOB-backed context. */
+#define SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE 1130U
 
 /* Surface formats (SVGA3D_X8R8G8B8 / SVGA3D_R5G6B5 live in vmwgfx.c). */
 #define SVGA3D_A8R8G8B8 2U
@@ -166,6 +172,9 @@
  * -------------------------------------------------------------------------- */
 #define SVGA3D_MAX_SURFACES   52
 #define SVGA3D_MAX_DIMENSION  4096
+/* SVGA3D_BUFFER surfaces are 1D byte arrays: their "width" is a byte count and
+ * is not bounded by the 2D texture dimension limit. */
+#define SVGA3D_MAX_BUFFER_BYTES 65536
 /* Surface ids stay below 56: the GBObjects OTable page holds 64 entries of
  * 64 bytes and sid 0 is reserved for the legacy/STDU framebuffer surface. */
 #define SVGA3D_SID_LIMIT      56U
@@ -182,10 +191,18 @@
 
 /* Vertex buffer surface: 48 x 1 A8R8G8B8 = 192 bytes, 4 vertices x 48 bytes.
  * Per-vertex layout (float32): position xyzw @0, colour rgba @16,
- * texcoord0 uv @32, texcoord1 uv @40. */
+ * texcoord0 uv @32, texcoord1 uv @40.
+ *
+ * The GBObjects backend keeps the vertex buffer in a guest-backed
+ * SVGA3D_BUFFER surface.  FIFO execution is asynchronous, so a draw issued
+ * later must not overwrite the slot an earlier (still queued) draw reads:
+ * vertices are staged into a ring of SVGA3D_VB_SLOTS slots inside that surface
+ * and only wrap (with a fence wait) once the ring is exhausted. */
 #define SVGA3D_VB_WIDTH      48
 #define SVGA3D_VB_PITCH      192U
 #define SVGA3D_VB_BYTES      192U
+#define SVGA3D_VB_SLOTS      128
+#define SVGA3D_VB_RING_BYTES (SVGA3D_VB_SLOTS * SVGA3D_VB_BYTES)
 #define SVGA3D_VERTEX_STRIDE 48U
 #define SVGA3D_VB_COUNT      4
 
@@ -272,6 +289,10 @@ static int g_s3d_frame_open;
 static int g_s3d_st_bound;
 static uint32_t g_s3d_st_sid;
 static size_t g_s3d_vb_used;
+/* Bit i is set while surface slot i is referenced by FIFO work that has been
+ * submitted but not yet fenced.  A guest write to such a GB surface (its MOB
+ * is the backing store the device reads) must wait for the fence first. */
+static uint64_t g_s3d_inflight;
 
 /* --------------------------------------------------------------------------
  * Pure integer IEEE-754 binary32 construction (ring 0: no FP registers)
@@ -393,7 +414,8 @@ static int svga3d_emit_define_surface_legacy(uint32_t sid, uint32_t flags,
                                              uint32_t format, int w, int h);
 static int svga3d_emit_destroy_surface_legacy(uint32_t sid);
 static int svga3d_emit_surface_dma(uint32_t gmr_id, uint32_t offset, uint32_t pitch,
-                                   uint32_t sid, uint32_t transfer, int w, int h);
+                                   uint32_t sid, uint32_t transfer, int w, int h,
+                                   uint32_t row_bytes);
 static int svga3d_emit_surface_copy(uint32_t src_sid, uint32_t dst_sid,
                                     int srcx, int srcy, int dstx, int dsty, int w, int h);
 static int svga3d_emit_update_gb_image(uint32_t sid, int x, int y, int w, int h);
@@ -453,6 +475,7 @@ static int svga3d_emit_fence_wait(void) {
             svga3d_fault("SVGA sync timeout");
             return 0;
         }
+        g_s3d_inflight = 0ULL;
         return 1;
     }
     unsigned int seq = ++g_fence_seq;
@@ -465,7 +488,11 @@ static int svga3d_emit_fence_wait(void) {
         return 0;
     }
     for (int i = 0; i < SVGA3D_FENCE_LOOPS; i++) {
-        if ((int)(svga_fifo_read(SVGA_FIFO_FENCE) - seq) >= 0) return 1;
+        if ((int)(svga_fifo_read(SVGA_FIFO_FENCE) - seq) >= 0) {
+            /* Every previously submitted command has completed. */
+            g_s3d_inflight = 0ULL;
+            return 1;
+        }
         __asm__ __volatile__("pause");
     }
     svga3d_fault("FIFO fence timeout");
@@ -543,10 +570,12 @@ static int svga3d_emit_destroy_gb_mob(uint32_t mobid) {
 }
 
 static int svga3d_emit_surface_dma(uint32_t gmr_id, uint32_t offset, uint32_t pitch,
-                                   uint32_t sid, uint32_t transfer, int w, int h) {
-    uint32_t words[18];
+                                   uint32_t sid, uint32_t transfer, int w, int h,
+                                   uint32_t row_bytes) {
+    uint32_t words[21];
     words[0]  = SVGA3D_CMD_SURFACE_DMA;
-    words[1]  = 64U; /* SVGAGuestImage(3) + SVGA3dSurfaceImageId(3) + transfer(1) + SVGA3dCopyBox(9) */
+    words[1]  = 76U; /* SVGAGuestImage(3) + SVGA3dSurfaceImageId(3) + transfer(1) +
+                      * SVGA3dCopyBox(9) + SVGA3dCmdSurfaceDMASuffix(3) */
     words[2]  = gmr_id;
     words[3]  = offset;
     words[4]  = pitch;
@@ -563,7 +592,17 @@ static int svga3d_emit_surface_dma(uint32_t gmr_id, uint32_t offset, uint32_t pi
     words[15] = 0U;          /* box.srcx */
     words[16] = 0U;          /* box.srcy */
     words[17] = 0U;          /* box.srcz */
-    return svga3d_submit(words, 18U);
+    /* SurfaceDMA suffix: above we already placed the staging offset in
+     * guest.ptr.offset (and left the copy box's srcx/srcy at 0), so
+     * maximumOffset is the last byte touched *relative to the guestPtr base*:
+     * (h-1) * pitch plus the byte width of the final box row (which is box.w
+     * bytes for a SVGA3D_BUFFER surface and box.w * 4 for 32bpp images).
+     * Flags stay 0 (no discard / unsynchronized). */
+    uint32_t max_offset = (uint32_t)(h - 1) * pitch + row_bytes;
+    words[18] = 12U;         /* suffixSize */
+    words[19] = max_offset;  /* maximumOffset (from guestPtr base) */
+    words[20] = 0U;          /* flags: discard=0, unsynchronized=0 */
+    return svga3d_submit(words, 21U);
 }
 
 static int svga3d_emit_surface_copy(uint32_t src_sid, uint32_t dst_sid,
@@ -699,7 +738,12 @@ static int svga3d_emit_set_shader(uint32_t type, uint32_t shid) {
 
 static int svga3d_emit_set_const(uint32_t reg, uint32_t type, const uint32_t values[4]) {
     uint32_t words[10];
-    words[0] = SVGA3D_CMD_SET_SHADER_CONST;
+    /* SVGA3dCmdSetGBShaderConstInline and SVGA3dCmdSetShaderConst share the
+     * exact same body layout; only the command id differs.  MOB-backed (GB)
+     * contexts only honour the inline GB variant. */
+    words[0] = (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS)
+                   ? SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE
+                   : SVGA3D_CMD_SET_SHADER_CONST;
     words[1] = 32U;
     words[2] = SVGA3D_CID;
     words[3] = reg;
@@ -800,8 +844,9 @@ static int svga3d_emit_update_st(uint32_t stid, int x, int y, int w, int h) {
 }
 
 /* Build and emit SVGA_3D_CMD_DRAW_PRIMITIVES for a screen-space triangle strip
- * reading four vertices (pos/color/t0/t1) from the shared vertex buffer. */
-static int svga3d_emit_draw_strip(uint32_t vb_sid) {
+ * reading four vertices (pos/color/t0/t1) from the shared vertex buffer,
+ * starting at byte offset vb_offset inside that SVGA3D_BUFFER surface. */
+static int svga3d_emit_draw_strip(uint32_t vb_sid, uint32_t vb_offset) {
     uint32_t words[48];
     words[0] = SVGA3D_CMD_DRAW_PRIMITIVES;
     words[1] = 184U; /* 12 + 4 * 36 + 1 * 28 */
@@ -814,7 +859,7 @@ static int svga3d_emit_draw_strip(uint32_t vb_sid) {
     words[7]  = SVGA3D_DECLUSAGE_POSITION;
     words[8]  = 0U; /* usageIndex */
     words[9]  = vb_sid;
-    words[10] = 0U;
+    words[10] = vb_offset;
     words[11] = SVGA3D_VERTEX_STRIDE;
     words[12] = 0U; /* rangeHint.first */
     words[13] = 0U; /* rangeHint.last (0,0 = no range hint) */
@@ -824,7 +869,7 @@ static int svga3d_emit_draw_strip(uint32_t vb_sid) {
     words[16] = SVGA3D_DECLUSAGE_COLOR;
     words[17] = 0U;
     words[18] = vb_sid;
-    words[19] = 16U;
+    words[19] = vb_offset + 16U;
     words[20] = SVGA3D_VERTEX_STRIDE;
     words[21] = 0U;
     words[22] = 0U;
@@ -834,7 +879,7 @@ static int svga3d_emit_draw_strip(uint32_t vb_sid) {
     words[25] = SVGA3D_DECLUSAGE_TEXCOORD;
     words[26] = 0U;
     words[27] = vb_sid;
-    words[28] = 32U;
+    words[28] = vb_offset + 32U;
     words[29] = SVGA3D_VERTEX_STRIDE;
     words[30] = 0U;
     words[31] = 0U;
@@ -844,7 +889,7 @@ static int svga3d_emit_draw_strip(uint32_t vb_sid) {
     words[34] = SVGA3D_DECLUSAGE_TEXCOORD;
     words[35] = 1U;
     words[36] = vb_sid;
-    words[37] = 40U;
+    words[37] = vb_offset + 40U;
     words[38] = SVGA3D_VERTEX_STRIDE;
     words[39] = 0U;
     words[40] = 0U;
@@ -1019,7 +1064,8 @@ static uint32_t svga3d_alloc_mobid(void) {
 
 static int svga3d_surface_alloc(int w, int h, uint32_t format, uint32_t flags,
                                 int is_back, int exported) {
-    if (w <= 0 || h <= 0 || w > SVGA3D_MAX_DIMENSION || h > SVGA3D_MAX_DIMENSION) return -1;
+    int max_w = (format == SVGA3D_BUFFER) ? SVGA3D_MAX_BUFFER_BYTES : SVGA3D_MAX_DIMENSION;
+    if (w <= 0 || h <= 0 || w > max_w || h > SVGA3D_MAX_DIMENSION) return -1;
     int slot = svga3d_alloc_slot();
     if (slot < 0) return -1;
 
@@ -1104,6 +1150,7 @@ static void svga3d_surface_free(int slot) {
     uint32_t sid = s->sid;
     int was_back = (g_s3d_back_handle == slot + 1) ? 1 : 0;
     memset(s, 0, sizeof(*s));
+    if (slot < 64) g_s3d_inflight &= ~((uint64_t)1ULL << slot);
     if (was_back) {
         g_s3d_back_handle = 0;
         g_s3d_back_sid = 0;
@@ -1285,14 +1332,31 @@ static int svga3d_stage_vb_reserve(size_t bytes, size_t* out_offset) {
     return 1;
 }
 
-static int svga3d_vb_upload(const uint32_t* data, size_t bytes) {
+/* Stage one quad's vertices and return the byte offset the draw must read
+ * them from inside the vertex buffer surface. */
+static int svga3d_vb_upload(const uint32_t* data, size_t bytes, uint32_t* out_offset) {
+    if (out_offset) *out_offset = 0U;
     if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS) {
         if (g_s3d_vb_slot < 0) return 0;
         svga3d_surface_t* vb = &g_s3d_surfaces[g_s3d_vb_slot];
         if (!vb->in_use || !pdv_dma_is_valid(&vb->buf)) return 0;
-        memcpy(vb->buf.virt, data, bytes);
+        /* The GB vertex buffer is a ring of SVGA3D_VB_SLOTS 192-byte slots
+         * inside one SVGA3D_BUFFER surface.  Wrapping the ring drains the
+         * FIFO first so no queued draw can observe a slot being reused. */
+        if (bytes > (size_t)vb->pitch) return 0;
+        if (g_s3d_vb_used + bytes > (size_t)vb->pitch) {
+            if (!svga3d_emit_fence_wait()) return 0;
+            g_s3d_vb_used = 0U;
+        }
+        size_t offset = g_s3d_vb_used;
+        memcpy((unsigned char*)vb->buf.virt + offset, data, bytes);
+        g_s3d_vb_used += (bytes + 15U) & ~(size_t)15U;
         g_kapi->dma_sync_for_device(&vb->buf);
-        return svga3d_emit_update_gb_image(vb->sid, 0, 0, (int)SVGA3D_VB_BYTES, 1);
+        if (!svga3d_emit_update_gb_image(vb->sid, (int)offset, 0, (int)bytes, 1)) {
+            return 0;
+        }
+        if (out_offset) *out_offset = (uint32_t)offset;
+        return 1;
     }
     size_t offset = 0U;
     if (!svga3d_stage_vb_reserve(bytes, &offset)) return 0;
@@ -1300,7 +1364,7 @@ static int svga3d_vb_upload(const uint32_t* data, size_t bytes) {
     g_kapi->dma_sync_for_device(&g_s3d_stage_dma);
     return svga3d_emit_surface_dma(g_s3d_gmr_id, (uint32_t)offset, SVGA3D_VB_PITCH,
                                    g_s3d_vb_sid, SVGA3D_WRITE_HOST_VRAM,
-                                   (int)SVGA3D_VB_BYTES, 1);
+                                   (int)SVGA3D_VB_BYTES, 1, SVGA3D_VB_BYTES);
 }
 
 /* Four-vertex triangle strip; each vertex is 12 DWORD = 48 bytes:
@@ -1370,13 +1434,15 @@ static int svga3d_bind_rt(uint32_t sid, int w, int h) {
     words[6] = (uint32_t)h;
     if (!svga3d_submit(words, 7U)) return 0;
 
-    /* Orthographic pixel-to-NDC transform with D3D9 half-pixel center offset:
-     *   ndc_x = (2*x - 1)/w - 1 = (2/w)*x - (w+1)/w
-     *   ndc_y = 1 - (2*y - 1)/h = (-2/h)*y + (h+1)/h */
+    /* Orthographic pixel-to-NDC transform for D3D9 rasterization rules: pixel
+     * centers sit at half-integer coordinates, so the integer vertex
+     * coordinates emitted by svga3d_build_vb() are pixel *edges*:
+     *   ndc_x = (2*x)/w - 1      ndc_y = 1 - (2*y)/h
+     * which maps the quad [x0,x1) x [y0,y1) onto exactly those pixels. */
     uint32_t c0[4] = { svga3d_f32_div(2U, (uint32_t)w), 0U, 0U,
-                       svga3d_f32_div((uint32_t)w + 1U, (uint32_t)w) | 0x80000000U };
+                       svga3d_f32_from_i32(-1) };
     uint32_t c1[4] = { 0U, svga3d_f32_div(2U, (uint32_t)h) | 0x80000000U, 0U,
-                       svga3d_f32_div((uint32_t)h + 1U, (uint32_t)h) };
+                       svga3d_f32_from_i32(1) };
     uint32_t c2[4] = { 0U, 0U, 0U, 0U };
     uint32_t c3[4] = { 0U, 0U, 0U, svga3d_f32_from_i32(1) };
     if (!svga3d_emit_set_const(0U, SVGA3D_SHADERTYPE_VS, c0)) return 0;
@@ -1388,6 +1454,34 @@ static int svga3d_bind_rt(uint32_t sid, int w, int h) {
     g_s3d_rt_w = w;
     g_s3d_rt_h = h;
     return 1;
+}
+
+/* ---- guest-write ordering against queued GPU work ------------------------- */
+
+/* Mark the surface owning `sid` as referenced by FIFO work that has not been
+ * fenced yet.  Guest writes into its MOB must drain the FIFO first. */
+static void svga3d_mark_inflight_sid(uint32_t sid) {
+    if (sid == 0U) return;
+    for (int i = 0; i < SVGA3D_MAX_SURFACES && i < 64; i++) {
+        if (g_s3d_surfaces[i].in_use && g_s3d_surfaces[i].sid == sid) {
+            g_s3d_inflight |= (uint64_t)1ULL << i;
+            return;
+        }
+    }
+}
+
+/* Called before the guest writes a surface's backing pages: a pending draw
+ * could still be reading them, so fence first when the slot is in flight. */
+static int svga3d_surface_drain_if_inflight(int slot) {
+    if (slot < 0 || slot >= SVGA3D_MAX_SURFACES || slot >= 64) return 1;
+    if ((g_s3d_inflight & ((uint64_t)1ULL << slot)) == 0ULL) return 1;
+    return svga3d_emit_fence_wait();
+}
+
+static void svga3d_surface_mark_inflight(int slot) {
+    if (slot >= 0 && slot < SVGA3D_MAX_SURFACES && slot < 64) {
+        g_s3d_inflight |= (uint64_t)1ULL << slot;
+    }
 }
 
 /* Generic screen-space quad draw into the currently bound render target. */
@@ -1403,7 +1497,8 @@ static void svga3d_draw_quad_ex(int x0, int y0, int x1, int y1, uint32_t ps_shid
 
     uint32_t vb[SVGA3D_VB_COUNT * 12];
     svga3d_build_vb(vb, x0, y0, x1, y1, color, u0, v0, u1, v1, m0, n0, m1, n1);
-    if (!svga3d_vb_upload(vb, SVGA3D_VB_BYTES)) return;
+    uint32_t vb_offset = 0U;
+    if (!svga3d_vb_upload(vb, SVGA3D_VB_BYTES, &vb_offset)) return;
 
     uint32_t ts[6];
     unsigned int nts = 0U;
@@ -1432,7 +1527,12 @@ static void svga3d_draw_quad_ex(int x0, int y0, int x1, int y1, uint32_t ps_shid
     rs[1] = blend ? 1U : 0U;
     if (!svga3d_emit_render_states(rs, 1U)) return;
 
-    (void)svga3d_emit_draw_strip(g_s3d_vb_sid);
+    /* The draw reads its textures and writes the bound render target; both
+     * must not be overwritten from the guest until a fence completes. */
+    svga3d_mark_inflight_sid(tex0);
+    svga3d_mark_inflight_sid(tex1);
+    svga3d_mark_inflight_sid(g_s3d_rt_sid);
+    (void)svga3d_emit_draw_strip(g_s3d_vb_sid, vb_offset);
 }
 
 /* --------------------------------------------------------------------------
@@ -1466,6 +1566,7 @@ static int svga3d_upload_rect_internal(int slot, int dx, int dy,
 
     if (s->is_gb) {
         if (!pdv_dma_is_valid(&s->buf)) return 0;
+        if (!svga3d_surface_drain_if_inflight(slot)) return 0;
         unsigned char* dst = (unsigned char*)s->buf.virt;
         for (int r = 0; r < h; r++) {
             unsigned char* drow = dst + (size_t)(unsigned int)(dy + r) * (size_t)s->pitch +
@@ -1475,7 +1576,9 @@ static int svga3d_upload_rect_internal(int slot, int dx, int dy,
             svga3d_copy_row(drow, srow, (uint32_t)w, force_opaque);
         }
         g_kapi->dma_sync_for_device(&s->buf);
-        return svga3d_emit_update_gb_image(s->sid, dx, dy, w, h);
+        if (!svga3d_emit_update_gb_image(s->sid, dx, dy, w, h)) return 0;
+        svga3d_surface_mark_inflight(slot);
+        return 1;
     }
 
     /* Legacy: stage the rect through the GMR2 pool, define a scratch surface
@@ -1501,7 +1604,7 @@ static int svga3d_upload_rect_internal(int slot, int dx, int dy,
         if (scratch_sid == 0U) return 0;
         if (!svga3d_emit_define_surface_legacy(scratch_sid, scratch_flags, s->format, w, rows)) return 0;
         if (!svga3d_emit_surface_dma(g_s3d_gmr_id, 0U, row_bytes, scratch_sid,
-                                     SVGA3D_WRITE_HOST_VRAM, w, rows)) return 0;
+                                     SVGA3D_WRITE_HOST_VRAM, w, rows, row_bytes)) return 0;
         if (!svga3d_emit_surface_copy(scratch_sid, s->sid, 0, 0, dx, dy + row, w, rows)) return 0;
         if (!svga3d_emit_destroy_surface_legacy(scratch_sid)) return 0;
         /* Bounded wait keeps the staging band reusable and the queue shallow. */
@@ -1526,6 +1629,11 @@ static int svga3d_readback_internal(int slot, void* dst, int dst_pitch) {
                    src + (size_t)(unsigned int)r * (size_t)s->pitch,
                    (size_t)s->pitch);
         }
+        /* READBACK_GB_IMAGE flushes the rendered content into the guest pages;
+         * pair it with an update of the same image so the device may reference
+         * the surface again (rendering or sampling) afterwards. */
+        if (!svga3d_emit_update_gb_image(s->sid, 0, 0, s->width, s->height)) return 0;
+        svga3d_surface_mark_inflight(slot);
         return 1;
     }
 
@@ -1543,7 +1651,7 @@ static int svga3d_readback_internal(int slot, void* dst, int dst_pitch) {
         if (!svga3d_emit_define_surface_legacy(scratch_sid, scratch_flags, s->format, s->width, rows)) return 0;
         if (!svga3d_emit_surface_copy(s->sid, scratch_sid, 0, row, 0, 0, s->width, rows)) return 0;
         if (!svga3d_emit_surface_dma(g_s3d_gmr_id, 0U, row_bytes, scratch_sid,
-                                     SVGA3D_READ_HOST_VRAM, s->width, rows)) return 0;
+                                     SVGA3D_READ_HOST_VRAM, s->width, rows, row_bytes)) return 0;
         if (!svga3d_emit_destroy_surface_legacy(scratch_sid)) return 0;
         if (!svga3d_emit_fence_wait()) return 0;
         g_kapi->dma_sync_for_cpu(&g_s3d_stage_dma);
@@ -1797,9 +1905,14 @@ static int svga3d_shader_mob_setup(int index, uint32_t shid, uint32_t type,
 
 static int svga3d_backend_init(void) {
     g_s3d_next_mobid = 1U;
-    /* Vertex buffer surface: SVGA3D_BUFFER (1D byte buffer, width = byte size). */
+    /* Vertex buffer surface: SVGA3D_BUFFER (1D byte buffer, width = byte size).
+     * GBObjects ring several quads through it, so the surface spans the whole
+     * ring; the legacy backend stages through its GMR band instead. */
+    int vb_bytes = (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS)
+                       ? (int)SVGA3D_VB_RING_BYTES
+                       : (int)SVGA3D_VB_BYTES;
     uint32_t vb_flags = SVGA3D_SURFACE_HINT_DYNAMIC | SVGA3D_SURFACE_HINT_VERTEXBUFFER;
-    g_s3d_vb_slot = svga3d_surface_alloc((int)SVGA3D_VB_BYTES, 1, SVGA3D_BUFFER,
+    g_s3d_vb_slot = svga3d_surface_alloc(vb_bytes, 1, SVGA3D_BUFFER,
                                          vb_flags, 0, 0);
     if (g_s3d_vb_slot < 0) return 0;
     g_s3d_vb_sid = g_s3d_surfaces[g_s3d_vb_slot].sid;
@@ -2108,6 +2221,7 @@ static void svga3d_release_resources(void) {
     g_s3d_rt_h = 0;
     g_s3d_frame_open = 0;
     g_s3d_vb_used = 0U;
+    g_s3d_inflight = 0ULL;
     g_s3d_st_bound = 0;
     g_s3d_st_sid = 0U;
 }
@@ -2378,7 +2492,7 @@ static int svga3d_frame_present(int wait_vblank) {
             g_s3d_st_bound = 1;
             g_s3d_st_sid = rt->sid;
         }
-        ok = svga3d_emit_update_st(0U, 0, 0, g_width, g_height);
+        ok = svga3d_emit_update_st(0U, 0, 0, rt->width, rt->height);
     } else if (g_screen_obj_active) {
         ok = svga3d_emit_blit_to_screen(rt->sid, rt->width, rt->height);
     } else {

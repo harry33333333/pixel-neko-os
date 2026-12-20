@@ -84,6 +84,10 @@ JS platform (`tests/browser/js/build_libs.sh`), then builds and runs:
 - `test_event_loop` — timers/interval/nesting/background clamps, microtasks,
   rAF/idle, async/sync fetch, XHR, AbortController, Headers/Request/Response,
   postMessage, visibilitychange (`test_event_loop.c`).
+- `test_string_dom` — rope/slice/atom string lifetimes (large slices at deep
+  offsets, slices as property keys/symbol descriptions/regexp patterns) and
+  DOM child-detach semantics for `textContent`/`innerHTML`/
+  `DocumentFragment.replaceChildren`/`Node.normalize` (`test_string_dom.c`).
 
 Run a single test with `bash tests/browser/js/run_all.sh test_dom`. Build
 outputs go to `tests/browser/js/.build/` (safe to delete). Host test link line

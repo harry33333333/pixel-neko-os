@@ -140,12 +140,42 @@ typedef struct {
     uint32_t ps_shid;
     uint32_t rt_sid;
     int minx, miny, maxx, maxy;
+    /* Screen-space quad bounds in 1/4-pixel fixed point (transform checks). */
+    int minx_q2, miny_q2, maxx_q2, maxy_q2;
+    uint32_t vb_off;
 } stub_draw_t;
 static stub_draw_t stub_draw_log[STUB_DRAW_LOG];
 static unsigned int stub_draw_count;
 static uint32_t stub_rt_log[STUB_RT_LOG];
 static unsigned int stub_rt_log_count;
 static uint32_t stub_tex_sid[2] = { SVGA3D_INVALID_ID, SVGA3D_INVALID_ID };
+
+/* Device-faithfulness counters: real VMware hardware rejects/ignores protocol
+ * forms the driver must not emit. */
+static unsigned int stub_unknown_3d_cmds;
+static unsigned int stub_bad_3d_sizes;
+static unsigned int stub_legacy_const_on_gb; /* SET_SHADER_CONST sent to GB ctxt */
+static unsigned int stub_scissor_cmds;
+static unsigned int stub_clip_plane_cmds;
+static int stub_scissor_x, stub_scissor_y, stub_scissor_w, stub_scissor_h;
+static unsigned int stub_scissor_cid;
+
+/* Vertex shader inputs: viewport and the c0..c3 VS constant registers. */
+static int stub_vp_x, stub_vp_y, stub_vp_w, stub_vp_h;
+static float stub_vs_const[4][4];
+static int stub_vs_const_defined;
+static uint32_t stub_cur_vb_off;
+
+/* Draws that reference vertex-buffer bytes the guest overwrote before a fence
+ * retired them (impossible on real hardware: the device reads the new data). */
+#define STUB_VB_PENDING 256
+static struct {
+    uint32_t sid;
+    uint32_t start;
+    uint32_t end;
+} stub_vb_pending[STUB_VB_PENDING];
+static unsigned int stub_vb_pending_count;
+static unsigned int stub_vb_clobbers;
 
 static char stub_logbuf[16384];
 
@@ -531,6 +561,44 @@ typedef struct {
     float uv1[2];
 } stub_vertex_t;
 
+/* Round a screen-space coordinate to the nearest 1/4 pixel (draw-log only;
+ * rasterization uses the exact float). */
+static int stub_coord_q2(float v) {
+    return (int)(v * 4.0f + (v < 0.0f ? -0.5f : 0.5f));
+}
+
+/* Round a screen-space coordinate to the nearest pixel. */
+static int stub_coord_int(float v) {
+    return (int)(v + (v < 0.0f ? -0.5f : 0.5f));
+}
+
+/* Emulate the bound vertex shader (vs_2_0 passthrough: dp4 oPos.{x,y,z,w},
+ * v0, c0..c3) followed by the D3D9 viewport transform.  Vertices arrive in
+ * pixel coordinates and are returned in screen coordinates; returns 0 when the
+ * projected primitives are degenerate (e.g. no VS constants were ever set,
+ * which makes every oPos = 0 on real hardware). */
+static int stub_vs_transform(stub_vertex_t* v) {
+    float clip[4][4];
+    int degenerate = 1;
+    for (int i = 0; i < 4; i++) {
+        for (int r = 0; r < 4; r++) {
+            clip[i][r] = v[i].pos_x * stub_vs_const[r][0] +
+                         v[i].pos_y * stub_vs_const[r][1] +
+                         stub_vs_const[r][3]; /* v0.z = 0, v0.w = 1 */
+        }
+        if (clip[i][3] > 1e-12f || clip[i][3] < -1e-12f) degenerate = 0;
+    }
+    if (degenerate) return 0;
+    for (int i = 0; i < 4; i++) {
+        float w = (clip[i][3] != 0.0f) ? clip[i][3] : 1.0f;
+        float ndc_x = clip[i][0] / w;
+        float ndc_y = clip[i][1] / w;
+        v[i].pos_x = (ndc_x + 1.0f) * 0.5f * (float)stub_vp_w + (float)stub_vp_x;
+        v[i].pos_y = (1.0f - ndc_y) * 0.5f * (float)stub_vp_h + (float)stub_vp_y;
+    }
+    return 1;
+}
+
 static void stub_raster_quad(const stub_vertex_t* v) {
     vgpu_surf_t* rt = stub_surf(stub_cur_rt_sid);
     if (!rt) return;
@@ -566,10 +634,15 @@ static void stub_raster_quad(const stub_vertex_t* v) {
         stub_draw_t* d = &stub_draw_log[stub_draw_count];
         d->ps_shid = stub_cur_ps_shid;
         d->rt_sid = stub_cur_rt_sid;
-        d->minx = (int)minx;
-        d->miny = (int)miny;
-        d->maxx = (int)maxx;
-        d->maxy = (int)maxy;
+        d->minx = stub_coord_int(minx);
+        d->miny = stub_coord_int(miny);
+        d->maxx = stub_coord_int(maxx);
+        d->maxy = stub_coord_int(maxy);
+        d->minx_q2 = stub_coord_q2(minx);
+        d->miny_q2 = stub_coord_q2(miny);
+        d->maxx_q2 = stub_coord_q2(maxx);
+        d->maxy_q2 = stub_coord_q2(maxy);
+        d->vb_off = stub_cur_vb_off;
     }
     stub_draw_count++;
 
@@ -679,6 +752,20 @@ static void stub_detect_shader_kind(uint32_t shid, uint32_t type, const uint32_t
     else stub_ps_kind[shid] = STUB_PS_SOLID;
 }
 
+/* Record a 4-float shader constant into the VS or PS register file. */
+static void stub_record_const(uint32_t reg, uint32_t type, const uint32_t* words) {
+    if (type == 1U) {
+        if (reg < 4U) {
+            for (int i = 0; i < 4; i++) stub_vs_const[reg][i] = stub_bits_to_float(words[i]);
+            stub_vs_const_defined = 1;
+        }
+    } else if (type == 2U) {
+        if (reg < 2U) {
+            for (int i = 0; i < 4; i++) stub_ps_const[reg][i] = stub_bits_to_float(words[i]);
+        }
+    }
+}
+
 static void stub_process_3d(const uint32_t* w, size_t total) {
     uint32_t id = w[0];
     stub_record(id);
@@ -722,6 +809,17 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         stub_last_update_h = bh;
         if (s && s->mobid) {
             if (s->format == SVGA3D_BUFFER) {
+                /* FIFO execution is asynchronous: if the guest rewrites bytes
+                 * a queued draw still reads from, the device observes the new
+                 * data (a real clobber).  The driver must ring or fence. */
+                uint32_t u_start = (uint32_t)x;
+                uint32_t u_end = (uint32_t)x + (uint32_t)(bw > 0 ? bw : 0);
+                for (unsigned int i = 0; i < stub_vb_pending_count && i < STUB_VB_PENDING; i++) {
+                    if (stub_vb_pending[i].sid != w[2]) continue;
+                    if (u_start < stub_vb_pending[i].end && stub_vb_pending[i].start < u_end) {
+                        stub_vb_clobbers++;
+                    }
+                }
                 /* 1-byte elements (e.g. vertex buffers): copy dword-aligned spans. */
                 uint8_t* dst = (uint8_t*)s->px;
                 for (int c = 0; c + 4 <= bw; c += 4) {
@@ -824,10 +922,20 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
     case SVGA3D_CMD_SURFACE_DMA: {
         uint32_t gmr = w[2], off = w[3], pitch = w[4], sid = w[5], transfer = w[8];
         vgpu_surf_t* s = stub_surf(sid);
-        /* SVGA3dCmdSurfaceDMA must include at least one trailing SVGA3dCopyBox. */
-        CHECK(total >= 18U);
-        if (!s || total < 18U) break;
+        /* SVGA3dCmdSurfaceDMA must be followed by one SVGA3dCopyBox and the
+         * SVGA3dCmdSurfaceDMASuffix (12 bytes, body 76 bytes, 21 words). */
+        CHECK(total == 21U);
+        if (!s || total < 21U) break;
         int bx = (int)w[9], by = (int)w[10], bw = (int)w[12], bh = (int)w[13];
+        /* The suffix's maximumOffset is relative to the guestPtr base and the
+         * staging offset already lives in guest.ptr.offset with srcx/srcy = 0:
+         * it must be (h-1)*pitch + last-row byte width, flags must be 0. */
+        {
+            uint32_t last_row = (s->format == SVGA3D_BUFFER) ? (uint32_t)bw
+                                                             : (uint32_t)bw * 4U;
+            uint32_t want_max = (uint32_t)(bh - 1) * pitch + last_row;
+            if (w[18] != 12U || w[19] != want_max || w[20] != 0U) stub_bad_3d_sizes++;
+        }
         if (transfer == SVGA3D_WRITE_HOST_VRAM) {
             stub_dma_writes++;
             if (s->format == SVGA3D_BUFFER) {
@@ -875,9 +983,22 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         break;
     }
     case SVGA3D_CMD_SET_SHADER_CONST: {
-        if (w[4] == 2U && w[3] < 2U) {
-            for (int i = 0; i < 4; i++) stub_ps_const[w[3]][i] = stub_bits_to_float(w[6 + i]);
+        /* Real hardware: a MOB-backed (GBObjects) context only honours
+         * SVGA_3D_CMD_SET_GB_SHADERCONSTS_INLINE; the legacy 1062 command is
+         * ignored, leaving every shader constant at zero. */
+        if ((stub_caps & SVGA_CAP_GBOBJECTS) != 0U) {
+            stub_legacy_const_on_gb++;
+            break;
         }
+        if (total != 10U) stub_bad_3d_sizes++;
+        stub_record_const(w[3], w[4], w + 6);
+        break;
+    }
+    case SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE: {
+        if ((stub_caps & SVGA_CAP_GBOBJECTS) == 0U) stub_unknown_3d_cmds++;
+        if (total != 10U) stub_bad_3d_sizes++;
+        if (w[2] != SVGA3D_CID) stub_bad_3d_sizes++;
+        stub_record_const(w[3], w[4], w + 6);
         break;
     }
     case SVGA3D_CMD_SETRENDERSTATE:
@@ -896,11 +1017,29 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         stub_rt_log_count++;
         break;
     case SVGA3D_CMD_SETVIEWPORT:
+        if (total != 7U) stub_bad_3d_sizes++;
+        stub_vp_x = (int)w[3];
+        stub_vp_y = (int)w[4];
+        stub_vp_w = (int)w[5];
+        stub_vp_h = (int)w[6];
         stub_rt_w = (int)w[5];
         stub_rt_h = (int)w[6];
         break;
     case SVGA3D_CMD_SETZRANGE:
-    case SVGA3D_CMD_SETSCISSORRECT:
+        if (total != 5U) stub_bad_3d_sizes++;
+        break;
+    case 1064U: /* SVGA_3D_CMD_SETSCISSORRECT */
+        stub_scissor_cmds++;
+        if (total != 7U) stub_bad_3d_sizes++;
+        stub_scissor_cid = w[2];
+        stub_scissor_x = (int)w[3];
+        stub_scissor_y = (int)w[4];
+        stub_scissor_w = (int)w[5];
+        stub_scissor_h = (int)w[6];
+        break;
+    case 1056U: /* SVGA_3D_CMD_SETCLIPPLANE: must never be emitted */
+        stub_clip_plane_cmds++;
+        if (total != 8U) stub_bad_3d_sizes++;
         break;
     case SVGA3D_CMD_CLEAR: {
         vgpu_surf_t* s = stub_surf(stub_cur_rt_sid);
@@ -920,6 +1059,7 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
     }
     case SVGA3D_CMD_DRAW_PRIMITIVES: {
         uint32_t nd = w[3], nr = w[4];
+        if (total != 48U) stub_bad_3d_sizes++;
         if (nd < 1U || nr < 1U || nd > 8U) break;
         const uint32_t* d0 = w + 5;
         uint32_t pos_sid = 0, pos_off = 0, pos_stride = 0;
@@ -976,7 +1116,18 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
                 }
             }
             (void)col_sid; (void)t0_sid;
-            stub_raster_quad(v);
+            stub_cur_vb_off = pos_off;
+            if (have_pos) {
+                /* Record the vertex-buffer bytes this queued draw reads. */
+                if (stub_vb_pending_count < STUB_VB_PENDING) {
+                    stub_vb_pending[stub_vb_pending_count].sid = pos_sid;
+                    stub_vb_pending[stub_vb_pending_count].start = pos_off;
+                    stub_vb_pending[stub_vb_pending_count].end =
+                        pos_off + (uint32_t)SVGA3D_VB_COUNT * pos_stride;
+                    stub_vb_pending_count++;
+                }
+                if (stub_vs_transform(v)) stub_raster_quad(v);
+            }
         }
         break;
     }
@@ -1000,7 +1151,7 @@ static void stub_process_3d(const uint32_t* w, size_t total) {
         stub_st_updates++;
         break;
     default:
-        /* Commands emitted by the STDU bring-up: DEFINE_GB_SCREENTARGET etc. */
+        stub_unknown_3d_cmds++;
         break;
     }
 }
@@ -1053,6 +1204,9 @@ static void stub_process(uint32_t* w, size_t total) {
             uint32_t cur = 0;
             memcpy(&cur, stub_fifo + SVGA_FIFO_FENCE * 4, 4);
             if ((int)(seq - cur) > 0) memcpy(stub_fifo + SVGA_FIFO_FENCE * 4, &seq, 4);
+            /* A completed fence retires every queued draw: their vertex reads
+             * can no longer observe later guest writes. */
+            stub_vb_pending_count = 0;
         }
         break;
     case 34: /* DEFINE_SCREEN */
@@ -1311,6 +1465,20 @@ static void stub_reset(const stub_cfg_t* cfg) {
     stub_cur_vs_shid = stub_cur_ps_shid = SVGA3D_INVALID_ID;
     stub_blend_enable = 0;
     stub_rt_w = stub_rt_h = 0;
+    stub_unknown_3d_cmds = 0;
+    stub_bad_3d_sizes = 0;
+    stub_legacy_const_on_gb = 0;
+    stub_scissor_cmds = 0;
+    stub_clip_plane_cmds = 0;
+    stub_scissor_x = stub_scissor_y = stub_scissor_w = stub_scissor_h = 0;
+    stub_scissor_cid = 0xFFFFFFFFU;
+    stub_vp_x = stub_vp_y = stub_vp_w = stub_vp_h = 0;
+    memset(stub_vs_const, 0, sizeof(stub_vs_const));
+    stub_vs_const_defined = 0;
+    stub_cur_vb_off = 0;
+    memset(stub_vb_pending, 0, sizeof(stub_vb_pending));
+    stub_vb_pending_count = 0;
+    stub_vb_clobbers = 0;
     stub_config_done = 0;
     stub_cur_reg = 0;
     stub_registered_drv = NULL;
@@ -1556,8 +1724,25 @@ static void test_legacy_backend(void) {
     CHECK(stub_cmd_counts[SVGA3D_CMD_SURFACE_DMA] >= 2U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SURFACE_COPY] >= 1U);
     CHECK(stub_cmd_counts[SVGA3D_CMD_SET_SHADER_CONST] > 0U);
+    /* The legacy (non-MOB) backend must keep using the 1062 command. */
+    CHECK(stub_cmd_counts[SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE] == 0U);
     CHECK(stub_dma_writes > 0U);
     CHECK(stub_dma_reads > 0U);
+    /* Protocol-form guards: exact body sizes, no clip-plane command, scissor
+     * via 1064, and no stale vertex-buffer reuse across queued draws. */
+    CHECK(stub_bad_3d_sizes == 0U);
+    CHECK(stub_unknown_3d_cmds == 0U);
+    CHECK(stub_clip_plane_cmds == 0U);
+    CHECK(stub_scissor_cmds > 0U);
+    CHECK(stub_vb_clobbers == 0U);
+    CHECK(stub_legacy_const_on_gb == 0U);
+    CHECK(stub_vs_const_defined == 1);
+    CHECK(stub_vs_const[0][0] != 0.0f);
+    /* Legacy vertex data is staged through the GMR band, so every draw reads
+     * its vertices from offset 0 of the vertex buffer surface. */
+    for (unsigned int i = 0; i < stub_draw_count && i < STUB_DRAW_LOG; i++) {
+        CHECK(stub_draw_log[i].vb_off == 0U);
+    }
 
     /* No 3D command may run before the self-test proves the pipeline. */
     CHECK(strstr(stub_registered_drv->get_status(), "SVGA3D Legacy active") != NULL);
@@ -1813,6 +1998,20 @@ static void test_gb_backend(void) {
     CHECK(stub_cmd_counts[SVGA3D_CMD_READBACK_GB_IMAGE] > 0U);
     /* No legacy host surface definitions in GBObjects mode. */
     CHECK(stub_cmd_counts[SVGA3D_CMD_SURFACE_DEFINE] == 0U);
+    /* GB contexts only honour the inline GB shader-constant command. */
+    CHECK(stub_cmd_counts[SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE] > 0U);
+    CHECK(stub_cmd_counts[SVGA3D_CMD_SET_SHADER_CONST] == 0U);
+    CHECK(stub_legacy_const_on_gb == 0U);
+    /* VS + PS constants were delivered and the VS transform actually ran. */
+    CHECK(stub_vs_const_defined == 1);
+    CHECK(stub_vs_const[0][0] != 0.0f && stub_vs_const[1][1] != 0.0f);
+    /* Every 3D command had its exact protocol body size and id. */
+    CHECK(stub_bad_3d_sizes == 0U);
+    CHECK(stub_unknown_3d_cmds == 0U);
+    CHECK(stub_clip_plane_cmds == 0U);
+    CHECK(stub_scissor_cmds > 0U);
+    CHECK(stub_vb_clobbers == 0U);
+    CHECK(stub_scissor_cid == 0U);
 
     /* Back RT is the first public surface and carries the ST flag. */
     pdv_gpu_surf_t back = ops->surf_create(96, 64, PDV_DWM_FMT_XRGB8888);
@@ -1852,10 +2051,36 @@ static void test_gb_backend(void) {
     /* Frame: begin -> solid + textured quads -> present via STDU. */
     CHECK(ops->frame_begin() == 1);
     CHECK(g_s3d_rt_sid == bs->sid);
-    ops->draw_quad_solid(4, 4, 16, 16, 0xFFAABBCCU);
+    /* bind_rt also reset the scissor rect to the full render target. */
+    CHECK(stub_scissor_x == 0 && stub_scissor_y == 0);
+    CHECK(stub_scissor_w == 96 && stub_scissor_h == 64);
+    ops->draw_quad_solid(4, 4, 12, 12, 0xFFAABBCCU); /* (4,4)-(16,16) */
+    /* The quad projects to exactly [4,16) x [4,16): integer vertices are pixel
+     * edges under D3D9 half-integer pixel centers. */
+    CHECK(stub_draw_log[stub_draw_count - 1U].minx_q2 == 4 * 4);
+    CHECK(stub_draw_log[stub_draw_count - 1U].miny_q2 == 4 * 4);
+    CHECK(stub_draw_log[stub_draw_count - 1U].maxx_q2 == 16 * 4);
+    CHECK(stub_draw_log[stub_draw_count - 1U].maxy_q2 == 16 * 4);
     vgpu_surf_t* rb = stub_surf(bs->sid);
     CHECK(rb != NULL);
     if (rb) CHECK((rb->px[8 * 96 + 8] & 0x00FFFFFFU) == 0x00AABBCCU);
+
+    /* Two consecutive quads must be staged at different vertex-buffer ring
+     * slots: the FIFO has not been fenced between them, so a single slot
+     * would make both draws read the second quad's vertices. */
+    unsigned int dl = stub_draw_count;
+    ops->draw_quad_solid(20, 20, 28, 28, 0xFF112233U);
+    ops->draw_quad_solid(40, 30, 48, 38, 0xFF445566U);
+    CHECK(stub_draw_count == dl + 2U);
+    if (stub_draw_count >= dl + 2U) {
+        CHECK(stub_draw_log[dl].vb_off != stub_draw_log[dl + 1U].vb_off);
+        CHECK((stub_draw_log[dl].vb_off % SVGA3D_VB_BYTES) == 0U);
+    }
+    CHECK(stub_vb_clobbers == 0U);
+    if (rb) {
+        CHECK((rb->px[24 * 96 + 24] & 0x00FFFFFFU) == 0x00112233U);
+        CHECK((rb->px[34 * 96 + 44] & 0x00FFFFFFU) == 0x00445566U);
+    }
 
     uint32_t green[16 * 16];
     for (int i = 0; i < 16 * 16; i++) green[i] = 0xFF00FF00U;
@@ -2471,6 +2696,130 @@ static void test_gb_win7_zero_hwversion_allow_2d(void) {
     CHECK(c1_reads == 5U);
 }
 
+/* --------------------------------------------------------------------------
+ * Tests: SVGA3D protocol ids, pixel-exact transform, vertex-buffer ring
+ * -------------------------------------------------------------------------- */
+static void test_svga3d_protocol_ids(void) {
+    /* Command ids per the public SVGA3D command set. */
+    CHECK(SVGA3D_CMD_SETZRANGE == 1048U);
+    CHECK(SVGA3D_CMD_SETRENDERSTATE == 1049U);
+    CHECK(SVGA3D_CMD_SETRENDERTARGET == 1050U);
+    CHECK(SVGA3D_CMD_SETTEXTURESTATE == 1051U);
+    CHECK(SVGA3D_CMD_SETVIEWPORT == 1055U);
+    CHECK(SVGA3D_CMD_CLEAR == 1057U);
+    CHECK(SVGA3D_CMD_SET_SHADER == 1061U);
+    CHECK(SVGA3D_CMD_SET_SHADER_CONST == 1062U);
+    CHECK(SVGA3D_CMD_DRAW_PRIMITIVES == 1063U);
+    /* SVGA_3D_CMD_SETCLIPPLANE (1056) is never emitted; the scissor rect has
+     * its own command id 1064. */
+    CHECK(SVGA3D_CMD_SETSCISSORRECT == 1064U);
+    CHECK(SVGA3D_CMD_DEFINE_GB_CONTEXT == 1107U);
+    CHECK(SVGA3D_CMD_BIND_GB_CONTEXT == 1109U);
+    CHECK(SVGA3D_CMD_DEFINE_GB_SHADER == 1112U);
+    CHECK(SVGA3D_CMD_BIND_GB_SHADER == 1114U);
+    CHECK(SVGA3D_CMD_READBACK_GB_IMAGE == 1103U);
+    /* GB contexts take shader constants through the inline GB command. */
+    CHECK(SVGA3D_CMD_SET_GB_SHADERCONSTS_INLINE == 1130U);
+    /* Vertex-buffer ring geometry: slots are 16-byte aligned and the whole
+     * ring fits in one SVGA3D_BUFFER surface the allocator accepts. */
+    CHECK(SVGA3D_VB_RING_BYTES <= (uint32_t)SVGA3D_MAX_BUFFER_BYTES);
+    CHECK((SVGA3D_VB_BYTES % 16U) == 0U);
+    CHECK(SVGA3D_VB_SLOTS >= 16);
+    CHECK(SVGA3D_VB_SLOTS * SVGA3D_VB_BYTES == SVGA3D_VB_RING_BYTES);
+    /* Render states, texture states, vertex decls and formats used by the
+     * pipeline must match the hardware enum values. */
+    CHECK(SVGA3D_RS_BLENDENABLE == 5U);
+    CHECK(SVGA3D_RS_CULLMODE == 35U);
+    CHECK(SVGA3D_RS_FRONTWINDING == 43U);
+    CHECK(SVGA3D_RS_COORDINATETYPE == 44U);
+    CHECK(SVGA3D_RS_COLORWRITEENABLE == 47U);
+    CHECK(SVGA3D_RS_SCISSORTESTENABLE == 55U);
+    CHECK(SVGA3D_TS_BIND_TEXTURE == 1U);
+    CHECK(SVGA3D_TS_ADDRESSU == 8U);
+    CHECK(SVGA3D_TS_MINFILTER == 12U);
+    CHECK(SVGA3D_DECLUSAGE_POSITION == 0U);
+    CHECK(SVGA3D_DECLUSAGE_TEXCOORD == 5U);
+    CHECK(SVGA3D_DECLUSAGE_COLOR == 10U);
+    CHECK(SVGA3D_DECLTYPE_FLOAT2 == 1U);
+    CHECK(SVGA3D_DECLTYPE_FLOAT4 == 3U);
+    CHECK(SVGA3D_RT_COLOR0 == 2U);
+    CHECK(SVGA3D_CLEAR_COLOR == 0x1U);
+    CHECK(SVGA3D_PRIMITIVE_TRIANGLESTRIP == 5U);
+    CHECK(SVGA3D_BUFFER == 37U);
+    CHECK(SVGA3D_A8R8G8B8 == 2U);
+}
+
+/* Both backends: the orthographic transform must map integer pixel-edge
+ * vertices onto exactly those pixels (D3D9 pixel centers at half-integers). */
+static void test_pixel_exact_transform(void) {
+    for (int backend = 0; backend < 2; backend++) {
+        stub_reset(backend == 0 ? &k_cfg_legacy_3d : &k_cfg_gb_3d);
+        CHECK(stub_probe() == 1);
+        const pdv_dwm_ops_t* ops = stub_dwm_ops();
+        CHECK(ops != NULL);
+        pdv_gpu_surf_t back = ops->surf_create(200, 120, PDV_DWM_FMT_XRGB8888);
+        CHECK(back != 0U);
+        CHECK(ops->frame_begin() == 1);
+        unsigned int dl = stub_draw_count;
+        ops->draw_quad_solid(7, 11, 16, 26, 0xFF102030U); /* (7,11)-(23,37) */
+        CHECK(stub_draw_count == dl + 1U);
+        if (stub_draw_count >= dl + 1U) {
+            const stub_draw_t* d = &stub_draw_log[dl];
+            CHECK(d->minx_q2 == 7 * 4);
+            CHECK(d->miny_q2 == 11 * 4);
+            CHECK(d->maxx_q2 == 23 * 4);
+            CHECK(d->maxy_q2 == 37 * 4);
+        }
+        /* Full-screen textured quad: the transform hits the exact RT edges. */
+        dl = stub_draw_count;
+        pdv_gpu_surf_t tex = ops->surf_create(16, 16, PDV_DWM_FMT_ARGB8888);
+        CHECK(tex != 0U);
+        ops->draw_quad_tex(tex, 0, 0, 16, 16, 0, 0, 200, 120, 0xFFFFFFFFU, 0U);
+        CHECK(stub_draw_count == dl + 1U);
+        if (stub_draw_count >= dl + 1U) {
+            const stub_draw_t* d = &stub_draw_log[dl];
+            CHECK(d->minx_q2 == 0 && d->miny_q2 == 0);
+            CHECK(d->maxx_q2 == 200 * 4 && d->maxy_q2 == 120 * 4);
+        }
+        CHECK(stub_vb_clobbers == 0U);
+        CHECK(stub_bad_3d_sizes == 0U);
+        CHECK(ops->frame_present(1) == 1);
+    }
+}
+
+/* GB: more draws in one frame than the vertex-buffer ring has slots must fence
+ * on wrap and never let a queued draw observe overwritten vertex data. */
+static void test_gb_vb_ring_wrap(void) {
+    stub_reset(&k_cfg_gb_3d);
+    CHECK(stub_probe() == 1);
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    pdv_gpu_surf_t back = ops->surf_create(64, 48, PDV_DWM_FMT_XRGB8888);
+    CHECK(back != 0U);
+    CHECK(ops->frame_begin() == 1);
+    unsigned int fences_before = stub_fence_cmds;
+    unsigned int draws_before = stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES];
+    int total = SVGA3D_VB_SLOTS + 8;
+    for (int i = 0; i < total; i++) {
+        int x = i % 48, y = (i * 3) % 40;
+        ops->draw_quad_solid(x, y, x + 8, y + 6, 0xFF000000U | (uint32_t)i);
+    }
+    CHECK(stub_cmd_counts[SVGA3D_CMD_DRAW_PRIMITIVES] == draws_before + (unsigned int)total);
+    CHECK(stub_vb_clobbers == 0U);
+    CHECK(stub_fence_cmds > fences_before); /* the ring wrapped and fenced */
+    CHECK(ops->has_faulted() == 0);
+    /* The newest quad is fully rendered with its own colour. */
+    vgpu_surf_t* rb = stub_surf(g_s3d_surfaces[back - 1U].sid);
+    CHECK(rb != NULL);
+    int last = total - 1;
+    if (rb) {
+        int lx = last % 48, ly = (last * 3) % 40;
+        uint32_t want = 0x00000000U | (uint32_t)last;
+        CHECK((rb->px[(size_t)(ly + 2) * 64 + (size_t)(lx + 2)] & 0x00FFFFFFU) == want);
+    }
+    CHECK(ops->frame_present(1) == 1);
+}
+
 int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
@@ -2489,6 +2838,9 @@ int main(void) {
     test_xrgb_alpha_forcing();
     test_blur_selftest_failure();
     test_handle_hygiene();
+    test_svga3d_protocol_ids();
+    test_pixel_exact_transform();
+    test_gb_vb_ring_wrap();
 
     if (g_failures) {
         printf("test_svga3d: %d failure(s), %d checks\n", g_failures, g_checks);

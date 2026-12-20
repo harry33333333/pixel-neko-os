@@ -734,10 +734,16 @@ static inline void *strv(JSString *p)
         return (void *)&p[1];
     case JS_STRING_KIND_SLICE:
         slice = (void *)&p[1];
+        /* A slice must always reference a live flat parent string.  If a
+         * corrupted/dangling slice ever reaches here, fall back to an empty
+         * buffer instead of computing parent + offset from a NULL pointer
+         * (which faults at a small, unmapped address). */
+        if (unlikely(slice->parent == NULL))
+            return (void *)"";
         return (char *)&slice->parent[1] + slice->start;
     case JS_STRING_KIND_INDIRECT:
         indirect = (void *)&p[1];
-        return *indirect;
+        return *indirect ? *indirect : (void *)"";
     }
     abort();
     return NULL;
@@ -2604,6 +2610,8 @@ static inline void js_free_string0(JSRuntime *rt, JSString *str);
 /* same as JS_FreeValueRT() but faster */
 static inline void js_free_string(JSRuntime *rt, JSString *str)
 {
+    if (unlikely(!str))
+        return;
     if (--JS_REF_COUNT(str) <= 0)
         js_free_string0(rt, str);
 }
@@ -2611,6 +2619,7 @@ static inline void js_free_string(JSRuntime *rt, JSString *str)
 static inline void js_free_string0(JSRuntime *rt, JSString *str)
 {
     JSStringSlice *slice;
+    void **indirect;
 
     if (str->atom_type) {
         JS_FreeAtomStruct(rt, str);
@@ -2621,10 +2630,15 @@ static inline void js_free_string0(JSRuntime *rt, JSString *str)
         switch (str->kind) {
         case JS_STRING_KIND_SLICE:
             slice = (void *)&str[1];
-            js_free_string(rt, slice->parent); // safe, recurses only 1 level
+            /* safe, recurses only 1 level; guard a corrupted slice with no
+             * parent so the reference count of NULL is never touched */
+            if (slice->parent)
+                js_free_string(rt, slice->parent);
             break;
         case JS_STRING_KIND_INDIRECT:
-            js_free_rt(rt, strv(str));
+            indirect = (void *)&str[1];
+            if (*indirect != NULL)
+                js_free_rt(rt, *indirect);
             break;
         }
         js_free_rt(rt, str);
@@ -3494,6 +3508,22 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
         }
     }
 
+    /* Atoms must own a flat JS_STRING_KIND_NORMAL payload: slices and
+     * indirect strings carry external storage (a parent string reference or
+     * an external byte buffer) whose ownership JS_FreeAtomStruct and the atom
+     * hash table do not track.  Flatten 'str' (which this function consumes)
+     * before it is adopted into rt->atom_array. */
+    if (str && str->kind != JS_STRING_KIND_NORMAL) {
+        JSString *flat;
+        flat = js_alloc_string_rt(rt, str->len, str->is_wide_char);
+        if (!flat)
+            goto fail;
+        memcpy(strv(flat), strv(str),
+               (size_t)(str->len << str->is_wide_char) + (size_t)1 - str->is_wide_char);
+        js_free_string(rt, str);
+        str = flat;
+    }
+
     if (rt->atom_free_index == 0) {
         /* allow new atom entries */
         uint32_t new_size, start;
@@ -3680,6 +3710,18 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     list_del(&p->link);
 #endif
+    /* release the external payload of slice/indirect strings (atoms are
+     * normally flattened to JS_STRING_KIND_NORMAL, this is a safety net so a
+     * non-flat atom can never leak or leave a dangling parent behind) */
+    if (p->kind == JS_STRING_KIND_SLICE) {
+        JSStringSlice *slice = (void *)&p[1];
+        if (slice->parent)
+            js_free_string(rt, slice->parent);
+    } else if (p->kind == JS_STRING_KIND_INDIRECT) {
+        void **indirect = (void *)&p[1];
+        if (*indirect)
+            js_free_rt(rt, *indirect);
+    }
     js_free_rt(rt, p);
     rt->atom_count--;
     assert(rt->atom_count >= 0);
@@ -4321,24 +4363,38 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
         return js_empty_string(ctx->rt);
     }
     if (len > (JS_STRING_SLICE_LEN_MAX >> p->is_wide_char)) {
-        if (p->kind == JS_STRING_KIND_SLICE) {
-            slice = (void *)&p[1];
-            p = slice->parent;
-            start += slice->start >> p->is_wide_char; // bytes -> chars
+        /* A slice keeps a reference to its parent's payload, so the parent
+         * must be a flat, non-atom JSString: slicing an INDIRECT string
+         * (RegExp bytecode) or an atom would compute strv() against the
+         * parent's struct/atoms storage instead of its data.  Flatten one
+         * level of nesting and fall through to the copying path when the
+         * parent is not a plain flat string. */
+        JSString *base = p;
+        int base_start = start;
+        if (base->kind == JS_STRING_KIND_SLICE) {
+            slice = (void *)&base[1];
+            if (slice->parent) {
+                base = slice->parent;
+                base_start = start + (int)(slice->start >> base->is_wide_char); // bytes -> chars
+            } else {
+                base = NULL; /* corrupted slice: copy from 'p' directly */
+            }
         }
-        // allocate as 16 bit wide string to avoid wastage;
-        // js_alloc_string allocates 1 byte extra for 8 bit strings;
-        q = js_alloc_string(ctx, sizeof(*slice)/2, /*is_wide_char*/true);
-        if (!q)
-            return JS_EXCEPTION;
-        q->is_wide_char = p->is_wide_char;
-        q->kind = JS_STRING_KIND_SLICE;
-        q->len = len;
-        slice = (void *)&q[1];
-        slice->parent = p;
-        slice->start = start << p->is_wide_char; // chars -> bytes
-        JS_REF_COUNT(p)++;
-        return JS_MKPTR(JS_TAG_STRING, q);
+        if (base && base->kind == JS_STRING_KIND_NORMAL && base->atom_type == 0) {
+            // allocate as 16 bit wide string to avoid wastage;
+            // js_alloc_string allocates 1 byte extra for 8 bit strings;
+            q = js_alloc_string(ctx, sizeof(*slice)/2, /*is_wide_char*/true);
+            if (!q)
+                return JS_EXCEPTION;
+            q->is_wide_char = base->is_wide_char;
+            q->kind = JS_STRING_KIND_SLICE;
+            q->len = len;
+            slice = (void *)&q[1];
+            slice->parent = base;
+            slice->start = (uint32_t)base_start << base->is_wide_char; // chars -> bytes
+            JS_REF_COUNT(base)++;
+            return JS_MKPTR(JS_TAG_STRING, q);
+        }
     }
     if (p->is_wide_char) {
         JSString *str;
@@ -4877,6 +4933,17 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
     if (JS_IsException(val))
         goto fail;
     str = JS_VALUE_GET_STRING(val);
+    if (unlikely(str->kind == JS_STRING_KIND_SLICE &&
+                 ((JSStringSlice *)&str[1])->parent == NULL)) {
+        /* Corrupted slice without a parent: never read str->len bytes from a
+         * zero base pointer.  Treat it as the empty string. */
+        JSValue empty = js_empty_string(ctx->rt);
+        JS_FreeValue(ctx, val);
+        val = empty;
+        if (JS_IsException(val))
+            goto fail;
+        str = JS_VALUE_GET_STRING(val);
+    }
     len = str->len;
     if (!str->is_wide_char) {
         const uint8_t *src = str8(str);
@@ -4980,6 +5047,15 @@ const uint16_t *JS_ToCStringLenUTF16(JSContext *ctx, size_t *plen,
     if (JS_IsException(v))
         goto fail;
     p = JS_VALUE_GET_STRING(v);
+    if (unlikely(p->kind == JS_STRING_KIND_SLICE &&
+                 ((JSStringSlice *)&p[1])->parent == NULL)) {
+        JSValue empty = js_empty_string(ctx->rt);
+        JS_FreeValue(ctx, v);
+        v = empty;
+        if (JS_IsException(v))
+            goto fail;
+        p = JS_VALUE_GET_STRING(v);
+    }
     if (!(p->is_wide_char && p->kind == JS_STRING_KIND_NORMAL)) {
         q = js_alloc_string(ctx, p->len, /*is_wide_char*/true);
         if (!q)
@@ -5466,7 +5542,10 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     if (p2->len == 0) {
         goto ret_op1;
     }
-    if (JS_REF_COUNT(p1) == 1 && p1->is_wide_char == p2->is_wide_char
+    /* In-place concatenation writes past p1->len inside p1's own block, which
+     * is only valid for flat strings (a slice's block holds the slice struct
+     * right after the header, not its bytes). */
+    if (JS_REF_COUNT(p1) == 1 && p1->kind == JS_STRING_KIND_NORMAL && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->is_wide_char) {

@@ -19,6 +19,12 @@
 #define FDLG_SB_W       14
 #define FDLG_SIDE_W     96
 #define FDLG_PATH_MAX   256
+/* The modal window is created from inside the parent's mouse-down handler, so
+ * its buttons stay inert until the spawning click has been released or this
+ * grace window (100 Hz ticks) elapsed. */
+#define FDLG_INPUT_GRACE_TICKS   15u
+/* Consecutive failed waits tolerated before giving up on a destroyed window. */
+#define FDLG_WAIT_ERROR_LIMIT    100
 
 #define FD_TR(st, zh_s, en_s) ((st)->zh ? (zh_s) : (en_s))
 
@@ -543,6 +549,21 @@ int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
     }
 
     fd_load_dir(st, start_dir);
+    if (!st->cur_dir[0]) {
+        /*
+         * The requested starting directory could not be listed (stale
+         * initial_path on a removed or read-only drive, ...).  Fall back to
+         * the system drive root (then the first mounted drive) so the modal
+         * window never opens with an empty, unusable path bar.
+         */
+        char root[8];
+        snprintf(root, sizeof(root), "%c:\\", st->sys_drive ? st->sys_drive : 'C');
+        fd_load_dir(st, root);
+        if (!st->cur_dir[0] && st->drive_count > 0) {
+            snprintf(root, sizeof(root), "%c:\\", fd_upper(st->drives[0].letter));
+            fd_load_dir(st, root);
+        }
+    }
 
     pxe_win_desc_t desc;
     memset(&desc, 0, sizeof(desc));
@@ -570,6 +591,21 @@ int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
         return -1;
     }
 
+    /*
+     * Drop any event already queued on the fresh window (the WM pushes an
+     * initial PXE_EV_REDRAW, and a replayed press from the click that opened
+     * the dialog must never reach the modal handler).  The dialog repaints
+     * unconditionally below, so the initial REDRAW carries no information.
+     */
+    for (int i = 0; i < 64; i++) {
+        pxe_event_t stale;
+        memset(&stale, 0, sizeof(stale));
+        if (pxe_win_poll_event(st->win_id, &stale) <= 0) break;
+    }
+
+    uint64_t open_tick = pxe_get_ticks();
+    int input_armed = 0;
+    int wait_errors = 0;
     int dirty = 1;
     while (!st->done) {
         if (dirty) {
@@ -578,7 +614,43 @@ int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
             dirty = 0;
         }
         pxe_event_t ev;
-        if (pxe_win_wait_event(st->win_id, &ev) != 0) break;
+        memset(&ev, 0, sizeof(ev));
+        int wait_rc = pxe_win_wait_event(st->win_id, &ev);
+        /*
+         * pxe_win_wait_event() returns >0 when an event was fetched, <0 on a
+         * wait/syscall error, and 0 only if a runtime ever reports "no event
+         * yet".  The modal loop must therefore treat only the explicit
+         * PXE_EV_CLOSE / ESC / button actions as "finished": the previous
+         * `!= 0 break` closed the dialog on the very first event (the initial
+         * REDRAW queued by the WM at creation), i.e. right after its first
+         * present - the "opens for one frame and disappears" bug.
+         */
+        if (wait_rc < 0) {
+            /*
+             * A failed wait (WM busy or a transient error from the blocking
+             * WIN_POLL_EV path) must not tear down the freshly created modal
+             * window right away either; retry for a while and only give up
+             * when the window is gone for good.
+             */
+            if (++wait_errors >= FDLG_WAIT_ERROR_LIMIT) break;
+            pxe_sleep_ms(10);
+            continue;
+        }
+        wait_errors = 0;
+        if (wait_rc == 0) continue;      /* no event yet: keep the dialog open */
+        if (ev.type == PXE_EV_NONE) continue;
+
+        if (!input_armed) {
+            uint64_t now = pxe_get_ticks();
+            int released = (ev.type == PXE_EV_MOUSE_UP) ||
+                           ((ev.type == PXE_EV_MOUSE_MOVE ||
+                             ev.type == PXE_EV_MOUSE_DOWN) &&
+                            (ev.buttons & PXE_BTN_LEFT) == 0);
+            if (released || (now >= open_tick &&
+                             (now - open_tick) >= FDLG_INPUT_GRACE_TICKS)) {
+                input_armed = 1;
+            }
+        }
 
         int W = surf.width;
         int H = surf.height;
@@ -600,7 +672,8 @@ int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
         if (ev.type == PXE_EV_CLOSE) {
             st->done = 1;
             st->confirmed = 0;
-        } else if (ev.type == PXE_EV_REDRAW || ev.type == PXE_EV_RESIZE) {
+        } else if (ev.type == PXE_EV_REDRAW || ev.type == PXE_EV_RESIZE ||
+                   ev.type == PXE_EV_ACTIVATE || ev.type == PXE_EV_STATE_CHANGE) {
             pxe_win_get_surface(st->win_id, &surf);
             dirty = 1;
         } else if (ev.type == PXE_EV_MOUSE_WHEEL && ev.arg0 != 0) {
@@ -648,7 +721,8 @@ int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
                     dirty = 1;
                 }
             }
-        } else if (ev.type == PXE_EV_MOUSE_DOWN && (ev.buttons & PXE_BTN_LEFT)) {
+        } else if (input_armed && ev.type == PXE_EV_MOUSE_DOWN &&
+                   (ev.buttons & PXE_BTN_LEFT)) {
             int mx = ev.x, my = ev.y;
             if (pxe_point_in_rect(mx, my, 8, 8, 56, 22)) {
                 fd_go_up(st);

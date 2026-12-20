@@ -28,7 +28,7 @@ JOBS="$JOBS" CC="$CC" bash "$HERE/build_libs.sh"
 if [ "$#" -gt 0 ]; then
   TESTS=("$@")
 else
-  TESTS=(test_smoke test_quickjs test_dom test_event_loop)
+  TESTS=(test_smoke test_quickjs test_dom test_event_loop test_string_dom)
 fi
 
 echo "== 3/4 compile tests =="
