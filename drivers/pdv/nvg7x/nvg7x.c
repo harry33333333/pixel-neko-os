@@ -945,6 +945,7 @@ static int nvidia_calc_vpll(uint32_t target_khz, uint32_t ref_khz,
 }
 
 #include "nv43_2d.inc"
+#include "nv43_3d.inc"
 
 static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
                                   const pdv_display_timing_t* in_timing) {
@@ -1327,6 +1328,7 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset active"
                          : "G7x CRTC/VPLL hardware modeset active";
     nv43_configure_mode(&new_surface);
+    nv43_3d_configure(&new_surface);
     return 1;
 }
 
@@ -1510,6 +1512,7 @@ static int nvidia_g7x_probe(void) {
     g_head = 0;
     g_primary_7300gt = 0;
     g_nv43 = (nv43_state_t){0};
+    g_nv43_3d = (nv43_3d_state_t){0};
     g_nv43_digital = 0;
     g_nv43_tv = 0;
     g_status = "NVIDIA PCIe device not found";
@@ -1787,6 +1790,7 @@ static int nvidia_g7x_probe(void) {
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready (BAR1)"
                                  : "G7x CRTC/VPLL hardware modeset ready (BAR1)";
             nv43_configure_mode(&surf);
+            nv43_3d_configure(&surf);
         } else {
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready"
                                  : "G7x CRTC/VPLL hardware modeset ready";
@@ -1827,6 +1831,7 @@ static int nvidia_g7x_set_cursor(int x, int y, int visible) {
 static const char* nvidia_g7x_get_name(void) { return g_name; }
 static const char* nvidia_g7x_get_status(void) { return g_status; }
 static unsigned int nvidia_g7x_get_vram_size(void) { return g_vram_size; }
+static const pdv_dwm_ops_t* nvidia_g7x_get_dwm_ops(void) { return nv43_3d_get_ops(); }
 
 static void nvidia_g7x_present_rect(int x, int y, int width, int height) {
     (void)x;
@@ -2002,6 +2007,7 @@ static pdv_display_driver_t g_nvg7x_drv = {
     .wait_vblank            = nvidia_g7x_wait_vblank_pub,
     .enable_vblank_irq      = nvidia_g7x_enable_vblank_irq,
     .flip_scanout           = nvidia_g7x_flip_scanout,
+    .get_dwm_ops            = nvidia_g7x_get_dwm_ops,
 };
 
 int pdv_driver_entry(const pdv_kernel_api_t* kapi) {

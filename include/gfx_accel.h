@@ -1,6 +1,8 @@
 #ifndef GFX_ACCEL_H
 #define GFX_ACCEL_H
 
+#include "../sdk/ddk/include/pdv/ddk.h"
+
 // ----------------------------------------------------------------------------
 // Unified 2D graphics backend HAL. Drivers remain in ring0.
 // ----------------------------------------------------------------------------
@@ -54,5 +56,12 @@ void         gfx_accel_sync(void);
 void         gfx_accel_sync_before_cpu_write(void);
 int          gfx_accel_has_hardware_cursor(void);
 int          gfx_accel_set_cursor(int x, int y, int visible);
+
+/* Phase 5: DDK GPU DWM HAL (returns NULL / 0 when the active driver has no
+ * DWM backend, or when running on the fallback LFB / compat backend). */
+const pdv_dwm_ops_t* gfx_accel_get_dwm_ops(void);
+uint32_t     gfx_accel_get_dwm_caps(void);
+int          gfx_accel_has_dwm_blur(void);
+int          gfx_accel_dwm_has_faulted(void);
 
 #endif

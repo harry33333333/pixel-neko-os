@@ -154,3 +154,20 @@ int gfx_accel_set_cursor(int x, int y, int visible) {
     (void)visible;
     return 0;
 }
+
+/* Phase 5: compat/fallback backend has no GPU DWM compositor. */
+const pdv_dwm_ops_t* gfx_accel_get_dwm_ops(void) {
+    return NULL;
+}
+
+uint32_t gfx_accel_get_dwm_caps(void) {
+    return 0U;
+}
+
+int gfx_accel_has_dwm_blur(void) {
+    return 0;
+}
+
+int gfx_accel_dwm_has_faulted(void) {
+    return 0;
+}

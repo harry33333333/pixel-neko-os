@@ -289,6 +289,42 @@ typedef struct {
     uint8_t  reserved[3];
 } pdv_display_timing_t;
 
+/*
+ * DDK DWM (Desktop Window Manager) GPU compositing interface (Phase 5,
+ * Neko Crystal plan 7.2).  Optional: display drivers without GPU DWM support
+ * simply leave pdv_display_driver_t.get_dwm_ops == NULL.
+ */
+#define PDV_GFX_CAP_DWM_COMPOSITE  (1U << 0)
+#define PDV_GFX_CAP_DWM_BLUR       (1U << 1)
+#define PDV_GFX_CAP_DWM_PAGEFLIP   (1U << 2)
+
+#define PDV_DWM_FMT_XRGB8888       0U
+#define PDV_DWM_FMT_ARGB8888       1U
+
+#define PDV_DWM_FLAG_ALPHA_BLEND   (1U << 0)
+#define PDV_DWM_FLAG_BILINEAR      (1U << 1)
+
+typedef uint32_t pdv_gpu_surf_t; /* 0 = invalid handle */
+
+typedef struct {
+    uint32_t       (*get_caps)(void);
+    pdv_gpu_surf_t (*surf_create)(int w, int h, uint32_t format);
+    void           (*surf_destroy)(pdv_gpu_surf_t surf);
+    int            (*surf_upload_rect)(pdv_gpu_surf_t surf, int dx, int dy,
+                                       const void* src_pixels, int src_pitch,
+                                       int w, int h);
+    int            (*frame_begin)(void);
+    void           (*draw_quad_solid)(int x, int y, int w, int h, uint32_t argb);
+    void           (*draw_quad_tex)(pdv_gpu_surf_t src, int sx, int sy, int sw, int sh,
+                                    int dx, int dy, int dw, int dh,
+                                    uint32_t tint_argb, uint32_t flags);
+    void           (*draw_crystal_glass)(int x, int y, int w, int h,
+                                         int corner_radius, uint32_t tint_argb,
+                                         uint8_t blur_radius, uint8_t highlight_alpha);
+    int            (*frame_present)(int wait_vblank);
+    int            (*has_faulted)(void);
+} pdv_dwm_ops_t;
+
 typedef struct {
     const char*  name;
     int          priority;
@@ -322,6 +358,8 @@ typedef struct {
     void         (*wait_vblank)(void);
     int          (*enable_vblank_irq)(void (*cb)(void));
     int          (*flip_scanout)(uint64_t fb_offset_bytes);
+    /* Optional GPU DWM compositor ops (tail-appended, NULL when absent) */
+    const pdv_dwm_ops_t* (*get_dwm_ops)(void);
 } pdv_display_driver_t;
 
 typedef struct {

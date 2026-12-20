@@ -1,5 +1,9 @@
 #include <pdv/ddk.h>
 
+/* Kernel string primitives (freestanding ring 0: no libc headers). */
+extern void* memcpy(void* dest, const void* src, size_t count);
+extern void* memset(void* dest, int value, size_t count);
+
 static const pdv_kernel_api_t* g_kapi;
 
 #define klog_info(fmt, ...) g_kapi->log_printf(fmt "\n", ##__VA_ARGS__)
@@ -198,8 +202,15 @@ static int g_refresh_hz = 60;
 static unsigned int g_fence_seq = 0;
 static unsigned int g_pending_updates = 0;
 static const char* g_name = "VMware SVGA II";
+static const char* g_base_name = "VMware SVGA II";
+static int g_is_fusion;
 static const char* g_status = "Not detected";
 static volatile unsigned int* g_fifo;
+
+/* SVGA3D backend hooks (implemented in svga3d.inc below). */
+static void svga3d_probe_reset(void);
+static void svga3d_before_mode_change(void);
+static void svga3d_after_mode_set(void);
 
 static pdv_display_mode_t g_svga_modes[SVGA_MAX_MODES];
 static int g_svga_mode_count;
@@ -556,6 +567,7 @@ static int vmware_svga_probe_hw(void) {
     g_stdu_active = 0;
     g_pci = 0;
     g_fifo = 0;
+    svga3d_probe_reset();
     g_capabilities2 = 0;
     g_gb_mem_bytes = 0;
     g_max_primary_mem = 0;
@@ -576,11 +588,15 @@ static int vmware_svga_probe_hw(void) {
 
     if (g_pci->device == VMWARE_SVGA_II_FUSION_ID) {
         g_name = "VMware SVGA II (Fusion)";
+        g_is_fusion = 1;
     } else if (g_pci->device == VMWARE_SVGA_ADAPTER_ID) {
         g_name = "VMware SVGA Adapter";
+        g_is_fusion = 0;
     } else {
         g_name = "VMware SVGA II";
+        g_is_fusion = 0;
     }
+    g_base_name = g_name;
 
     g_reg_mmio = 0;
     g_io_index = 0;
@@ -1316,7 +1332,13 @@ static int svga_set_mode_screen_object(int width, int height, int bpp,
     return 1;
 }
 
-static int vmware_svga_set_mode(int width, int height, int bpp) {
+/* --------------------------------------------------------------------------
+ * SVGA3D acceleration backend (device classification + pdv_dwm_ops_t).
+ * Included after the FIFO / OTable / MOB / STDU helpers it reuses.
+ * -------------------------------------------------------------------------- */
+#include "svga3d.inc"
+
+static int vmware_svga_set_mode_core(int width, int height, int bpp) {
     if (!g_probed && !vmware_svga_probe_hw()) return 0;
     if (!vmware_svga_supports_mode(width, height, bpp)) return 0;
     if (!g_reg_mmio && (!g_io_index || !g_io_data)) return 0;
@@ -1530,6 +1552,13 @@ static int vmware_svga_set_mode(int width, int height, int bpp) {
               width, height, bpp, hw_bpp, pitch, (unsigned long long)fb_phys,
               g_fifo_ready ? "ready" : "fallback");
     return 1;
+}
+
+static int vmware_svga_set_mode(int width, int height, int bpp) {
+    svga3d_before_mode_change();
+    int ok = vmware_svga_set_mode_core(width, height, bpp);
+    svga3d_after_mode_set();
+    return ok;
 }
 
 static int vmware_svga_probe_entry(void) {
@@ -1862,6 +1891,7 @@ static const pdv_display_driver_t g_vmwgfx_drv = {
     .wait_vblank            = 0,
     .enable_vblank_irq      = 0,
     .flip_scanout           = 0,
+    .get_dwm_ops            = vmware_svga_get_dwm_ops,
 };
 
 int pdv_driver_entry(const pdv_kernel_api_t* kapi) {

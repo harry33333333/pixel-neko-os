@@ -369,7 +369,8 @@ endef
 
 $(foreach drv,$(PDV_DRIVERS),$(eval $(call BUILD_PDV_DRIVER,$(drv))))
 
-$(PDV_OUT_DIR)/nvg7x.o: drivers/pdv/nvg7x/nv43_2d.inc include/ui_cursor_shape.h
+$(PDV_OUT_DIR)/nvg7x.o: drivers/pdv/nvg7x/nv43_2d.inc drivers/pdv/nvg7x/nv43_3d.inc include/ui_cursor_shape.h
+$(PDV_OUT_DIR)/vmwgfx.o: drivers/pdv/vmwgfx/svga3d.inc
 kernel/ui_compat.o: include/ui_cursor_shape.h
 
 LDFLAGS ?= -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -T link64.ld

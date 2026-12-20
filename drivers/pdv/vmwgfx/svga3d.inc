@@ -1,0 +1,1782 @@
+/*
+ * svga3d.inc -- VMware SVGA 3D acceleration backend for Pixel Neko OS.
+ *
+ * Clean-room implementation written solely from the public VMware SVGA3D
+ * hardware specification (device register / FIFO command / DX9 shader token
+ * definitions published by VMware under the MIT licence).  No code is taken
+ * from any copyleft source.
+ *
+ * This file is included by vmwgfx.c and shares its register accessors, FIFO
+ * ring emitter, OTable / MOB / STDU scanout infrastructure and logging.
+ *
+ * Ring 0 hard rule: no floating-point types or arithmetic anywhere in this
+ * translation unit (-mgeneral-regs-only).  Every IEEE-754 binary32 bit
+ * pattern that is fed to the GPU (vertex streams, clip-space transform
+ * constants, UVs, shader constants) is produced by pure integer bit
+ * manipulation below.
+ *
+ * Device classification (plan section 7.5):
+ *   - no SVGA_CAP_3D / FIFO not ready / 3D_HWVERSION < WS65_B1  -> "VMware SVGA II"
+ *   - caps + WS65_B1 + offscreen render/readback self-test PASS -> "VMware SVGA 3D"
+ *   - self-test failure or runtime FIFO/Fence timeout           -> "VMware SVGA II (3D Fallback)"
+ * The 2D / STDU framebuffer path is never touched by a 3D fault.
+ */
+
+#ifndef PIXEL_NEKO_SVGA3D_INC
+#define PIXEL_NEKO_SVGA3D_INC
+
+/* --------------------------------------------------------------------------
+ * SVGA3D protocol definitions (public MIT-licensed SVGA3D specification)
+ * -------------------------------------------------------------------------- */
+
+/* FIFO slots that carry the host 3D hardware version. */
+#define SVGA3D_FIFO_3D_HWVERSION          7U
+#define SVGA3D_FIFO_3D_HWVERSION_REVISED  17U
+/* SVGA_FIFO_CAP_3D_HWVERSION_REVISED shares its bit with SVGA_FIFO_CAP_GMR2. */
+#define SVGA3D_FIFO_CAP_HWVERSION_REVISED SVGA_FIFO_CAP_GMR2
+#define SVGA3D_HWVERSION_WS65_B1          0x00020000U
+
+/* FIFO command ids (3D command set). */
+#define SVGA3D_CMD_SURFACE_DEFINE         1040U
+#define SVGA3D_CMD_SURFACE_DESTROY        1041U
+#define SVGA3D_CMD_SURFACE_COPY           1042U
+#define SVGA3D_CMD_SURFACE_STRETCHBLT     1043U
+#define SVGA3D_CMD_SURFACE_DMA            1044U
+#define SVGA3D_CMD_CONTEXT_DEFINE         1045U
+#define SVGA3D_CMD_CONTEXT_DESTROY        1046U
+#define SVGA3D_CMD_SETRENDERSTATE         1049U
+#define SVGA3D_CMD_SETRENDERTARGET        1050U
+#define SVGA3D_CMD_SETTEXTURESTATE        1051U
+#define SVGA3D_CMD_SETVIEWPORT            1055U
+#define SVGA3D_CMD_CLEAR                  1057U
+#define SVGA3D_CMD_PRESENT                1058U
+#define SVGA3D_CMD_SHADER_DEFINE          1059U
+#define SVGA3D_CMD_SHADER_DESTROY         1060U
+#define SVGA3D_CMD_SET_SHADER             1061U
+#define SVGA3D_CMD_SET_SHADER_CONST       1062U
+#define SVGA3D_CMD_DRAW_PRIMITIVES        1063U
+#define SVGA3D_CMD_BLIT_SURFACE_TO_SCREEN 1069U
+#define SVGA3D_CMD_READBACK_GB_IMAGE      1103U
+#define SVGA3D_CMD_DEFINE_GB_CONTEXT      1107U
+#define SVGA3D_CMD_DESTROY_GB_CONTEXT     1108U
+#define SVGA3D_CMD_BIND_GB_CONTEXT        1109U
+#define SVGA3D_CMD_DEFINE_GB_SHADER       1112U
+#define SVGA3D_CMD_BIND_GB_SHADER         1114U
+
+/* Surface formats (SVGA3D_X8R8G8B8 / SVGA3D_R5G6B5 live in vmwgfx.c). */
+#define SVGA3D_A8R8G8B8 2U
+
+/* Surface flags. */
+#define SVGA3D_SURFACE_HINT_DYNAMIC      (1U << 2)
+#define SVGA3D_SURFACE_HINT_VERTEXBUFFER (1U << 4)
+#define SVGA3D_SURFACE_HINT_TEXTURE      (1U << 5)
+#define SVGA3D_SURFACE_HINT_RT_LOCKABLE  (1U << 14)
+
+/* Transfer direction for SVGA_3D_CMD_SURFACE_DMA. */
+#define SVGA3D_WRITE_HOST_VRAM 1U
+#define SVGA3D_READ_HOST_VRAM  2U
+
+/* Clear flags. */
+#define SVGA3D_CLEAR_COLOR 0x1U
+
+/* Render target types. */
+#define SVGA3D_RT_COLOR0 2U
+
+/* Render states used by the compositor pipeline. */
+#define SVGA3D_RS_ZENABLE            1U
+#define SVGA3D_RS_ZWRITEENABLE       2U
+#define SVGA3D_RS_ALPHATESTENABLE    3U
+#define SVGA3D_RS_DITHERENABLE       4U
+#define SVGA3D_RS_BLENDENABLE        5U
+#define SVGA3D_RS_FOGENABLE          6U
+#define SVGA3D_RS_STENCILENABLE      8U
+#define SVGA3D_RS_LIGHTINGENABLE     9U
+#define SVGA3D_RS_CLIPPLANEENABLE    27U
+#define SVGA3D_RS_FILLMODE           29U
+#define SVGA3D_RS_SHADEMODE          30U
+#define SVGA3D_RS_SRCBLEND           32U
+#define SVGA3D_RS_DSTBLEND           33U
+#define SVGA3D_RS_BLENDEQUATION      34U
+#define SVGA3D_RS_CULLMODE           35U
+#define SVGA3D_RS_COLORWRITEENABLE   47U
+#define SVGA3D_RS_SCISSORTESTENABLE  55U
+#define SVGA3D_RS_FRONTWINDING       43U
+#define SVGA3D_RS_COORDINATETYPE     44U
+
+#define SVGA3D_BLENDOP_ZERO         1U
+#define SVGA3D_BLENDOP_ONE          2U
+#define SVGA3D_BLENDOP_SRCALPHA     5U
+#define SVGA3D_BLENDOP_INVSRCALPHA  6U
+#define SVGA3D_BLENDEQ_ADD          1U
+#define SVGA3D_FACE_NONE            1U
+#define SVGA3D_FILLMODE_SOLID       3U
+#define SVGA3D_SHADEMODE_SMOOTH     2U
+#define SVGA3D_COORDINATE_LEFTHANDED 1U
+#define SVGA3D_FRONTWINDING_CW      1U
+
+/* Texture (sampler) stage states. */
+#define SVGA3D_TS_BIND_TEXTURE 1U
+#define SVGA3D_TS_ADDRESSU     8U
+#define SVGA3D_TS_ADDRESSV     9U
+#define SVGA3D_TS_MIPFILTER    10U
+#define SVGA3D_TS_MAGFILTER    11U
+#define SVGA3D_TS_MINFILTER    12U
+
+#define SVGA3D_TEX_ADDRESS_CLAMP    3U
+#define SVGA3D_TEX_FILTER_NONE      0U
+#define SVGA3D_TEX_FILTER_LINEAR    2U
+
+/* Shader types / constant register types. */
+#define SVGA3D_SHADERTYPE_VS         1U
+#define SVGA3D_SHADERTYPE_PS         2U
+#define SVGA3D_CONST_TYPE_FLOAT      0U
+
+/* Primitive types, vertex declaration types and usages. */
+#define SVGA3D_PRIMITIVE_TRIANGLESTRIP 5U
+#define SVGA3D_DECLUSAGE_POSITION      0U
+#define SVGA3D_DECLUSAGE_TEXCOORD      5U
+#define SVGA3D_DECLTYPE_FLOAT2         1U
+#define SVGA3D_DECLTYPE_FLOAT4         3U
+#define SVGA3D_DECLMETHOD_DEFAULT      0U
+
+/* --------------------------------------------------------------------------
+ * Hardware limits / guest state
+ * -------------------------------------------------------------------------- */
+#define SVGA3D_MAX_SURFACES   48
+#define SVGA3D_MAX_DIMENSION  4096
+/* Surface ids stay below 56: the GBObjects OTable page holds 64 entries of
+ * 64 bytes and sid 0 is reserved for the legacy/STDU framebuffer surface. */
+#define SVGA3D_SID_LIMIT      56U
+
+#define SVGA3D_BACKEND_NONE      0
+#define SVGA3D_BACKEND_LEGACY    1  /* GMR2 + SVGA_3D_CMD_* legacy surface set   */
+#define SVGA3D_BACKEND_GBOBJECTS 2  /* MOB + GBObjects objects + STDU present    */
+
+#define SVGA3D_FENCE_LOOPS   200000
+#define SVGA3D_STAGE_BYTES   (256U * 1024U)
+#define SVGA3D_STAGE_BAND    (128U * 1024U)  /* synchronous upload band region    */
+#define SVGA3D_STAGE_VB_BASE SVGA3D_STAGE_BAND
+#define SVGA3D_STAGE_VB_SIZE (SVGA3D_STAGE_BYTES - SVGA3D_STAGE_BAND)
+
+/* Vertex buffer surface: 32 x 1 A8R8G8B8 = 128 bytes, 4 vertices x 32 bytes. */
+#define SVGA3D_VB_WIDTH   32
+#define SVGA3D_VB_PITCH   128U
+#define SVGA3D_VB_BYTES   128U
+#define SVGA3D_VERTEX_STRIDE 32U
+
+/* Context and shader ids inside context 0. */
+#define SVGA3D_CID        0U
+#define SVGA3D_SHID_VS    1U
+#define SVGA3D_SHID_SOLID 2U
+#define SVGA3D_SHID_TEX   3U
+
+/* Shader bytecode: passthrough vertex shader (vs_2_0).
+ *   dcl_position v0 / dcl_texcoord0 v1
+ *   dp4 oPos.x, v0, c0 .. dp4 oPos.w, v0, c3   (orthographic clip transform)
+ *   mov oT0, v1
+ */
+static const uint32_t g_s3d_vs_passthrough[] = {
+    0xFFFE0200U,
+    0x0200001FU, 0x80000000U, 0x900F0000U,
+    0x0200001FU, 0x80000005U, 0x900F0001U,
+    0x03000009U, 0xC0010000U, 0x90E40000U, 0xA0E40000U,
+    0x03000009U, 0xC0020000U, 0x90E40000U, 0xA0E40001U,
+    0x03000009U, 0xC0040000U, 0x90E40000U, 0xA0E40002U,
+    0x03000009U, 0xC0080000U, 0x90E40000U, 0xA0E40003U,
+    0x02000001U, 0xE00F0000U, 0x90E40001U,
+    0x0000FFFFU
+};
+
+/* ps_solid: mov oC0, c0  (constant colour fill). */
+static const uint32_t g_s3d_ps_solid[] = {
+    0xFFFF0200U,
+    0x02000001U, 0x800F0800U, 0xA0E40000U,
+    0x0000FFFFU
+};
+
+/* ps_tex_tint: dcl_2d s0 / dcl t0 / texld r0, t0, s0 / mul r1, r0, c0 / mov oC0, r1. */
+static const uint32_t g_s3d_ps_tex_tint[] = {
+    0xFFFF0200U,
+    0x0200001FU, 0x90000000U, 0xA00F0800U,
+    0x0200001FU, 0x80000000U, 0xB00F0000U,
+    0x03000042U, 0x800F0000U, 0xB0E40000U, 0xA0E40800U,
+    0x03000005U, 0x800F0001U, 0x80E40000U, 0xA0E40000U,
+    0x02000001U, 0x800F0800U, 0x80E40001U,
+    0x0000FFFFU
+};
+
+/* Guest-side surface record. */
+typedef struct {
+    int in_use;
+    uint8_t is_gb;
+    uint32_t sid;
+    int width;
+    int height;
+    uint32_t format;
+    uint32_t pitch; /* guest scan pitch in bytes (always width * 4) */
+    uint32_t mobid;
+    pdv_dma_buffer_t buf; /* GB: guest backing pages (legacy: unused) */
+    pdv_dma_buffer_t pt;  /* GB: MOB page table pages (legacy: unused) */
+} svga3d_surface_t;
+
+/* Guest-side shader MOB record (GBObjects backend). */
+typedef struct {
+    pdv_dma_buffer_t code;
+    pdv_dma_buffer_t pt;
+    uint32_t mobid;
+} svga3d_shader_mob_t;
+
+/* ---- global 3D state ---- */
+static svga3d_surface_t g_s3d_surfaces[SVGA3D_MAX_SURFACES];
+static svga3d_shader_mob_t g_s3d_shader_mobs[3];
+static pdv_dma_buffer_t g_s3d_stage_dma;
+static pdv_dma_buffer_t g_s3d_ctx_mob;
+static pdv_dma_buffer_t g_s3d_ctx_pt;
+
+static int g_s3d_mode = SVGA3D_BACKEND_NONE;
+static int g_s3d_ops_published;
+static int g_s3d_backend_ready;
+static int g_s3d_ready;
+static int g_s3d_faulted;
+static int g_s3d_selftesting;
+static uint32_t g_s3d_caps;
+static uint32_t g_s3d_hwversion;
+static uint32_t g_s3d_next_mobid = 1;
+static uint32_t g_s3d_gmr_id;
+static int g_s3d_vb_slot = -1;
+static uint32_t g_s3d_vb_sid;
+static uint32_t g_s3d_vb_mobid;
+static int g_s3d_back_handle;
+static uint32_t g_s3d_back_sid;
+static uint32_t g_s3d_rt_sid;
+static int g_s3d_rt_w;
+static int g_s3d_rt_h;
+static int g_s3d_frame_open;
+static int g_s3d_st_bound;
+static uint32_t g_s3d_st_sid;
+static size_t g_s3d_vb_used;
+
+/* --------------------------------------------------------------------------
+ * Pure integer IEEE-754 binary32 construction (ring 0: no FP registers)
+ * -------------------------------------------------------------------------- */
+
+/* Pack sign + magnitude / 2^frac_bits into an IEEE-754 binary32 bit pattern. */
+static uint32_t svga3d_f32_pack(uint32_t sign, uint32_t mag, int frac_bits) {
+    if (mag == 0U) return 0U;
+    int msb = 31;
+    while (msb > 0 && ((mag >> msb) & 1U) == 0U) msb--;
+    int exp = msb - frac_bits + 127;
+    if (exp <= 0) return 0U;                        /* underflow -> +0.0 */
+    if (exp >= 255) return sign | 0x7F800000U;      /* saturate to inf    */
+    uint32_t mant;
+    if (msb > 23) {
+        int shift = msb - 23;
+        mant = mag >> shift;
+        if (((mag >> (shift - 1)) & 1U) != 0U) {
+            mant++;
+            if (mant >= 0x01000000U) {
+                mant >>= 1;
+                exp++;
+                if (exp >= 255) return sign | 0x7F800000U;
+            }
+        }
+    } else {
+        mant = mag << (23 - msb);
+    }
+    return sign | ((uint32_t)exp << 23) | (mant & 0x007FFFFFU);
+}
+
+/* IEEE-754 bits of (int32_t)v. */
+static uint32_t svga3d_f32_from_i32(int32_t v) {
+    if (v == 0) return 0U;
+    if (v < 0) {
+        uint32_t mag = (uint32_t)(-(v + 1)) + 1U;
+        return svga3d_f32_pack(0x80000000U, mag, 0);
+    }
+    return svga3d_f32_pack(0U, (uint32_t)v, 0);
+}
+
+/* IEEE-754 bits of a signed 16.16 fixed point value. */
+static uint32_t svga3d_f32_from_q16(int32_t q16) {
+    if (q16 == 0) return 0U;
+    if (q16 < 0) {
+        uint32_t mag = (uint32_t)(-(q16 + 1)) + 1U;
+        return svga3d_f32_pack(0x80000000U, mag, 16);
+    }
+    return svga3d_f32_pack(0U, (uint32_t)q16, 16);
+}
+
+/* IEEE-754 bits of (num / den), num >= 0, den > 0, 24-bit mantissa accuracy. */
+static uint32_t svga3d_f32_div(uint32_t num, uint32_t den) {
+    if (num == 0U || den == 0U) return 0U;
+    uint64_t m = ((uint64_t)num << 40) / (uint64_t)den;
+    if (m == 0ULL) return 0U;
+    int msb = 63;
+    while (msb > 0 && ((m >> msb) & 1ULL) == 0ULL) msb--;
+    int exp = msb - 40 + 127;
+    if (exp <= 0) return 0U;
+    if (exp >= 255) return 0x7F800000U;
+    uint32_t mant;
+    if (msb > 23) {
+        int shift = msb - 23;
+        mant = (uint32_t)(m >> shift);
+        if (((m >> (shift - 1)) & 1ULL) != 0ULL) {
+            mant++;
+            if (mant >= 0x01000000U) {
+                mant >>= 1;
+                exp++;
+                if (exp >= 255) return 0x7F800000U;
+            }
+        }
+    } else {
+        mant = (uint32_t)(m << (23 - msb));
+    }
+    return ((uint32_t)exp << 23) | (mant & 0x007FFFFFU);
+}
+
+/* IEEE-754 bits of (num / den) computed through a rounded 16.16 intermediate. */
+static uint32_t svga3d_f32_ratio_q16(uint32_t num, uint32_t den) {
+    if (den == 0U) return 0U;
+    uint64_t q = (((uint64_t)num << 16) + ((uint64_t)den >> 1)) / (uint64_t)den;
+    if (q > 0x7FFFFFFFULL) q = 0x7FFFFFFFULL;
+    return svga3d_f32_from_q16((int32_t)q);
+}
+
+/* IEEE-754 bits of an 8-bit normalized unsigned channel (c / 255). */
+static uint32_t svga3d_f32_from_u8_norm(uint8_t c) {
+    if (c == 255U) return 0x3F800000U; /* exactly 1.0f */
+    if (c == 0U) return 0U;
+    return svga3d_f32_div((uint32_t)c, 255U);
+}
+
+/* --------------------------------------------------------------------------
+ * Forward declarations
+ * -------------------------------------------------------------------------- */
+static void svga3d_fault(const char* reason);
+static int svga3d_emit_fence_wait(void);
+static int svga3d_emit_define_surface_legacy(uint32_t sid, uint32_t flags,
+                                             uint32_t format, int w, int h);
+static int svga3d_emit_destroy_surface_legacy(uint32_t sid);
+static int svga3d_emit_surface_dma(uint32_t gmr_id, uint32_t offset, uint32_t pitch,
+                                   uint32_t sid, uint32_t transfer);
+static int svga3d_emit_surface_copy(uint32_t src_sid, uint32_t dst_sid,
+                                    int x, int y, int w, int h);
+static int svga3d_emit_update_gb_image(uint32_t sid, int x, int y, int w, int h);
+static int svga3d_emit_readback_gb_image(uint32_t sid);
+static int svga3d_emit_bind_st(uint32_t stid, uint32_t sid);
+static int svga3d_emit_update_st(uint32_t stid, int x, int y, int w, int h);
+static int svga3d_bind_rt(uint32_t sid, int w, int h);
+static int svga3d_surface_alloc(int w, int h, uint32_t format, uint32_t flags, int is_back);
+static void svga3d_surface_free(int slot);
+static int svga3d_upload_rect_internal(int slot, int dx, int dy,
+                                        const void* src, int src_pitch, int w, int h);
+static int svga3d_readback_internal(int slot, void* dst, int dst_pitch);
+static void svga3d_draw_quad_internal(int x0, int y0, int x1, int y1,
+                                      uint32_t is_tex, uint32_t tex_sid,
+                                      uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1,
+                                      uint32_t tint_argb, uint32_t blend);
+
+static int svga3d_resource_ok(void) {
+    return g_s3d_backend_ready && g_fifo_ready && g_active && !g_s3d_faulted;
+}
+
+static int svga3d_usable(void) {
+    return g_s3d_ready && svga3d_resource_ok();
+}
+
+/* --------------------------------------------------------------------------
+ * Command emission helpers
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_submit(const uint32_t* words, unsigned int count) {
+    if (!g_fifo_ready || !g_active) return 0;
+    if (!svga_fifo_emit((const unsigned int*)words, count)) {
+        svga3d_fault("FIFO command submission failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int svga3d_fence_supported(void) {
+    return (svga_fifo_read(SVGA_FIFO_CAPABILITIES) & SVGA_FIFO_CAP_FENCE) != 0U;
+}
+
+/* Emit SVGA_CMD_FENCE and wait (bounded) for the device to reach it. */
+static int svga3d_emit_fence_wait(void) {
+    if (!g_fifo_ready || !g_active) return 0;
+    if (!svga3d_fence_supported()) {
+        /* No fence capability: fall back to the legacy SVGA_REG_SYNC drain. */
+        vmware_svga_sync_hard();
+        if (!g_fifo_ready) {
+            svga3d_fault("SVGA sync timeout");
+            return 0;
+        }
+        return 1;
+    }
+    unsigned int seq = ++g_fence_seq;
+    if (seq == 0U) seq = ++g_fence_seq;
+    uint32_t cmd[2];
+    cmd[0] = SVGA_CMD_FENCE;
+    cmd[1] = seq;
+    if (!svga_fifo_emit(cmd, 2U)) {
+        svga3d_fault("FIFO fence emit failed");
+        return 0;
+    }
+    for (int i = 0; i < SVGA3D_FENCE_LOOPS; i++) {
+        if ((int)(svga_fifo_read(SVGA_FIFO_FENCE) - seq) >= 0) return 1;
+        __asm__ __volatile__("pause");
+    }
+    svga3d_fault("FIFO fence timeout");
+    return 0;
+}
+
+static int svga3d_emit_define_surface_legacy(uint32_t sid, uint32_t flags,
+                                             uint32_t format, int w, int h) {
+    uint32_t words[14];
+    words[0] = SVGA3D_CMD_SURFACE_DEFINE;
+    words[1] = 48U; /* 9 header words (36 bytes) + one SVGA3dSize (12 bytes) */
+    words[2] = sid;
+    words[3] = flags;
+    words[4] = format;
+    words[5] = 1U; /* face[0].numMipLevels */
+    words[6] = 0U;
+    words[7] = 0U;
+    words[8] = 0U;
+    words[9] = 0U;
+    words[10] = 0U;
+    words[11] = (uint32_t)w;
+    words[12] = (uint32_t)h;
+    words[13] = 1U; /* depth */
+    return svga3d_submit(words, 14U);
+}
+
+static int svga3d_emit_destroy_surface_legacy(uint32_t sid) {
+    uint32_t words[3];
+    words[0] = SVGA3D_CMD_SURFACE_DESTROY;
+    words[1] = 4U;
+    words[2] = sid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_define_gb_surface(uint32_t sid, uint32_t flags,
+                                         uint32_t format, int w, int h) {
+    uint32_t words[11];
+    words[0] = SVGA_3D_CMD_DEFINE_GB_SURFACE;
+    words[1] = 36U;
+    words[2] = sid;
+    words[3] = flags;
+    words[4] = format;
+    words[5] = 1U; /* numMipLevels */
+    words[6] = 0U; /* multisampleCount */
+    words[7] = 0U; /* autogenFilter */
+    words[8] = (uint32_t)w;
+    words[9] = (uint32_t)h;
+    words[10] = 1U;
+    return svga3d_submit(words, 11U);
+}
+
+static int svga3d_emit_bind_gb_surface(uint32_t sid, uint32_t mobid) {
+    uint32_t words[4];
+    words[0] = SVGA_3D_CMD_BIND_GB_SURFACE;
+    words[1] = 8U;
+    words[2] = sid;
+    words[3] = mobid;
+    return svga3d_submit(words, 4U);
+}
+
+static int svga3d_emit_destroy_gb_surface(uint32_t sid) {
+    uint32_t words[3];
+    words[0] = SVGA_3D_CMD_DESTROY_GB_SURFACE;
+    words[1] = 4U;
+    words[2] = sid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_destroy_gb_mob(uint32_t mobid) {
+    uint32_t words[3];
+    words[0] = SVGA_3D_CMD_DESTROY_GB_MOB;
+    words[1] = 4U;
+    words[2] = mobid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_surface_dma(uint32_t gmr_id, uint32_t offset, uint32_t pitch,
+                                   uint32_t sid, uint32_t transfer) {
+    uint32_t words[9];
+    words[0] = SVGA3D_CMD_SURFACE_DMA;
+    words[1] = 28U; /* SVGAGuestImage(3) + SVGA3dSurfaceImageId(3) + transfer(1) */
+    words[2] = gmr_id;
+    words[3] = offset;
+    words[4] = pitch;
+    words[5] = sid;
+    words[6] = 0U; /* face */
+    words[7] = 0U; /* mipmap */
+    words[8] = transfer;
+    return svga3d_submit(words, 9U);
+}
+
+static int svga3d_emit_surface_copy(uint32_t src_sid, uint32_t dst_sid,
+                                    int x, int y, int w, int h) {
+    uint32_t words[17];
+    words[0] = SVGA3D_CMD_SURFACE_COPY;
+    words[1] = 60U; /* 6 image words (24 bytes) + one SVGA3dCopyBox (36 bytes) */
+    words[2] = src_sid;
+    words[3] = 0U;
+    words[4] = 0U;
+    words[5] = dst_sid;
+    words[6] = 0U;
+    words[7] = 0U;
+    words[8] = (uint32_t)x;
+    words[9] = (uint32_t)y;
+    words[10] = 0U; /* z */
+    words[11] = (uint32_t)w;
+    words[12] = (uint32_t)h;
+    words[13] = 1U; /* d */
+    words[14] = 0U; /* srcx */
+    words[15] = 0U; /* srcy */
+    words[16] = 0U; /* srcz */
+    return svga3d_submit(words, 17U);
+}
+
+static int svga3d_emit_update_gb_image(uint32_t sid, int x, int y, int w, int h) {
+    uint32_t words[11];
+    words[0] = SVGA_3D_CMD_UPDATE_GB_IMAGE;
+    words[1] = 36U;
+    words[2] = sid;
+    words[3] = 0U; /* face */
+    words[4] = 0U; /* mipmap */
+    words[5] = (uint32_t)x;
+    words[6] = (uint32_t)y;
+    words[7] = 0U; /* z */
+    words[8] = (uint32_t)w;
+    words[9] = (uint32_t)h;
+    words[10] = 1U; /* d */
+    return svga3d_submit(words, 11U);
+}
+
+static int svga3d_emit_readback_gb_image(uint32_t sid) {
+    uint32_t words[5];
+    words[0] = SVGA3D_CMD_READBACK_GB_IMAGE;
+    words[1] = 12U;
+    words[2] = sid;
+    words[3] = 0U;
+    words[4] = 0U;
+    return svga3d_submit(words, 5U);
+}
+
+static int svga3d_emit_define_gb_mob64(uint32_t mobid, uint32_t depth,
+                                       uint64_t root_ppn, size_t size_bytes) {
+    uint32_t words[7];
+    words[0] = SVGA_3D_CMD_DEFINE_GB_MOB64;
+    words[1] = 20U;
+    words[2] = mobid;
+    words[3] = depth;
+    words[4] = (uint32_t)(root_ppn & 0xFFFFFFFFULL);
+    words[5] = (uint32_t)(root_ppn >> 32);
+    words[6] = (uint32_t)size_bytes;
+    return svga3d_submit(words, 7U);
+}
+
+static int svga3d_emit_define_gb_context(uint32_t cid) {
+    uint32_t words[3];
+    words[0] = SVGA3D_CMD_DEFINE_GB_CONTEXT;
+    words[1] = 4U;
+    words[2] = cid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_bind_gb_context(uint32_t cid, uint32_t mobid, uint32_t valid) {
+    uint32_t words[5];
+    words[0] = SVGA3D_CMD_BIND_GB_CONTEXT;
+    words[1] = 12U;
+    words[2] = cid;
+    words[3] = mobid;
+    words[4] = valid;
+    return svga3d_submit(words, 5U);
+}
+
+static int svga3d_emit_context_define_legacy(uint32_t cid) {
+    uint32_t words[3];
+    words[0] = SVGA3D_CMD_CONTEXT_DEFINE;
+    words[1] = 4U;
+    words[2] = cid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_define_shader_legacy(uint32_t shid, uint32_t type,
+                                            const uint32_t* code, unsigned int ncode) {
+    if (ncode == 0U || ncode > 32U) return 0;
+    uint32_t words[40];
+    words[0] = SVGA3D_CMD_SHADER_DEFINE;
+    words[1] = 12U + ncode * 4U;
+    words[2] = SVGA3D_CID;
+    words[3] = shid;
+    words[4] = type;
+    for (unsigned int i = 0U; i < ncode; i++) words[5U + i] = code[i];
+    return svga3d_submit(words, 5U + ncode);
+}
+
+static int svga3d_emit_define_gb_shader(uint32_t shid, uint32_t type, uint32_t size_bytes) {
+    uint32_t words[5];
+    words[0] = SVGA3D_CMD_DEFINE_GB_SHADER;
+    words[1] = 12U;
+    words[2] = shid;
+    words[3] = type;
+    words[4] = size_bytes;
+    return svga3d_submit(words, 5U);
+}
+
+static int svga3d_emit_bind_gb_shader(uint32_t shid, uint32_t mobid, uint32_t offset) {
+    uint32_t words[5];
+    words[0] = SVGA3D_CMD_BIND_GB_SHADER;
+    words[1] = 12U;
+    words[2] = shid;
+    words[3] = mobid;
+    words[4] = offset;
+    return svga3d_submit(words, 5U);
+}
+
+static int svga3d_emit_set_shader(uint32_t type, uint32_t shid) {
+    uint32_t words[5];
+    words[0] = SVGA3D_CMD_SET_SHADER;
+    words[1] = 12U;
+    words[2] = SVGA3D_CID;
+    words[3] = type;
+    words[4] = shid;
+    return svga3d_submit(words, 5U);
+}
+
+static int svga3d_emit_set_const(uint32_t reg, uint32_t type, const uint32_t values[4]) {
+    uint32_t words[10];
+    words[0] = SVGA3D_CMD_SET_SHADER_CONST;
+    words[1] = 32U;
+    words[2] = SVGA3D_CID;
+    words[3] = reg;
+    words[4] = type;
+    words[5] = SVGA3D_CONST_TYPE_FLOAT;
+    words[6] = values[0];
+    words[7] = values[1];
+    words[8] = values[2];
+    words[9] = values[3];
+    return svga3d_submit(words, 10U);
+}
+
+static int svga3d_emit_render_states(const uint32_t* pairs, unsigned int npairs) {
+    if (npairs == 0U || npairs > 24U) return 0;
+    uint32_t words[64];
+    words[0] = SVGA3D_CMD_SETRENDERSTATE;
+    words[1] = 4U + npairs * 8U;
+    words[2] = SVGA3D_CID;
+    for (unsigned int i = 0U; i < npairs * 2U; i++) words[3U + i] = pairs[i];
+    return svga3d_submit(words, 3U + npairs * 2U);
+}
+
+static int svga3d_emit_texture_states(const uint32_t* triples, unsigned int ntriples) {
+    if (ntriples == 0U || ntriples > 16U) return 0;
+    uint32_t words[60];
+    words[0] = SVGA3D_CMD_SETTEXTURESTATE;
+    words[1] = 4U + ntriples * 12U;
+    words[2] = SVGA3D_CID;
+    for (unsigned int i = 0U; i < ntriples * 3U; i++) words[3U + i] = triples[i];
+    return svga3d_submit(words, 3U + ntriples * 3U);
+}
+
+static int svga3d_emit_clear(uint32_t color) {
+    uint32_t words[7];
+    words[0] = SVGA3D_CMD_CLEAR;
+    words[1] = 20U; /* cid, flag, color, depth, stencil */
+    words[2] = SVGA3D_CID;
+    words[3] = SVGA3D_CLEAR_COLOR;
+    words[4] = color;
+    words[5] = svga3d_f32_from_i32(1); /* depth (unused) */
+    words[6] = 0U;
+    return svga3d_submit(words, 7U);
+}
+
+static int svga3d_emit_present(uint32_t sid) {
+    uint32_t words[3];
+    words[0] = SVGA3D_CMD_PRESENT;
+    words[1] = 4U;
+    words[2] = sid;
+    return svga3d_submit(words, 3U);
+}
+
+static int svga3d_emit_blit_to_screen(uint32_t sid, int w, int h) {
+    uint32_t words[14];
+    words[0] = SVGA3D_CMD_BLIT_SURFACE_TO_SCREEN;
+    words[1] = 48U; /* image(3) + srcRect(4) + destScreenId(1) + destRect(4) */
+    words[2] = sid;
+    words[3] = 0U;
+    words[4] = 0U;
+    words[5] = 0U; /* srcRect.left */
+    words[6] = 0U; /* srcRect.top */
+    words[7] = (uint32_t)w;
+    words[8] = (uint32_t)h;
+    words[9] = 0U; /* destScreenId */
+    words[10] = 0U;
+    words[11] = 0U;
+    words[12] = (uint32_t)w;
+    words[13] = (uint32_t)h;
+    return svga3d_submit(words, 14U);
+}
+
+static int svga3d_emit_bind_st(uint32_t stid, uint32_t sid) {
+    uint32_t words[6];
+    words[0] = SVGA_3D_CMD_BIND_GB_SCREENTARGET;
+    words[1] = 16U;
+    words[2] = stid;
+    words[3] = sid;
+    words[4] = 0U; /* face */
+    words[5] = 0U; /* mipmap */
+    return svga3d_submit(words, 6U);
+}
+
+static int svga3d_emit_update_st(uint32_t stid, int x, int y, int w, int h) {
+    uint32_t words[7];
+    words[0] = SVGA_3D_CMD_UPDATE_GB_SCREENTARGET;
+    words[1] = 20U;
+    words[2] = stid;
+    words[3] = (uint32_t)x;
+    words[4] = (uint32_t)y;
+    words[5] = (uint32_t)w;
+    words[6] = (uint32_t)h;
+    return svga3d_submit(words, 7U);
+}
+
+/* Build and emit SVGA_3D_CMD_DRAW_PRIMITIVES for a screen-space triangle strip
+ * reading four vertices from the shared vertex buffer surface. */
+static int svga3d_emit_draw_strip(uint32_t vb_sid) {
+    uint32_t words[30];
+    words[0] = SVGA3D_CMD_DRAW_PRIMITIVES;
+    words[1] = 112U; /* 12 + 2 * 36 + 1 * 28 */
+    words[2] = SVGA3D_CID;
+    words[3] = 2U; /* numVertexDecls */
+    words[4] = 1U; /* numRanges */
+    /* decl 0: position -> v0 (FLOAT4), offset 0, stride 32 */
+    words[5] = SVGA3D_DECLTYPE_FLOAT4;
+    words[6] = SVGA3D_DECLMETHOD_DEFAULT;
+    words[7] = SVGA3D_DECLUSAGE_POSITION;
+    words[8] = 0U;
+    words[9] = vb_sid;
+    words[10] = 0U;
+    words[11] = SVGA3D_VERTEX_STRIDE;
+    words[12] = 0U; /* rangeHint.first */
+    words[13] = 3U; /* rangeHint.last */
+    /* decl 1: texcoord -> v1 (FLOAT2), offset 16, stride 32 */
+    words[14] = SVGA3D_DECLTYPE_FLOAT2;
+    words[15] = SVGA3D_DECLMETHOD_DEFAULT;
+    words[16] = SVGA3D_DECLUSAGE_TEXCOORD;
+    words[17] = 0U;
+    words[18] = vb_sid;
+    words[19] = 16U;
+    words[20] = SVGA3D_VERTEX_STRIDE;
+    words[21] = 0U;
+    words[22] = 3U;
+    /* range 0: triangle strip, 2 triangles, non-indexed */
+    words[23] = SVGA3D_PRIMITIVE_TRIANGLESTRIP;
+    words[24] = 2U;
+    words[25] = 0U;
+    words[26] = 0U;
+    words[27] = 0U;
+    words[28] = 0U;
+    words[29] = 0U;
+    return svga3d_submit(words, 30U);
+}
+
+/* --------------------------------------------------------------------------
+ * MOB helper (GBObjects backend)
+ * -------------------------------------------------------------------------- */
+
+/* Define a guest-backed MOB over the pages of `data` (page aligned DMA).  The
+ * optional page table pages are allocated into `pt_out` and must stay alive
+ * until the MOB is destroyed. */
+static int svga3d_mob_define(const pdv_dma_buffer_t* data, pdv_dma_buffer_t* pt_out,
+                             uint32_t mobid) {
+    if (!pdv_dma_is_valid(data)) return 0;
+    memset(pt_out, 0, sizeof(*pt_out));
+    unsigned int num_pages = (unsigned int)((data->size + 4095U) / 4096U);
+    if (num_pages == 0U) return 0;
+
+    unsigned int pt_pages = 0U;
+    unsigned int num_l1 = 0U;
+    unsigned int depth = SVGA3D_MOBFMT_PT64_0;
+    if (num_pages > 1U) {
+        if (num_pages <= 512U) {
+            pt_pages = 1U;
+            depth = SVGA3D_MOBFMT_PT64_1;
+        } else {
+            num_l1 = (num_pages + 511U) / 512U;
+            if (num_l1 > 512U) return 0;
+            pt_pages = num_l1 + 1U;
+            depth = SVGA3D_MOBFMT_PT64_2;
+        }
+    }
+
+    uint64_t base_ppn = (uint64_t)(data->phys >> 12);
+    uint64_t root_ppn = base_ppn;
+    if (pt_pages > 0U) {
+        if (g_kapi->dma_alloc((size_t)pt_pages * 4096U, PDV_DMA_BIT_MASK(64),
+                              PDV_PAGE_SIZE, pt_out) != 0 ||
+            !pdv_dma_is_valid(pt_out)) {
+            return 0;
+        }
+        svga_zero_dma(pt_out, (size_t)pt_pages * 4096U);
+        volatile uint64_t* entries = (volatile uint64_t*)pt_out->virt;
+        for (unsigned int p = 0U; p < num_pages; p++) {
+            entries[p] = base_ppn + (uint64_t)p;
+        }
+        uint64_t pt_ppn_base = (uint64_t)(pt_out->phys >> 12);
+        if (depth == SVGA3D_MOBFMT_PT64_1) {
+            root_ppn = pt_ppn_base;
+        } else {
+            size_t l0_off = (size_t)num_l1 * 512U;
+            for (unsigned int k = 0U; k < num_l1; k++) {
+                entries[l0_off + k] = pt_ppn_base + (uint64_t)k;
+            }
+            root_ppn = pt_ppn_base + (uint64_t)num_l1;
+        }
+        g_kapi->dma_sync_for_device(pt_out);
+    }
+
+    if (!svga3d_emit_define_gb_mob64(mobid, depth, root_ppn, (size_t)num_pages * 4096U)) {
+        if (pdv_dma_is_valid(pt_out)) {
+            g_kapi->dma_free(pt_out);
+            memset(pt_out, 0, sizeof(*pt_out));
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Legacy GMR2 transport (staging pool mapped as one GMR)
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_gmr_setup(void) {
+    g_s3d_gmr_id = g_screen_obj_active ? 1U : 0U;
+    if (g_gmr_max_ids > 0U && g_s3d_gmr_id >= g_gmr_max_ids) return 0;
+    unsigned int num_pages = SVGA3D_STAGE_BYTES / 4096U;
+    if (g_gmrs_max_pages > 0U && num_pages > g_gmrs_max_pages) return 0;
+
+    memset(&g_s3d_stage_dma, 0, sizeof(g_s3d_stage_dma));
+    if (g_kapi->dma_alloc(SVGA3D_STAGE_BYTES, PDV_DMA_BIT_MASK(64),
+                          PDV_PAGE_SIZE, &g_s3d_stage_dma) != 0 ||
+        !pdv_dma_is_valid(&g_s3d_stage_dma)) {
+        return 0;
+    }
+    svga_zero_dma(&g_s3d_stage_dma, SVGA3D_STAGE_BYTES);
+
+    uint32_t def[3];
+    def[0] = SVGA_CMD_DEFINE_GMR2;
+    def[1] = g_s3d_gmr_id;
+    def[2] = num_pages;
+    if (!svga3d_submit(def, 3U)) return 0;
+
+    uint64_t base_ppn = (uint64_t)(g_s3d_stage_dma.phys >> 12);
+    int use_ppn64 = ((base_ppn + (uint64_t)num_pages - 1ULL) > 0xFFFFFFFFULL);
+    uint32_t remap[160];
+    for (unsigned int off = 0U; off < num_pages;) {
+        unsigned int chunk = num_pages - off;
+        if (chunk > 64U) chunk = 64U;
+        remap[0] = SVGA_CMD_REMAP_GMR2;
+        remap[1] = g_s3d_gmr_id;
+        remap[2] = use_ppn64 ? SVGA_REMAP_GMR2_PPN64 : SVGA_REMAP_GMR2_PPN32;
+        remap[3] = off;
+        remap[4] = chunk;
+        unsigned int w = 5U;
+        for (unsigned int p = 0U; p < chunk; p++) {
+            uint64_t ppn = base_ppn + (uint64_t)off + (uint64_t)p;
+            if (use_ppn64) {
+                remap[w++] = (uint32_t)(ppn & 0xFFFFFFFFULL);
+                remap[w++] = (uint32_t)(ppn >> 32);
+            } else {
+                remap[w++] = (uint32_t)ppn;
+            }
+        }
+        if (!svga3d_submit(remap, w)) return 0;
+        off += chunk;
+    }
+    g_kapi->dma_sync_for_device(&g_s3d_stage_dma);
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Surface allocation / release
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_alloc_slot(void) {
+    for (int i = 0; i < SVGA3D_MAX_SURFACES; i++) {
+        if (!g_s3d_surfaces[i].in_use) return i;
+    }
+    return -1;
+}
+
+/* Lowest surface id that is not used by a live surface. */
+static uint32_t svga3d_alloc_sid(void) {
+    for (uint32_t sid = 1U; sid < SVGA3D_SID_LIMIT; sid++) {
+        int used = 0;
+        for (int i = 0; i < SVGA3D_MAX_SURFACES; i++) {
+            if (g_s3d_surfaces[i].in_use && g_s3d_surfaces[i].sid == sid) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) return sid;
+    }
+    return 0U;
+}
+
+static int svga3d_surface_alloc(int w, int h, uint32_t format, uint32_t flags, int is_back) {
+    if (w <= 0 || h <= 0 || w > SVGA3D_MAX_DIMENSION || h > SVGA3D_MAX_DIMENSION) return -1;
+    int slot = svga3d_alloc_slot();
+    if (slot < 0) return -1;
+
+    svga3d_surface_t* s = &g_s3d_surfaces[slot];
+    memset(s, 0, sizeof(*s));
+    s->in_use = 1;
+    s->sid = svga3d_alloc_sid();
+    if (s->sid == 0U) {
+        memset(s, 0, sizeof(*s));
+        return -1;
+    }
+    s->width = w;
+    s->height = h;
+    s->format = format;
+    s->pitch = (uint32_t)w * 4U;
+
+    if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS) {
+        s->is_gb = 1;
+        size_t bytes = (size_t)s->pitch * (size_t)(unsigned int)h;
+        size_t alloc_bytes = (bytes + 4095U) & ~(size_t)4095U;
+        if (g_otable_dma.size == 0U) { /* GBObjects requires the OTable pages */
+            s->in_use = 0;
+            return -1;
+        }
+        if (g_kapi->dma_alloc(alloc_bytes, PDV_DMA_BIT_MASK(64), PDV_PAGE_SIZE, &s->buf) != 0 ||
+            !pdv_dma_is_valid(&s->buf)) {
+            memset(s, 0, sizeof(*s));
+            return -1;
+        }
+        svga_zero_dma(&s->buf, alloc_bytes);
+        s->mobid = g_s3d_next_mobid++;
+        if (!svga3d_mob_define(&s->buf, &s->pt, s->mobid)) {
+            if (pdv_dma_is_valid(&s->buf)) g_kapi->dma_free(&s->buf);
+            memset(s, 0, sizeof(*s));
+            return -1;
+        }
+        if (!svga3d_emit_define_gb_surface(s->sid, flags, format, w, h) ||
+            !svga3d_emit_bind_gb_surface(s->sid, s->mobid)) {
+            memset(s, 0, sizeof(*s));
+            return -1;
+        }
+    } else {
+        if (!svga3d_emit_define_surface_legacy(s->sid, flags, format, w, h)) {
+            memset(s, 0, sizeof(*s));
+            return -1;
+        }
+    }
+
+    if (is_back) {
+        g_s3d_back_handle = slot + 1;
+        g_s3d_back_sid = s->sid;
+    }
+    return slot;
+}
+
+static void svga3d_surface_free(int slot) {
+    if (slot < 0 || slot >= SVGA3D_MAX_SURFACES) return;
+    svga3d_surface_t* s = &g_s3d_surfaces[slot];
+    if (!s->in_use) return;
+
+    int emit_ok = svga3d_resource_ok();
+    if (emit_ok) {
+        if (s->is_gb) {
+            /* Wait for prior work before freeing guest pages the GPU may read. */
+            (void)svga3d_emit_fence_wait();
+            if (g_s3d_faulted) emit_ok = 0;
+        }
+        if (emit_ok) {
+            if (s->is_gb) {
+                (void)svga3d_emit_destroy_gb_surface(s->sid);
+                (void)svga3d_emit_destroy_gb_mob(s->mobid);
+            } else {
+                (void)svga3d_emit_destroy_surface_legacy(s->sid);
+            }
+        }
+    }
+    if (s->is_gb) {
+        if (pdv_dma_is_valid(&s->pt)) g_kapi->dma_free(&s->pt);
+        if (pdv_dma_is_valid(&s->buf)) g_kapi->dma_free(&s->buf);
+    }
+    uint32_t sid = s->sid;
+    memset(s, 0, sizeof(*s));
+    if (g_s3d_back_handle == slot + 1) {
+        g_s3d_back_handle = 0;
+        g_s3d_back_sid = 0;
+    }
+    if (g_s3d_rt_sid == sid) {
+        g_s3d_rt_sid = 0;
+        g_s3d_rt_w = 0;
+        g_s3d_rt_h = 0;
+    }
+    if (g_s3d_st_bound && g_s3d_st_sid == sid) {
+        /* The scanned-out surface is gone: put ST0 back on the framebuffer. */
+        if (g_stdu_active && g_fifo_ready && g_active && !g_s3d_faulted) {
+            (void)svga3d_emit_bind_st(0U, 0U);
+            (void)svga3d_emit_update_st(0U, 0, 0, g_width, g_height);
+        }
+        g_s3d_st_bound = 0;
+        g_s3d_st_sid = 0;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Vertex buffer upload + quad drawing
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_stage_vb_reserve(size_t bytes, size_t* out_offset) {
+    if (!pdv_dma_is_valid(&g_s3d_stage_dma) || bytes > SVGA3D_STAGE_VB_SIZE) return 0;
+    if (g_s3d_vb_used + bytes > SVGA3D_STAGE_VB_SIZE) {
+        if (!svga3d_emit_fence_wait()) return 0;
+        g_s3d_vb_used = 0U;
+    }
+    *out_offset = SVGA3D_STAGE_VB_BASE + g_s3d_vb_used;
+    g_s3d_vb_used += (bytes + 15U) & ~(size_t)15U;
+    return 1;
+}
+
+static int svga3d_vb_upload(const uint32_t* data, size_t bytes) {
+    if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS) {
+        if (g_s3d_vb_slot < 0) return 0;
+        svga3d_surface_t* vb = &g_s3d_surfaces[g_s3d_vb_slot];
+        if (!vb->in_use || !pdv_dma_is_valid(&vb->buf)) return 0;
+        memcpy(vb->buf.virt, data, bytes);
+        g_kapi->dma_sync_for_device(&vb->buf);
+        return svga3d_emit_update_gb_image(vb->sid, 0, 0, SVGA3D_VB_WIDTH, 1);
+    }
+    size_t offset = 0U;
+    if (!svga3d_stage_vb_reserve(bytes, &offset)) return 0;
+    memcpy((unsigned char*)g_s3d_stage_dma.virt + offset, data, bytes);
+    g_kapi->dma_sync_for_device(&g_s3d_stage_dma);
+    return svga3d_emit_surface_dma(g_s3d_gmr_id, (uint32_t)offset, SVGA3D_VB_PITCH,
+                                   g_s3d_vb_sid, SVGA3D_WRITE_HOST_VRAM);
+}
+
+static void svga3d_build_vb(uint32_t* vb, int x0, int y0, int x1, int y1,
+                            uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1) {
+    const int px[4] = { x0, x1, x0, x1 };
+    const int py[4] = { y0, y0, y1, y1 };
+    const uint32_t pu[4] = { u0, u1, u0, u1 };
+    const uint32_t pv[4] = { v0, v0, v1, v1 };
+    uint32_t one = svga3d_f32_from_i32(1);
+    for (int i = 0; i < 4; i++) {
+        uint32_t* v = vb + i * 8;
+        v[0] = svga3d_f32_from_i32(px[i]);
+        v[1] = svga3d_f32_from_i32(py[i]);
+        v[2] = 0U;
+        v[3] = one;
+        v[4] = pu[i];
+        v[5] = pv[i];
+        v[6] = 0U;
+        v[7] = 0U;
+    }
+}
+
+static int svga3d_bind_rt(uint32_t sid, int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    uint32_t words[10];
+    words[0] = SVGA3D_CMD_SETRENDERTARGET;
+    words[1] = 20U;
+    words[2] = SVGA3D_CID;
+    words[3] = SVGA3D_RT_COLOR0;
+    words[4] = sid;
+    words[5] = 0U;
+    words[6] = 0U;
+    if (!svga3d_submit(words, 7U)) return 0;
+
+    words[0] = SVGA3D_CMD_SETVIEWPORT;
+    words[1] = 20U;
+    words[2] = SVGA3D_CID;
+    words[3] = 0U;
+    words[4] = 0U;
+    words[5] = (uint32_t)w;
+    words[6] = (uint32_t)h;
+    if (!svga3d_submit(words, 7U)) return 0;
+
+    uint32_t c0[4] = { svga3d_f32_div(2U, (uint32_t)w), 0U, 0U, svga3d_f32_from_i32(-1) };
+    uint32_t c1[4] = { 0U, svga3d_f32_div(2U, (uint32_t)h) | 0x80000000U, 0U, svga3d_f32_from_i32(1) };
+    uint32_t c2[4] = { 0U, 0U, 0U, 0U };
+    uint32_t c3[4] = { 0U, 0U, 0U, svga3d_f32_from_i32(1) };
+    if (!svga3d_emit_set_const(0U, SVGA3D_SHADERTYPE_VS, c0)) return 0;
+    if (!svga3d_emit_set_const(1U, SVGA3D_SHADERTYPE_VS, c1)) return 0;
+    if (!svga3d_emit_set_const(2U, SVGA3D_SHADERTYPE_VS, c2)) return 0;
+    if (!svga3d_emit_set_const(3U, SVGA3D_SHADERTYPE_VS, c3)) return 0;
+
+    g_s3d_rt_sid = sid;
+    g_s3d_rt_w = w;
+    g_s3d_rt_h = h;
+    return 1;
+}
+
+static void svga3d_draw_quad_internal(int x0, int y0, int x1, int y1,
+                                      uint32_t is_tex, uint32_t tex_sid,
+                                      uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1,
+                                      uint32_t tint_argb, uint32_t blend) {
+    if (!svga3d_resource_ok()) return;
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+
+    uint32_t vb[32];
+    svga3d_build_vb(vb, x0, y0, x1, y1, u0, v0, u1, v1);
+    if (!svga3d_vb_upload(vb, SVGA3D_VB_BYTES)) return;
+
+    if (is_tex) {
+        uint32_t ts[3];
+        ts[0] = 0U; /* stage 0 */
+        ts[1] = SVGA3D_TS_BIND_TEXTURE;
+        ts[2] = tex_sid;
+        if (!svga3d_emit_texture_states(ts, 1U)) return;
+        if (!svga3d_emit_set_shader(SVGA3D_SHADERTYPE_PS, SVGA3D_SHID_TEX)) return;
+    } else {
+        if (!svga3d_emit_set_shader(SVGA3D_SHADERTYPE_PS, SVGA3D_SHID_SOLID)) return;
+    }
+
+    uint32_t tint[4];
+    tint[0] = svga3d_f32_from_u8_norm((uint8_t)((tint_argb >> 16) & 0xFFU));
+    tint[1] = svga3d_f32_from_u8_norm((uint8_t)((tint_argb >> 8) & 0xFFU));
+    tint[2] = svga3d_f32_from_u8_norm((uint8_t)(tint_argb & 0xFFU));
+    tint[3] = svga3d_f32_from_u8_norm((uint8_t)((tint_argb >> 24) & 0xFFU));
+    if (!svga3d_emit_set_const(0U, SVGA3D_SHADERTYPE_PS, tint)) return;
+
+    uint32_t rs[2];
+    rs[0] = SVGA3D_RS_BLENDENABLE;
+    rs[1] = blend ? 1U : 0U;
+    if (!svga3d_emit_render_states(rs, 1U)) return;
+
+    (void)svga3d_emit_draw_strip(g_s3d_vb_sid);
+}
+
+/* --------------------------------------------------------------------------
+ * Incremental upload / readback (legacy GMR2 + GBObjects MOB)
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_upload_rect_internal(int slot, int dx, int dy,
+                                       const void* src, int src_pitch, int w, int h) {
+    if (slot < 0 || slot >= SVGA3D_MAX_SURFACES) return 0;
+    svga3d_surface_t* s = &g_s3d_surfaces[slot];
+    if (!s->in_use || !svga3d_resource_ok()) return 0;
+    if (!src || w <= 0 || h <= 0 || src_pitch <= 0) return 0;
+    if (dx < 0 || dy < 0 || dx + w > s->width || dy + h > s->height) return 0;
+
+    if (s->is_gb) {
+        if (!pdv_dma_is_valid(&s->buf)) return 0;
+        unsigned char* dst = (unsigned char*)s->buf.virt;
+        for (int r = 0; r < h; r++) {
+            memcpy(dst + (size_t)(unsigned int)(dy + r) * (size_t)s->pitch + (size_t)(unsigned int)dx * 4U,
+                   (const unsigned char*)src + (size_t)(unsigned int)r * (size_t)(unsigned int)src_pitch,
+                   (size_t)(unsigned int)w * 4U);
+        }
+        g_kapi->dma_sync_for_device(&s->buf);
+        return svga3d_emit_update_gb_image(s->sid, dx, dy, w, h);
+    }
+
+    /* Legacy: stage the rect through the GMR2 pool, define a scratch surface
+     * of the exact dirty-rect size, DMA it up and copy it into place. */
+    unsigned int row_bytes = (unsigned int)w * 4U;
+    if (row_bytes == 0U || row_bytes > SVGA3D_STAGE_BAND) return 0;
+    int max_rows = (int)(SVGA3D_STAGE_BAND / row_bytes);
+    if (max_rows < 1) return 0;
+    uint32_t scratch_flags = SVGA3D_SURFACE_HINT_DYNAMIC | SVGA3D_SURFACE_HINT_TEXTURE;
+    for (int row = 0; row < h; row += max_rows) {
+        int rows = h - row;
+        if (rows > max_rows) rows = max_rows;
+        unsigned char* stage = (unsigned char*)g_s3d_stage_dma.virt;
+        for (int r = 0; r < rows; r++) {
+            memcpy(stage + (size_t)(unsigned int)r * (size_t)row_bytes,
+                   (const unsigned char*)src +
+                       (size_t)(unsigned int)(row + r) * (size_t)(unsigned int)src_pitch,
+                   (size_t)row_bytes);
+        }
+        g_kapi->dma_sync_for_device(&g_s3d_stage_dma);
+
+        uint32_t scratch_sid = svga3d_alloc_sid();
+        if (scratch_sid == 0U) return 0;
+        if (!svga3d_emit_define_surface_legacy(scratch_sid, scratch_flags, s->format, w, rows)) return 0;
+        if (!svga3d_emit_surface_dma(g_s3d_gmr_id, 0U, row_bytes, scratch_sid, SVGA3D_WRITE_HOST_VRAM)) return 0;
+        if (!svga3d_emit_surface_copy(scratch_sid, s->sid, dx, dy + row, w, rows)) return 0;
+        if (!svga3d_emit_destroy_surface_legacy(scratch_sid)) return 0;
+        /* Bounded wait keeps the staging band reusable and the queue shallow. */
+        if (!svga3d_emit_fence_wait()) return 0;
+    }
+    return 1;
+}
+
+static int svga3d_readback_internal(int slot, void* dst, int dst_pitch) {
+    if (slot < 0 || slot >= SVGA3D_MAX_SURFACES) return 0;
+    svga3d_surface_t* s = &g_s3d_surfaces[slot];
+    if (!s->in_use || !svga3d_resource_ok() || !dst || dst_pitch <= 0) return 0;
+
+    if (s->is_gb) {
+        if (!pdv_dma_is_valid(&s->buf)) return 0;
+        if (!svga3d_emit_readback_gb_image(s->sid)) return 0;
+        if (!svga3d_emit_fence_wait()) return 0;
+        g_kapi->dma_sync_for_cpu(&s->buf);
+        const unsigned char* src = (const unsigned char*)s->buf.virt;
+        for (int r = 0; r < s->height; r++) {
+            memcpy((unsigned char*)dst + (size_t)(unsigned int)r * (size_t)(unsigned int)dst_pitch,
+                   src + (size_t)(unsigned int)r * (size_t)s->pitch,
+                   (size_t)s->pitch);
+        }
+        return 1;
+    }
+
+    /* Legacy: copy into a scratch surface, DMA it down into the GMR pool. */
+    unsigned int row_bytes = s->pitch;
+    if (row_bytes == 0U || row_bytes > SVGA3D_STAGE_BAND) return 0;
+    int max_rows = (int)(SVGA3D_STAGE_BAND / row_bytes);
+    if (max_rows < 1) return 0;
+    uint32_t scratch_flags = SVGA3D_SURFACE_HINT_DYNAMIC;
+    for (int row = 0; row < s->height; row += max_rows) {
+        int rows = s->height - row;
+        if (rows > max_rows) rows = max_rows;
+        uint32_t scratch_sid = svga3d_alloc_sid();
+        if (scratch_sid == 0U) return 0;
+        if (!svga3d_emit_define_surface_legacy(scratch_sid, scratch_flags, s->format, s->width, rows)) return 0;
+        if (!svga3d_emit_surface_copy(s->sid, scratch_sid, 0, row, s->width, rows)) return 0;
+        if (!svga3d_emit_surface_dma(g_s3d_gmr_id, 0U, row_bytes, scratch_sid, SVGA3D_READ_HOST_VRAM)) return 0;
+        if (!svga3d_emit_destroy_surface_legacy(scratch_sid)) return 0;
+        if (!svga3d_emit_fence_wait()) return 0;
+        g_kapi->dma_sync_for_cpu(&g_s3d_stage_dma);
+        const unsigned char* stage = (const unsigned char*)g_s3d_stage_dma.virt;
+        for (int r = 0; r < rows; r++) {
+            memcpy((unsigned char*)dst + (size_t)(unsigned int)(row + r) * (size_t)(unsigned int)dst_pitch,
+                   stage + (size_t)(unsigned int)r * (size_t)row_bytes,
+                   (size_t)row_bytes);
+        }
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Backend bring-up
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_define_states(void) {
+    static const uint32_t k_states[] = {
+        SVGA3D_RS_ZENABLE, 0U,
+        SVGA3D_RS_ZWRITEENABLE, 0U,
+        SVGA3D_RS_ALPHATESTENABLE, 0U,
+        SVGA3D_RS_STENCILENABLE, 0U,
+        SVGA3D_RS_CULLMODE, SVGA3D_FACE_NONE,
+        SVGA3D_RS_SCISSORTESTENABLE, 0U,
+        SVGA3D_RS_COLORWRITEENABLE, 0xFU,
+        SVGA3D_RS_DITHERENABLE, 0U,
+        SVGA3D_RS_LIGHTINGENABLE, 0U,
+        SVGA3D_RS_FOGENABLE, 0U,
+        SVGA3D_RS_CLIPPLANEENABLE, 0U,
+        SVGA3D_RS_COORDINATETYPE, SVGA3D_COORDINATE_LEFTHANDED,
+        SVGA3D_RS_FRONTWINDING, SVGA3D_FRONTWINDING_CW,
+        SVGA3D_RS_SHADEMODE, SVGA3D_SHADEMODE_SMOOTH,
+        SVGA3D_RS_FILLMODE, SVGA3D_FILLMODE_SOLID,
+        SVGA3D_RS_SRCBLEND, SVGA3D_BLENDOP_SRCALPHA,
+        SVGA3D_RS_DSTBLEND, SVGA3D_BLENDOP_INVSRCALPHA,
+        SVGA3D_RS_BLENDEQUATION, SVGA3D_BLENDEQ_ADD,
+        SVGA3D_RS_BLENDENABLE, 0U,
+    };
+    static const uint32_t k_tex_states[] = {
+        0U, SVGA3D_TS_ADDRESSU, SVGA3D_TEX_ADDRESS_CLAMP,
+        0U, SVGA3D_TS_ADDRESSV, SVGA3D_TEX_ADDRESS_CLAMP,
+        0U, SVGA3D_TS_MAGFILTER, SVGA3D_TEX_FILTER_LINEAR,
+        0U, SVGA3D_TS_MINFILTER, SVGA3D_TEX_FILTER_LINEAR,
+        0U, SVGA3D_TS_MIPFILTER, SVGA3D_TEX_FILTER_NONE,
+    };
+    if (!svga3d_emit_render_states(k_states, (unsigned int)(sizeof(k_states) / (2U * sizeof(uint32_t))))) {
+        return 0;
+    }
+    if (!svga3d_emit_texture_states(k_tex_states, (unsigned int)(sizeof(k_tex_states) / (3U * sizeof(uint32_t))))) {
+        return 0;
+    }
+    return 1;
+}
+
+static int svga3d_shader_mob_setup(int index, uint32_t shid, uint32_t type,
+                                   const uint32_t* code, unsigned int nwords) {
+    svga3d_shader_mob_t* m = &g_s3d_shader_mobs[index];
+    memset(m, 0, sizeof(*m));
+    if (g_kapi->dma_alloc(4096U, PDV_DMA_BIT_MASK(64), PDV_PAGE_SIZE, &m->code) != 0 ||
+        !pdv_dma_is_valid(&m->code)) {
+        return 0;
+    }
+    svga_zero_dma(&m->code, 4096U);
+    memcpy(m->code.virt, code, (size_t)nwords * 4U);
+    g_kapi->dma_sync_for_device(&m->code);
+    m->mobid = g_s3d_next_mobid++;
+    if (!svga3d_mob_define(&m->code, &m->pt, m->mobid)) return 0;
+    if (!svga3d_emit_define_gb_shader(shid, type, nwords * 4U)) return 0;
+    if (!svga3d_emit_bind_gb_shader(shid, m->mobid, 0U)) return 0;
+    return 1;
+}
+
+static int svga3d_backend_init(void) {
+    g_s3d_next_mobid = 1U;
+    /* Vertex buffer surface: shared by every quad draw. */
+    uint32_t vb_flags = SVGA3D_SURFACE_HINT_DYNAMIC | SVGA3D_SURFACE_HINT_VERTEXBUFFER;
+    g_s3d_vb_slot = svga3d_surface_alloc(SVGA3D_VB_WIDTH, 1, SVGA3D_A8R8G8B8, vb_flags, 0);
+    if (g_s3d_vb_slot < 0) return 0;
+    g_s3d_vb_sid = g_s3d_surfaces[g_s3d_vb_slot].sid;
+    g_s3d_vb_mobid = g_s3d_surfaces[g_s3d_vb_slot].mobid;
+
+    if (g_s3d_mode == SVGA3D_BACKEND_LEGACY) {
+        if (!svga3d_gmr_setup()) return 0;
+        if (!svga3d_emit_context_define_legacy(SVGA3D_CID)) return 0;
+        if (!svga3d_emit_define_shader_legacy(SVGA3D_SHID_VS, SVGA3D_SHADERTYPE_VS,
+                                              g_s3d_vs_passthrough,
+                                              (unsigned int)(sizeof(g_s3d_vs_passthrough) / sizeof(uint32_t)))) {
+            return 0;
+        }
+        if (!svga3d_emit_define_shader_legacy(SVGA3D_SHID_SOLID, SVGA3D_SHADERTYPE_PS,
+                                              g_s3d_ps_solid,
+                                              (unsigned int)(sizeof(g_s3d_ps_solid) / sizeof(uint32_t)))) {
+            return 0;
+        }
+        if (!svga3d_emit_define_shader_legacy(SVGA3D_SHID_TEX, SVGA3D_SHADERTYPE_PS,
+                                              g_s3d_ps_tex_tint,
+                                              (unsigned int)(sizeof(g_s3d_ps_tex_tint) / sizeof(uint32_t)))) {
+            return 0;
+        }
+    } else {
+        /* GBObjects: context backed by an empty guest state MOB. */
+        memset(&g_s3d_ctx_mob, 0, sizeof(g_s3d_ctx_mob));
+        if (g_kapi->dma_alloc(4096U, PDV_DMA_BIT_MASK(64), PDV_PAGE_SIZE, &g_s3d_ctx_mob) != 0 ||
+            !pdv_dma_is_valid(&g_s3d_ctx_mob)) {
+            return 0;
+        }
+        svga_zero_dma(&g_s3d_ctx_mob, 4096U);
+        uint32_t ctx_mobid = g_s3d_next_mobid++;
+        if (!svga3d_mob_define(&g_s3d_ctx_mob, &g_s3d_ctx_pt, ctx_mobid)) return 0;
+        if (!svga3d_emit_define_gb_context(SVGA3D_CID)) return 0;
+        if (!svga3d_emit_bind_gb_context(SVGA3D_CID, ctx_mobid, 0U)) return 0;
+        if (!svga3d_shader_mob_setup(0, SVGA3D_SHID_VS, SVGA3D_SHADERTYPE_VS,
+                                     g_s3d_vs_passthrough,
+                                     (unsigned int)(sizeof(g_s3d_vs_passthrough) / sizeof(uint32_t)))) {
+            return 0;
+        }
+        if (!svga3d_shader_mob_setup(1, SVGA3D_SHID_SOLID, SVGA3D_SHADERTYPE_PS,
+                                     g_s3d_ps_solid,
+                                     (unsigned int)(sizeof(g_s3d_ps_solid) / sizeof(uint32_t)))) {
+            return 0;
+        }
+        if (!svga3d_shader_mob_setup(2, SVGA3D_SHID_TEX, SVGA3D_SHADERTYPE_PS,
+                                     g_s3d_ps_tex_tint,
+                                     (unsigned int)(sizeof(g_s3d_ps_tex_tint) / sizeof(uint32_t)))) {
+            return 0;
+        }
+    }
+
+    if (!svga3d_define_states()) return 0;
+    if (!svga3d_emit_set_shader(SVGA3D_SHADERTYPE_VS, SVGA3D_SHID_VS)) return 0;
+    return svga3d_emit_fence_wait();
+}
+
+/* --------------------------------------------------------------------------
+ * Strict 3D self-test: 32x32 offscreen RT -> clear -> textured quad ->
+ * solid quad -> GPU readback -> pixel compare.
+ * -------------------------------------------------------------------------- */
+
+static int svga3d_selftest(void) {
+    enum { ST_DIM = 32, ST_BYTES = ST_DIM * ST_DIM * 4 };
+    int ok = 0;
+    int rt_slot = -1;
+    int tex_slot = -1;
+    pdv_dma_buffer_t pattern;
+    memset(&pattern, 0, sizeof(pattern));
+
+    g_s3d_selftesting = 1;
+    if (g_kapi->dma_alloc((size_t)ST_BYTES, PDV_DMA_BIT_MASK(64), PDV_PAGE_SIZE, &pattern) != 0 ||
+        !pdv_dma_is_valid(&pattern)) {
+        goto done;
+    }
+    uint32_t* px = (uint32_t*)pattern.virt;
+    for (int y = 0; y < ST_DIM; y++) {
+        for (int x = 0; x < ST_DIM; x++) {
+            uint32_t c;
+            if (y < ST_DIM / 2) c = (x < ST_DIM / 2) ? 0xFFFFFFFFU : 0xFFFF0000U;
+            else                c = (x < ST_DIM / 2) ? 0xFF00FF00U : 0xFF000000U;
+            px[y * ST_DIM + x] = c;
+        }
+    }
+    g_kapi->dma_sync_for_device(&pattern);
+
+    uint32_t rt_flags = SVGA3D_SURFACE_HINT_RENDERTARGET | SVGA3D_SURFACE_HINT_TEXTURE |
+                        SVGA3D_SURFACE_HINT_DYNAMIC;
+    uint32_t tex_flags = SVGA3D_SURFACE_HINT_TEXTURE | SVGA3D_SURFACE_HINT_DYNAMIC;
+    rt_slot = svga3d_surface_alloc(ST_DIM, ST_DIM, SVGA3D_X8R8G8B8, rt_flags, 0);
+    if (rt_slot < 0) goto done;
+    tex_slot = svga3d_surface_alloc(ST_DIM, ST_DIM, SVGA3D_A8R8G8B8, tex_flags, 0);
+    if (tex_slot < 0) goto done;
+    uint32_t rt_sid = g_s3d_surfaces[rt_slot].sid;
+    uint32_t tex_sid = g_s3d_surfaces[tex_slot].sid;
+
+    if (!svga3d_upload_rect_internal(tex_slot, 0, 0, pattern.virt, ST_DIM * 4, ST_DIM, ST_DIM)) goto done;
+    if (!svga3d_bind_rt(rt_sid, ST_DIM, ST_DIM)) goto done;
+
+    /* Pass 1: constant clear + textured quad (white tint). */
+    if (!svga3d_emit_clear(0xFF102030U)) goto done;
+    svga3d_draw_quad_internal(0, 0, ST_DIM, ST_DIM, 1U, tex_sid,
+                              0U, 0U, svga3d_f32_from_i32(1), svga3d_f32_from_i32(1),
+                              0xFFFFFFFFU, 0U);
+    if (!svga3d_readback_internal(rt_slot, pattern.virt, ST_DIM * 4)) goto done;
+
+    g_kapi->dma_sync_for_cpu(&pattern);
+    px = (uint32_t*)pattern.virt;
+    if ((px[(8 * ST_DIM) + 8] & 0x00FFFFFFU) != 0x00FFFFFFU) goto done;
+    if ((px[(8 * ST_DIM) + 24] & 0x00FFFFFFU) != 0x00FF0000U) goto done;
+    if ((px[(24 * ST_DIM) + 8] & 0x00FFFFFFU) != 0x0000FF00U) goto done;
+    if ((px[(24 * ST_DIM) + 24] & 0x00FFFFFFU) != 0x00000000U) goto done;
+
+    /* Pass 2: clear + solid quad (blended off, alpha 0xFF). */
+    if (!svga3d_emit_clear(0xFF102030U)) goto done;
+    svga3d_draw_quad_internal(4, 4, 12, 12, 0U, 0U, 0U, 0U, 0U, 0U, 0xFFA0B0C0U, 0U);
+    if (!svga3d_readback_internal(rt_slot, pattern.virt, ST_DIM * 4)) goto done;
+
+    g_kapi->dma_sync_for_cpu(&pattern);
+    px = (uint32_t*)pattern.virt;
+    if ((px[(8 * ST_DIM) + 8] & 0x00FFFFFFU) != 0x00A0B0C0U) goto done;
+    if ((px[(2 * ST_DIM) + 2] & 0x00FFFFFFU) != 0x00102030U) goto done;
+    if ((px[0] & 0x00FFFFFFU) != 0x00102030U) goto done;
+    ok = 1;
+
+done:
+    if (rt_slot >= 0) svga3d_surface_free(rt_slot);
+    if (tex_slot >= 0) svga3d_surface_free(tex_slot);
+    if (pdv_dma_is_valid(&pattern)) g_kapi->dma_free(&pattern);
+    g_s3d_selftesting = 0;
+    g_s3d_back_handle = 0;
+    g_s3d_back_sid = 0;
+    g_s3d_rt_sid = 0;
+    g_s3d_rt_w = 0;
+    g_s3d_rt_h = 0;
+    g_s3d_vb_used = 0U;
+    g_s3d_frame_open = 0;
+    return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * Device classification, runtime fault handling and mode-change hooks
+ * -------------------------------------------------------------------------- */
+
+static void svga3d_release_resources(void) {
+    for (int i = 0; i < SVGA3D_MAX_SURFACES; i++) {
+        svga3d_surface_t* s = &g_s3d_surfaces[i];
+        if (!s->in_use) continue;
+        if (s->is_gb) {
+            if (pdv_dma_is_valid(&s->pt)) g_kapi->dma_free(&s->pt);
+            if (pdv_dma_is_valid(&s->buf)) g_kapi->dma_free(&s->buf);
+        }
+        memset(s, 0, sizeof(*s));
+    }
+    for (int i = 0; i < 3; i++) {
+        svga3d_shader_mob_t* m = &g_s3d_shader_mobs[i];
+        if (pdv_dma_is_valid(&m->pt)) g_kapi->dma_free(&m->pt);
+        if (pdv_dma_is_valid(&m->code)) g_kapi->dma_free(&m->code);
+        memset(m, 0, sizeof(*m));
+    }
+    if (pdv_dma_is_valid(&g_s3d_ctx_pt)) g_kapi->dma_free(&g_s3d_ctx_pt);
+    if (pdv_dma_is_valid(&g_s3d_ctx_mob)) g_kapi->dma_free(&g_s3d_ctx_mob);
+    if (pdv_dma_is_valid(&g_s3d_stage_dma)) g_kapi->dma_free(&g_s3d_stage_dma);
+    memset(&g_s3d_ctx_pt, 0, sizeof(g_s3d_ctx_pt));
+    memset(&g_s3d_ctx_mob, 0, sizeof(g_s3d_ctx_mob));
+    memset(&g_s3d_stage_dma, 0, sizeof(g_s3d_stage_dma));
+    g_s3d_vb_slot = -1;
+    g_s3d_vb_sid = 0U;
+    g_s3d_vb_mobid = 0U;
+    g_s3d_back_handle = 0;
+    g_s3d_back_sid = 0U;
+    g_s3d_rt_sid = 0U;
+    g_s3d_rt_w = 0;
+    g_s3d_rt_h = 0;
+    g_s3d_frame_open = 0;
+    g_s3d_vb_used = 0U;
+    g_s3d_st_bound = 0;
+    g_s3d_st_sid = 0U;
+}
+
+static void svga3d_fault(const char* reason) {
+    int already = g_s3d_faulted;
+    g_s3d_faulted = 1;
+    g_s3d_ready = 0;
+    g_s3d_backend_ready = 0;
+    g_s3d_caps = 0U;
+    g_s3d_frame_open = 0;
+    /* Keep the ops table published so the WM can observe has_faulted(). */
+    g_s3d_ops_published = 1;
+
+    /* Put the STDU scanout back on the framebuffer surface so 2D stays live. */
+    if (!already && g_s3d_st_bound && g_stdu_active && g_fifo_ready && g_active) {
+        (void)svga3d_emit_bind_st(0U, 0U);
+        (void)svga3d_emit_update_st(0U, 0, 0, g_width, g_height);
+        g_s3d_st_bound = 0;
+        g_s3d_st_sid = 0U;
+    } else {
+        g_s3d_st_bound = 0;
+        g_s3d_st_sid = 0U;
+    }
+
+    svga3d_release_resources();
+    g_s3d_mode = SVGA3D_BACKEND_NONE;
+    if (!already) {
+        g_name = "VMware SVGA II (3D Fallback)";
+        g_status = "FIFO 2D active (3D fallback: 2D display intact)";
+        klog_warn("[SVGA3D] fault: %s -> falling back to VMware SVGA II (2D intact)",
+                  reason ? reason : "unknown");
+    }
+}
+
+/* Called from the driver probe so a re-probe starts from a clean slate. */
+static void svga3d_probe_reset(void) {
+    svga3d_release_resources();
+    g_s3d_mode = SVGA3D_BACKEND_NONE;
+    g_s3d_ops_published = 0;
+    g_s3d_backend_ready = 0;
+    g_s3d_ready = 0;
+    g_s3d_faulted = 0;
+    g_s3d_selftesting = 0;
+    g_s3d_caps = 0U;
+    g_s3d_hwversion = 0U;
+    g_s3d_next_mobid = 1U;
+}
+
+/* Destroy 3D objects while the FIFO/STDU state is still intact, before a
+ * mode change tears the display pipeline down. */
+static void svga3d_before_mode_change(void) {
+    if (g_s3d_ops_published && g_fifo_ready && g_active && !g_s3d_faulted) {
+        for (int i = 0; i < SVGA3D_MAX_SURFACES; i++) {
+            svga3d_surface_t* s = &g_s3d_surfaces[i];
+            if (!s->in_use) continue;
+            if (s->is_gb) {
+                (void)svga3d_emit_destroy_gb_surface(s->sid);
+                (void)svga3d_emit_destroy_gb_mob(s->mobid);
+            } else {
+                (void)svga3d_emit_destroy_surface_legacy(s->sid);
+            }
+        }
+        (void)svga3d_emit_fence_wait();
+    }
+    svga3d_release_resources();
+    g_s3d_mode = SVGA3D_BACKEND_NONE;
+    g_s3d_ops_published = 0;
+    g_s3d_backend_ready = 0;
+    g_s3d_ready = 0;
+    g_s3d_faulted = 0;
+    g_s3d_caps = 0U;
+    g_name = g_base_name;
+}
+
+static uint32_t svga3d_read_hwversion(void) {
+    uint32_t ver = 0U;
+    if (g_fifo && (svga_fifo_read(SVGA_FIFO_CAPABILITIES) & SVGA3D_FIFO_CAP_HWVERSION_REVISED)) {
+        ver = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION_REVISED);
+        if (ver == 0xFFFFFFFFU) ver = 0U;
+    }
+    if (ver == 0U) {
+        ver = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION);
+        if (ver == 0xFFFFFFFFU) ver = 0U;
+    }
+    return ver;
+}
+
+/* Classify the adapter strictly per plan 7.5 after every successful mode set. */
+static void svga3d_after_mode_set(void) {
+    if (!g_active || !g_fifo_ready || !g_fifo) return;
+    if ((g_capabilities & SVGA_CAP_3D) == 0U) return; /* pure 2D "VMware SVGA II" */
+
+    uint32_t hwver = svga3d_read_hwversion();
+    if (hwver < SVGA3D_HWVERSION_WS65_B1) {
+        /* 3D engine present but too old for SM2.0+ shaders: stay 2D. */
+        g_status = "FIFO 2D active (3D HWVERSION unsupported)";
+        return;
+    }
+    g_s3d_ops_published = 1;
+    g_s3d_hwversion = hwver;
+
+    int mode = SVGA3D_BACKEND_NONE;
+    if ((g_capabilities & SVGA_CAP_GBOBJECTS) != 0U && g_stdu_active &&
+        pdv_dma_is_valid(&g_otable_dma)) {
+        mode = SVGA3D_BACKEND_GBOBJECTS;
+    } else if ((g_capabilities & SVGA_CAP_GMR2) != 0U) {
+        mode = SVGA3D_BACKEND_LEGACY;
+    }
+    if (mode == SVGA3D_BACKEND_NONE) {
+        svga3d_fault("no DMA-capable 3D transport");
+        return;
+    }
+
+    g_s3d_mode = mode;
+    g_s3d_backend_ready = 0;
+    if (!svga3d_backend_init()) {
+        svga3d_fault("3D backend bring-up failed");
+        return;
+    }
+    g_s3d_backend_ready = 1;
+    if (!svga3d_selftest()) {
+        svga3d_fault("offscreen 3D self-test failed");
+        return;
+    }
+
+    g_s3d_ready = 1;
+    g_s3d_faulted = 0;
+    g_s3d_caps = PDV_GFX_CAP_DWM_COMPOSITE | PDV_GFX_CAP_DWM_BLUR | PDV_GFX_CAP_DWM_PAGEFLIP;
+    int gb = (mode == SVGA3D_BACKEND_GBOBJECTS);
+    if (g_is_fusion) {
+        g_name = gb ? "VMware SVGA 3D (GBObjects, Fusion)" : "VMware SVGA 3D (Fusion)";
+    } else {
+        g_name = gb ? "VMware SVGA 3D (GBObjects)" : "VMware SVGA 3D";
+    }
+    g_status = gb ? "3D-capable profile: SVGA3D GBObjects active (3D DWM ready)"
+                  : "3D-capable profile: SVGA3D Legacy active (3D DWM ready)";
+    klog_info("[SVGA3D] self-test PASS (%s hwversion=0x%x backend=%s)",
+              g_name, hwver, gb ? "GBObjects+MOB" : "Legacy+GMR2");
+}
+
+/* --------------------------------------------------------------------------
+ * pdv_dwm_ops_t implementation
+ * -------------------------------------------------------------------------- */
+
+static uint32_t svga3d_get_caps(void) {
+    return svga3d_usable() ? g_s3d_caps : 0U;
+}
+
+static pdv_gpu_surf_t svga3d_surf_create(int w, int h, uint32_t format) {
+    if (!svga3d_usable()) return 0U;
+    uint32_t fmt = (format == PDV_DWM_FMT_ARGB8888) ? SVGA3D_A8R8G8B8 : SVGA3D_X8R8G8B8;
+    uint32_t flags = SVGA3D_SURFACE_HINT_RENDERTARGET | SVGA3D_SURFACE_HINT_TEXTURE |
+                     SVGA3D_SURFACE_HINT_DYNAMIC | SVGA3D_SURFACE_HINT_RT_LOCKABLE;
+    int is_back = 0;
+    if (!g_s3d_selftesting && g_s3d_back_handle == 0) {
+        is_back = 1;
+        if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS && g_stdu_active) {
+            flags |= SVGA3D_SURFACE_SCREENTARGET;
+        }
+    }
+    int slot = svga3d_surface_alloc(w, h, fmt, flags, is_back);
+    if (slot < 0) return 0U;
+    return (pdv_gpu_surf_t)(slot + 1);
+}
+
+static void svga3d_surf_destroy(pdv_gpu_surf_t surf) {
+    if (surf == 0U || surf > SVGA3D_MAX_SURFACES) return;
+    svga3d_surface_free((int)surf - 1);
+}
+
+static int svga3d_surf_upload_rect(pdv_gpu_surf_t surf, int dx, int dy,
+                                   const void* src_pixels, int src_pitch,
+                                   int w, int h) {
+    if (!svga3d_usable() || surf == 0U || surf > SVGA3D_MAX_SURFACES) return 0;
+    return svga3d_upload_rect_internal((int)surf - 1, dx, dy, src_pixels, src_pitch, w, h);
+}
+
+static int svga3d_frame_begin(void) {
+    if (!svga3d_usable()) return 0;
+    /* Bounded drain of the previous frame keeps the FIFO queue shallow. */
+    if (!svga3d_emit_fence_wait()) return 0;
+    g_s3d_vb_used = 0U;
+    g_s3d_frame_open = 1;
+    if (g_s3d_back_handle <= 0) return 0;
+    svga3d_surface_t* rt = &g_s3d_surfaces[g_s3d_back_handle - 1];
+    if (!rt->in_use) return 0;
+    if (!svga3d_bind_rt(rt->sid, rt->width, rt->height)) return 0;
+    return 1;
+}
+
+static void svga3d_draw_quad_solid(int x, int y, int w, int h, uint32_t argb) {
+    if (!svga3d_usable() || w <= 0 || h <= 0) return;
+    uint32_t blend = ((argb >> 24) & 0xFFU) != 0xFFU ? 1U : 0U;
+    svga3d_draw_quad_internal(x, y, x + w, y + h, 0U, 0U, 0U, 0U, 0U, 0U, argb, blend);
+}
+
+static void svga3d_draw_quad_tex(pdv_gpu_surf_t src, int sx, int sy, int sw, int sh,
+                                 int dx, int dy, int dw, int dh,
+                                 uint32_t tint_argb, uint32_t flags) {
+    if (!svga3d_usable() || src == 0U || src > SVGA3D_MAX_SURFACES) return;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    svga3d_surface_t* s = &g_s3d_surfaces[src - 1];
+    if (!s->in_use) return;
+    if (sx < 0 || sy < 0 || sx + sw > s->width || sy + sh > s->height) return;
+    uint32_t u0 = svga3d_f32_ratio_q16((uint32_t)sx, (uint32_t)s->width);
+    uint32_t v0 = svga3d_f32_ratio_q16((uint32_t)sy, (uint32_t)s->height);
+    uint32_t u1 = svga3d_f32_ratio_q16((uint32_t)(sx + sw), (uint32_t)s->width);
+    uint32_t v1 = svga3d_f32_ratio_q16((uint32_t)(sy + sh), (uint32_t)s->height);
+    uint32_t blend = (flags & PDV_DWM_FLAG_ALPHA_BLEND) != 0U ? 1U : 0U;
+    if (blend == 0U && ((tint_argb >> 24) & 0xFFU) != 0xFFU) blend = 1U;
+    svga3d_draw_quad_internal(dx, dy, dx + dw, dy + dh, 1U, s->sid,
+                              u0, v0, u1, v1, tint_argb, blend);
+}
+
+/* Phase 5 placeholder: tinted, alpha blended glass body plus a crystal
+ * highlight band.  Phase 6 replaces this with the four-shader chain
+ * (ps_blur_separable horizontal/vertical + ps_crystal_glass, loaded from
+ * svga3d_shaders.h) operating on the 1/2 resolution blur ping-pong surfaces. */
+static void svga3d_draw_crystal_glass(int x, int y, int w, int h,
+                                      int corner_radius, uint32_t tint_argb,
+                                      uint8_t blur_radius, uint8_t highlight_alpha) {
+    (void)blur_radius;
+    if (!svga3d_usable() || w <= 0 || h <= 0) return;
+    uint32_t body = tint_argb;
+    if (((body >> 24) & 0xFFU) == 0U) body |= 0xFF000000U;
+    svga3d_draw_quad_internal(x, y, x + w, y + h, 0U, 0U, 0U, 0U, 0U, 0U, body, 1U);
+    if (highlight_alpha > 0U && h > 2) {
+        int band = corner_radius > 0 ? corner_radius : (h / 4);
+        if (band < 1) band = 1;
+        if (band > h) band = h;
+        uint32_t hl = ((uint32_t)highlight_alpha << 24) | 0x00FFFFFFU;
+        svga3d_draw_quad_internal(x, y, x + w, y + band, 0U, 0U, 0U, 0U, 0U, 0U, hl, 1U);
+    }
+}
+
+static int svga3d_frame_present(int wait_vblank) {
+    (void)wait_vblank; /* presentation is fence ordered; tearing is prevented by the fence wait */
+    if (!svga3d_usable() || g_s3d_back_handle <= 0) return 0;
+    svga3d_surface_t* rt = &g_s3d_surfaces[g_s3d_back_handle - 1];
+    if (!rt->in_use) return 0;
+
+    int ok = 0;
+    if (g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS && g_stdu_active) {
+        if (!g_s3d_st_bound || g_s3d_st_sid != rt->sid) {
+            if (!svga3d_emit_bind_st(0U, rt->sid)) return 0;
+            g_s3d_st_bound = 1;
+            g_s3d_st_sid = rt->sid;
+        }
+        ok = svga3d_emit_update_st(0U, 0, 0, g_width, g_height);
+    } else if (g_screen_obj_active) {
+        ok = svga3d_emit_blit_to_screen(rt->sid, rt->width, rt->height);
+    } else {
+        ok = svga3d_emit_present(rt->sid);
+    }
+    if (!ok) return 0;
+    if (!svga3d_emit_fence_wait()) return 0;
+    g_s3d_frame_open = 0;
+    return 1;
+}
+
+static int svga3d_has_faulted(void) {
+    return g_s3d_faulted ? 1 : 0;
+}
+
+static const pdv_dwm_ops_t g_svga3d_dwm_ops = {
+    .get_caps             = svga3d_get_caps,
+    .surf_create          = svga3d_surf_create,
+    .surf_destroy         = svga3d_surf_destroy,
+    .surf_upload_rect     = svga3d_surf_upload_rect,
+    .frame_begin          = svga3d_frame_begin,
+    .draw_quad_solid      = svga3d_draw_quad_solid,
+    .draw_quad_tex        = svga3d_draw_quad_tex,
+    .draw_crystal_glass   = svga3d_draw_crystal_glass,
+    .frame_present        = svga3d_frame_present,
+    .has_faulted          = svga3d_has_faulted,
+};
+
+static const pdv_dwm_ops_t* vmware_svga_get_dwm_ops(void) {
+    return g_s3d_ops_published ? &g_svga3d_dwm_ops : NULL;
+}
+
+#endif /* PIXEL_NEKO_SVGA3D_INC */

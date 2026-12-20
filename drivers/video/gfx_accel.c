@@ -741,3 +741,36 @@ int gfx_accel_set_cursor(int x, int y, int visible) {
     (void)visible;
     return 0;
 }
+
+/* =========================================================================
+ * Phase 5: DDK GPU DWM HAL (Neko Crystal plan 7.2)
+ * ========================================================================= */
+
+const pdv_dwm_ops_t* gfx_accel_get_dwm_ops(void) {
+    if (!g_initialized) gfx_accel_init();
+    if (g_active_drv && g_active_drv->get_dwm_ops) {
+        return g_active_drv->get_dwm_ops();
+    }
+    return NULL;
+}
+
+uint32_t gfx_accel_get_dwm_caps(void) {
+    const pdv_dwm_ops_t* ops = gfx_accel_get_dwm_ops();
+    if (!ops || !ops->get_caps) return 0U;
+    /* A faulted DWM backend advertises no capabilities so the theme layer
+     * hot-degrades to the CPU Neko Basic compositor. */
+    if (ops->has_faulted && ops->has_faulted()) return 0U;
+    return ops->get_caps();
+}
+
+int gfx_accel_has_dwm_blur(void) {
+    return (gfx_accel_get_dwm_caps() & PDV_GFX_CAP_DWM_BLUR) ? 1 : 0;
+}
+
+int gfx_accel_dwm_has_faulted(void) {
+    const pdv_dwm_ops_t* ops = gfx_accel_get_dwm_ops();
+    if (ops && ops->has_faulted) {
+        return ops->has_faulted() ? 1 : 0;
+    }
+    return 0;
+}
