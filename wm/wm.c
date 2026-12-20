@@ -151,6 +151,9 @@ typedef struct {
     int             dirty_ry;
     int             dirty_rw;
     int             dirty_rh;
+    uint32_t        open_anim_start; /* tick when the open fade started (0=none) */
+    uint8_t         hover_anim[3];   /* 0..4 smooth bead hover progress */
+    uint32_t        create_seq;      /* unique per window instance (GPU token) */
     pxe_event_t     ev_queue[WM_EV_QUEUE_CAP];
     int             ev_head;
     int             ev_tail;
@@ -173,8 +176,71 @@ static int g_hover_btn = 0;
 static int g_first_frame_drawn = 0;
 static int g_first_frame_notified = 0;
 
+#define WM_ANIM_TICKS        12   /* ~120 ms at the 100 Hz tick */
+#define WM_HOVER_ANIM_MAX    4    /* 4 animation steps */
+#define WM_CLOSE_ANIM_MAX    4
+typedef struct {
+    int active;
+    int x, y, w, h;
+    uint32_t start;
+} wm_close_anim_t;
+static wm_close_anim_t g_close_anims[WM_CLOSE_ANIM_MAX];
+static uint32_t g_win_create_seq = 0;
+
+static inline int wm_is_neko_theme(void);
+
 static int wm_theme_safe_flag(void) {
     return (ui_install_mode_requested() || wm_theme_safe_mode_requested()) ? 1 : 0;
+}
+
+/* Window open/close and bead hover animations: Neko Basic / Crystal only,
+ * skipped in Classic, safe mode and installer mode.  Pure integer ticks. */
+static inline int wm_animations_enabled(void) {
+    return wm_is_neko_theme() && !ui_install_mode_requested() &&
+           !wm_theme_safe_mode_requested();
+}
+
+static inline uint32_t wm_anim_now(void) {
+    return global_tick > 0 ? (uint32_t)global_tick : 1u;
+}
+
+static int wm_open_veil_alpha(const wm_dyn_win_t* dw) {
+    if (!dw || !dw->open_anim_start || !wm_animations_enabled()) return 0;
+    uint32_t now = wm_anim_now();
+    uint32_t elapsed = now >= dw->open_anim_start ? now - dw->open_anim_start : 0;
+    if (elapsed >= WM_ANIM_TICKS) return 0;
+    int alpha = (int)((WM_ANIM_TICKS - elapsed) * 130u / WM_ANIM_TICKS);
+    return alpha > 0 ? alpha : 0;
+}
+
+static int wm_close_anim_alpha(const wm_close_anim_t* a) {
+    if (!a || !a->active || !wm_animations_enabled()) return 0;
+    uint32_t now = wm_anim_now();
+    uint32_t elapsed = now >= a->start ? now - a->start : 0;
+    if (elapsed >= WM_ANIM_TICKS) return 0;
+    int alpha = (int)((WM_ANIM_TICKS - elapsed) * 120u / WM_ANIM_TICKS);
+    return alpha > 0 ? alpha : 0;
+}
+
+static void wm_close_anim_push(int x, int y, int w, int h) {
+    if (!wm_animations_enabled() || w <= 0 || h <= 0) return;
+    int slot = -1;
+    for (int i = 0; i < WM_CLOSE_ANIM_MAX; i++) {
+        if (!g_close_anims[i].active) { slot = i; break; }
+    }
+    if (slot < 0) {
+        /* Replace the oldest ghosting rectangle. */
+        slot = 0;
+        for (int i = 1; i < WM_CLOSE_ANIM_MAX; i++) {
+            if (g_close_anims[i].start < g_close_anims[slot].start) slot = i;
+        }
+    }
+    g_close_anims[slot].active = 1;
+    g_close_anims[slot].x = x;
+    g_close_anims[slot].y = y;
+    g_close_anims[slot].w = w;
+    g_close_anims[slot].h = h;
+    g_close_anims[slot].start = wm_anim_now();
 }
 
 static inline void wm_bump_geom_generation(void) {
@@ -1623,6 +1689,9 @@ static void wm_build_neko_frame(wm_neko_frame_t* f, const wm_dyn_win_t* dw,
     f->min_pressed = (mip && (miw - 1) == win_id) ? 1 : 0;
     f->max_pressed = (mxp && (mxw - 1) == win_id) ? 1 : 0;
     f->hover_btn = (g_hover_btn_win == win_id) ? g_hover_btn : 0;
+    f->hover_anim[0] = dw->hover_anim[0];
+    f->hover_anim[1] = dw->hover_anim[1];
+    f->hover_anim[2] = dw->hover_anim[2];
 }
 
 /* Collect the opaque rectangles of all windows below z_idx in Z-order. */
@@ -1674,6 +1743,26 @@ static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active
         }
     }
     blit_dyn_client_rect(v, dw, 0, 0, dw->client_w, dw->client_h);
+    /* Lightweight open fade-in veil (Neko Basic/Crystal only). */
+    int open_veil = wm_open_veil_alpha(dw);
+    if (open_veil > 0) {
+        int vx = dw->x;
+        int vy = dw->y;
+        int vw = ww_cur;
+        int vh = wh_cur;
+        if (vx < 0) { vw += vx; vx = 0; }
+        if (vy < 0) { vh += vy; vy = 0; }
+        if (vx + vw > screen_w) vw = screen_w - vx;
+        if (vy + vh > screen_h) vh = screen_h - vy;
+        if (vw > 0 && vh > 0) {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, vx, vy, vw, vh,
+                                ((uint32_t)open_veil << 24) | WM_GPU_ANIM_OPEN_RGB);
+            int ba = open_veil * 2;
+            if (ba > 255) ba = 255;
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp, vx, vy, vw, 1,
+                                ((uint32_t)ba << 24) | 0x00FFFFFFu);
+        }
+    }
 }
 
 static void format_hex64(uint64_t val, char* out) {
@@ -2302,6 +2391,7 @@ static int wm_grow_canvas(wm_dyn_win_t* dw, int need_stride, int need_h) {
 void wm_on_resolution_change(int w, int h) {
     volume_popup_open = 0;
     volume_drag_active = 0;
+    for (int c = 0; c < WM_CLOSE_ANIM_MAX; c++) g_close_anims[c].active = 0;
     wallpaper_invalidate_blur_cache();
     wm_gpu_compositor_on_mode_change(w, h, screen_bpp);
     wm_theme_negotiate(screen_bpp, wm_theme_safe_flag());
@@ -2464,6 +2554,7 @@ static void wm_load_default_wallpaper_if_needed(void) {
 }
 
 void wm_init(void){
+    for (int c = 0; c < WM_CLOSE_ANIM_MAX; c++) g_close_anims[c].active = 0;
     wm_gpu_compositor_init();
     wm_theme_init();
     wm_theme_assets_init();
@@ -3152,11 +3243,16 @@ static int wm_gpu_build_scene(wm_gpu_scene_t* sc, int full_redraw) {
         w->canvas_token = wm_gpu_hash_u32(2166136261u, (uint32_t)(uintptr_t)dw->canvas_kvirt);
         w->canvas_token = wm_gpu_hash_u32(w->canvas_token, dw->front_buf);
         w->canvas_token = wm_gpu_hash_u32(w->canvas_token, (uint32_t)dw->slot_bytes);
+        w->canvas_token = wm_gpu_hash_u32(w->canvas_token, dw->create_seq);
         if (dw->canvas_kvirt && !dw->shaded && dw->client_w > 0 && dw->client_h > 0) {
             w->pixels = (const uint8_t*)dw->canvas_kvirt +
                         (size_t)dw->front_buf * dw->slot_bytes;
         }
         w->title_dirty = 1;
+        w->open_veil_alpha = wm_open_veil_alpha(dw);
+        w->hover_anim[0] = dw->hover_anim[0];
+        w->hover_anim[1] = dw->hover_anim[1];
+        w->hover_anim[2] = dw->hover_anim[2];
         /* Capture and consume pending incremental client dirty rect. */
         uint64_t fl = wm_irq_save();
         int had_dirty = dw->present_dirty ? 1 : 0;
@@ -3189,6 +3285,23 @@ static int wm_gpu_build_scene(wm_gpu_scene_t* sc, int full_redraw) {
         }
     }
     sc->window_count = count;
+    if (wm_animations_enabled()) {
+        int cc = 0;
+        for (int c = 0; c < WM_CLOSE_ANIM_MAX && cc < WM_GPU_MAX_CLOSE_ANIMS; c++) {
+            wm_close_anim_t* ca = &g_close_anims[c];
+            if (!ca->active) continue;
+            int alpha = wm_close_anim_alpha(ca);
+            if (alpha <= 0) { ca->active = 0; continue; }
+            sc->close_anims[cc].active = 1;
+            sc->close_anims[cc].x = ca->x;
+            sc->close_anims[cc].y = ca->y;
+            sc->close_anims[cc].w = ca->w;
+            sc->close_anims[cc].h = ca->h;
+            sc->close_anims[cc].veil_alpha = (uint8_t)alpha;
+            cc++;
+        }
+        sc->close_anim_count = cc;
+    }
     return 1;
 }
 
@@ -3204,7 +3317,34 @@ static int wm_gpu_render_frame(unsigned char* v, int full_redraw) {
     return 1;
 }
 
+/* Close transition ghosts: a soft fading veil + top/bottom highlight lines
+ * over the rect the destroyed window used to occupy. */
+static void wm_draw_close_anims_cpu(unsigned char* v) {
+    if (!v || !wm_animations_enabled()) return;
+    for (int c = 0; c < WM_CLOSE_ANIM_MAX; c++) {
+        wm_close_anim_t* a = &g_close_anims[c];
+        if (!a->active) continue;
+        int alpha = wm_close_anim_alpha(a);
+        if (alpha <= 0) { a->active = 0; continue; }
+        int x = a->x, y = a->y, w = a->w, h = a->h;
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (x + w > screen_w) w = screen_w - x;
+        if (y + h > screen_h) h = screen_h - y;
+        if (w <= 0 || h <= 0) continue;
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, x, y, w, h,
+                            ((uint32_t)alpha << 24) | WM_GPU_ANIM_CLOSE_RGB);
+        int ba = alpha * 2;
+        if (ba > 255) ba = 255;
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, x, y, w, 1,
+                            ((uint32_t)ba << 24) | 0x00FFFFFFu);
+        cpu_blend_argb_rect(v, screen_pitch, screen_bpp, x, y + h - 1, w, 1,
+                            ((uint32_t)ba << 24) | 0x00D8E0F0u);
+    }
+}
+
 void wm_draw(unsigned char* v){
+    wm_gpu_compositor_service();
     if (v && wm_gpu_compositor_is_active()) {
         int full = redraw ? 1 : 0;
         if (full || g_gpu_client_dirty) {
@@ -3231,6 +3371,7 @@ void wm_draw(unsigned char* v){
         wm_render_desktop_background(v);
         wm_render_desktop_icons(v);
         draw_all(v);
+        wm_draw_close_anims_cpu(v);
         if (desktop_shell_is_active()) {
             wm_dyn_win_t* fsw = top_fullscreen_win();
             if (!fsw || g_fs_menubar_reveal || menu_open) {
@@ -3878,6 +4019,54 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 redraw = 1;
                 need_mr = 1;
             }
+        }
+        /* Step window open/close and glass-bead hover animations (Neko tiers
+         * only; Classic / safe / installer reset state). */
+        int anim_running = 0;
+        int anim_on = wm_animations_enabled();
+        for (int s = 0; s < WM_DYN_MAX; s++) {
+            wm_dyn_win_t* adw = &g_dyn_wins[s];
+            if (!adw->used) continue;
+            if (!anim_on) {
+                adw->open_anim_start = 0;
+                adw->hover_anim[0] = 0;
+                adw->hover_anim[1] = 0;
+                adw->hover_anim[2] = 0;
+                continue;
+            }
+            if (adw->open_anim_start) {
+                uint32_t now = wm_anim_now();
+                uint32_t el = now >= adw->open_anim_start ?
+                              now - adw->open_anim_start : 0;
+                /* Always request the final clean frame after clearing. */
+                anim_running = 1;
+                if (el >= WM_ANIM_TICKS) adw->open_anim_start = 0;
+            }
+            for (int b = 0; b < 3; b++) {
+                int target = (g_hover_btn_win == adw->win_id &&
+                              g_hover_btn == (b + 1)) ? WM_HOVER_ANIM_MAX : 0;
+                if ((int)adw->hover_anim[b] != target) {
+                    if ((int)adw->hover_anim[b] < target) adw->hover_anim[b]++;
+                    else adw->hover_anim[b]--;
+                    anim_running = 1;
+                }
+            }
+        }
+        if (!anim_on) {
+            for (int c = 0; c < WM_CLOSE_ANIM_MAX; c++) g_close_anims[c].active = 0;
+        } else {
+            uint32_t now = wm_anim_now();
+            for (int c = 0; c < WM_CLOSE_ANIM_MAX; c++) {
+                wm_close_anim_t* ca = &g_close_anims[c];
+                if (!ca->active) continue;
+                uint32_t el = now >= ca->start ? now - ca->start : 0;
+                anim_running = 1;
+                if (el >= WM_ANIM_TICKS) ca->active = 0;
+            }
+        }
+        if (anim_running) {
+            redraw = 1;
+            need_mr = 1;
         }
     }
 
@@ -5509,6 +5698,11 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
     dw->slot_bytes = slot_sz;
     strncpy(dw->title, desc->title, sizeof(dw->title) - 1);
     dw->title[sizeof(dw->title) - 1] = '\0';
+    dw->open_anim_start = wm_animations_enabled() ? wm_anim_now() : 0;
+    dw->create_seq = ++g_win_create_seq;
+    dw->hover_anim[0] = 0;
+    dw->hover_anim[1] = 0;
+    dw->hover_anim[2] = 0;
 
     size_t draw_off = (size_t)dw->back_buf * dw->slot_bytes;
     out_surf->pixels = (proc->exec_ring == 3)
@@ -5537,6 +5731,14 @@ int wm_pxe_win_destroy(uint32_t owner_pid, int win_id) {
     int slot = win_id - WM_DYN_BASE;
     if (slot < 0 || slot >= WM_DYN_MAX) return -1;
     if (!g_dyn_wins[slot].used || g_dyn_wins[slot].owner_pid != owner_pid) return -1;
+    wm_dyn_win_t* dw = &g_dyn_wins[slot];
+    if (wm_animations_enabled() && !g_shutting_down) {
+        int fs = win_is_fullscreen(dw);
+        int ww = fs ? dw->client_w : win_frame_w(dw->client_w);
+        int wh = fs ? dw->client_h :
+                 (dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h));
+        wm_close_anim_push(dw->x, dw->y, ww, wh);
+    }
     wm_pxe_destroy_slot(slot);
     return 0;
 }

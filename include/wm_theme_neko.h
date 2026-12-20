@@ -23,6 +23,7 @@ typedef struct {
     int btn_close_x, btn_min_x, btn_max_x, btn_y;
     int close_pressed, min_pressed, max_pressed;
     int hover_btn;           /* 0 none, 1 close, 2 min, 3 max */
+    int hover_anim[3];       /* 0..4 smooth bead hover progress (close/min/max) */
 } wm_neko_frame_t;
 
 /* Draw shadow + glass frame + title + bead buttons (no client pixels). */

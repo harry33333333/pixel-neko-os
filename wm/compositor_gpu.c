@@ -65,6 +65,7 @@ typedef struct {
     int have_icons;
     int icons_active;
     int force_full_next;
+    int suspend_pending;
     gpu_win_surf_t wins[WM_GPU_MAX_WINDOWS];
     int presented_once;
     /* Staging strip buffer for uploads / conversions / overlay strips. */
@@ -434,21 +435,34 @@ static void gpu_degrade(const char* reason) {
 void wm_gpu_compositor_init(void) {
     g_gpu_failed = 0;
     gpu_destroy_fixed();
+    g_gpu.suspend_pending = 0;
     g_gpu.presented_once = 0;
     g_gpu.have_bg = 0;
     g_gpu.have_icons = 0;
 }
 
 void wm_gpu_compositor_suspend(void) {
-    gpu_destroy_fixed();
+    /* Tier switches may run in a Ring 3 syscall thread while the compositor
+     * is mid-frame.  Defer the VRAM surface teardown to the next wm_draw()
+     * service point so no GPU command stream can reference a freed surface. */
+    g_gpu.suspend_pending = 1;
 }
 
 void wm_gpu_compositor_on_mode_change(int w, int h, int bpp) {
     (void)w;
     (void)h;
     (void)bpp;
+    g_gpu.suspend_pending = 1;
+    g_gpu.presented_once = 0;
+    g_gpu.force_full_next = 0;
+}
+
+void wm_gpu_compositor_service(void) {
+    if (!g_gpu.suspend_pending) return;
+    g_gpu.suspend_pending = 0;
     gpu_destroy_fixed();
     g_gpu.presented_once = 0;
+    g_gpu.force_full_next = 0;
 }
 
 /* Full-screen desktop layer uploads (rendered by wm.c into the backbuffer). */
@@ -721,6 +735,43 @@ static void gpu_clear_prev_overlays(void) {
     g_gpu.prev_valid = 0;
 }
 
+/* Smooth integer ARGB blend between normal and hover bead atlas bitmaps
+ * (progress 0..4, matching the CPU theme_neko.c animation). */
+static void gpu_blit_bead(uint32_t* strip, int sw, int sh_h,
+                          int bx, int by, int kind, int active, int pressed,
+                          int disabled, int progress) {
+    uint32_t tmp[WM_THEME_BTN_SIZE * WM_THEME_BTN_SIZE];
+    const uint32_t* bmp;
+    if (disabled) {
+        bmp = wm_theme_button_bitmap(kind, WM_THEME_BTN_DISABLED, 0);
+    } else if (pressed) {
+        bmp = wm_theme_button_bitmap(kind, WM_THEME_BTN_PRESSED, 1);
+    } else if (progress > 0) {
+        if (progress > 4) progress = 4;
+        const uint32_t* n = wm_theme_button_bitmap(kind, WM_THEME_BTN_NORMAL, active);
+        const uint32_t* h = wm_theme_button_bitmap(kind, WM_THEME_BTN_HOVER, 1);
+        int w = progress;
+        int total = WM_THEME_BTN_SIZE * WM_THEME_BTN_SIZE;
+        for (int i = 0; i < total; i++) {
+            uint32_t a = n[i], b = h[i];
+            uint32_t oa = (((a >> 24) & 0xFFu) * (uint32_t)(4 - w) +
+                           ((b >> 24) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+            uint32_t orr = (((a >> 16) & 0xFFu) * (uint32_t)(4 - w) +
+                            ((b >> 16) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+            uint32_t og = (((a >> 8) & 0xFFu) * (uint32_t)(4 - w) +
+                           ((b >> 8) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+            uint32_t ob = ((a & 0xFFu) * (uint32_t)(4 - w) +
+                           (b & 0xFFu) * (uint32_t)w + 2u) / 4u;
+            tmp[i] = (oa << 24) | (orr << 16) | (og << 8) | ob;
+        }
+        bmp = tmp;
+    } else {
+        bmp = wm_theme_button_bitmap(kind, WM_THEME_BTN_NORMAL, active);
+    }
+    gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by, bmp,
+                       WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+}
+
 static void gpu_render_title_strip(const wm_gpu_scene_t* sc,
                                    const wm_gpu_window_t* w,
                                    uint32_t* strip, int sw, int sh_h) {
@@ -728,40 +779,28 @@ static void gpu_render_title_strip(const wm_gpu_scene_t* sc,
     int active = w->active ? 1 : 0;
     /* Bead buttons */
     if (!w->no_close) {
-        int bx, by, kind, state;
+        int bx, by, kind;
         /* close */
         bx = w->btn_close_x - w->frame_x;
         by = w->btn_y - w->frame_y;
-        state = w->close_pressed ? WM_THEME_BTN_PRESSED :
-                (w->hover_btn == 1 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
-        if (!active && state == WM_THEME_BTN_NORMAL) {
-            /* atlas handles inactive tint via active flag */
-        }
-        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
-                           wm_theme_button_bitmap(WM_THEME_BTN_CLOSE, state, active),
-                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+        gpu_blit_bead(strip, sw, sh_h, bx, by, WM_THEME_BTN_CLOSE, active,
+                      w->close_pressed, 0, w->hover_anim[0]);
         /* zoom / restore */
         bx = w->btn_max_x - w->frame_x;
         by = w->btn_y - w->frame_y;
         if (w->can_maximize) {
             kind = w->maximized ? WM_THEME_BTN_RESTORE : WM_THEME_BTN_MAX;
-            state = w->max_pressed ? WM_THEME_BTN_PRESSED :
-                    (w->hover_btn == 3 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
+            gpu_blit_bead(strip, sw, sh_h, bx, by, kind, active,
+                          w->max_pressed, 0, w->hover_anim[2]);
         } else {
             kind = WM_THEME_BTN_MAX;
-            state = WM_THEME_BTN_DISABLED;
+            gpu_blit_bead(strip, sw, sh_h, bx, by, kind, active, 0, 1, 0);
         }
-        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
-                           wm_theme_button_bitmap(kind, state, active),
-                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
         /* collapse */
         bx = w->btn_min_x - w->frame_x;
         by = w->btn_y - w->frame_y;
-        state = w->min_pressed ? WM_THEME_BTN_PRESSED :
-                (w->hover_btn == 2 ? WM_THEME_BTN_HOVER : WM_THEME_BTN_NORMAL);
-        gpu_overlay_bitmap(strip, sw, sw, sh_h, bx, by,
-                           wm_theme_button_bitmap(WM_THEME_BTN_MIN, state, active),
-                           WM_THEME_BTN_SIZE, WM_THEME_BTN_SIZE);
+        gpu_blit_bead(strip, sw, sh_h, bx, by, WM_THEME_BTN_MIN, active,
+                      w->min_pressed, 0, w->hover_anim[1]);
     }
     /* Title text: ClearType Bold + soft glow, clipped between buttons. */
     if (w->title && w->title[0] && sh_h > 4) {
@@ -1049,6 +1088,12 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                    w->client_x, w->client_y,
                                    w->client_w, w->client_h, 0xFFFFFFFFu, 0u);
             }
+            if (w->open_veil_alpha > 0 && w->client_w > 0 && w->client_h > 0) {
+                ops->draw_quad_solid(w->client_x, w->client_y, w->client_w,
+                                     w->client_h,
+                                     ((uint32_t)w->open_veil_alpha << 24) |
+                                     WM_GPU_ANIM_OPEN_RGB);
+            }
             continue;
         }
         /* Real-time blurred glass frame (titlebar 23px + 2px border) via
@@ -1086,6 +1131,24 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                w->client_x, w->client_y, w->client_w,
                                w->client_h, 0xFFFFFFFFu, 0u);
         }
+        if (w->open_veil_alpha > 0 && w->frame_w > 0 && w->frame_h > 0) {
+            ops->draw_quad_solid(w->frame_x, w->frame_y, w->frame_w, w->frame_h,
+                                 ((uint32_t)w->open_veil_alpha << 24) |
+                                 WM_GPU_ANIM_OPEN_RGB);
+        }
+    }
+
+    /* Closing window ghosts: fading veil + top/bottom highlight bars. */
+    for (int c = 0; c < sc->close_anim_count && c < WM_GPU_MAX_CLOSE_ANIMS; c++) {
+        const wm_gpu_close_anim_t* ca = &sc->close_anims[c];
+        if (!ca->active || ca->veil_alpha == 0 || ca->w <= 0 || ca->h <= 0) continue;
+        ops->draw_quad_solid(ca->x, ca->y, ca->w, ca->h,
+                             ((uint32_t)ca->veil_alpha << 24) | WM_GPU_ANIM_CLOSE_RGB);
+        uint32_t ba = (uint32_t)ca->veil_alpha * 2u;
+        if (ba > 255u) ba = 255u;
+        ops->draw_quad_solid(ca->x, ca->y, ca->w, 1, (ba << 24) | 0x00FFFFFFu);
+        ops->draw_quad_solid(ca->x, ca->y + ca->h - 1, ca->w, 1,
+                             (ba << 24) | 0x00D8E0F0u);
     }
 
     /* Step 5: 24px menubar glass + highlight/separator lines */
@@ -1136,6 +1199,10 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
 int wm_gpu_compositor_render(const wm_gpu_scene_t* sc) {
     if (!sc || sc->screen_w <= 0 || sc->screen_h <= 0 || sc->bpp != 32) return 0;
     if (!wm_gpu_compositor_is_ready()) return 0;
+    if (g_gpu.suspend_pending) {
+        g_gpu.suspend_pending = 0;
+        gpu_destroy_fixed();
+    }
     if (!gpu_ensure_fixed(sc->screen_w, sc->screen_h)) {
         gpu_degrade("GPU surface allocation failed");
         return 0;

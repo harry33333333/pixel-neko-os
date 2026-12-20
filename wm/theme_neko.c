@@ -197,8 +197,25 @@ void wm_neko_draw_hover_item(unsigned char* buf, int x, int y, int w, int h) {
     rounded_fill_argb(buf, x, y, w, h, 4, NEKO_HOVER_ARG);
 }
 
+/* Pure integer ARGB lerp between the normal and hover bead atlas bitmaps
+ * (progress 0..4 = 3-4 frame smooth hover glow/fade). */
+static uint32_t neko_lerp_argb(uint32_t a, uint32_t b, int extra) {
+    if (extra <= 0) return a;
+    int w = extra > 4 ? 4 : extra;
+    uint32_t oa = (((a >> 24) & 0xFFu) * (uint32_t)(4 - w) +
+                   ((b >> 24) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+    uint32_t or_ = (((a >> 16) & 0xFFu) * (uint32_t)(4 - w) +
+                    ((b >> 16) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+    uint32_t og = (((a >> 8) & 0xFFu) * (uint32_t)(4 - w) +
+                   ((b >> 8) & 0xFFu) * (uint32_t)w + 2u) / 4u;
+    uint32_t ob = ((a & 0xFFu) * (uint32_t)(4 - w) +
+                   (b & 0xFFu) * (uint32_t)w + 2u) / 4u;
+    return (oa << 24) | (or_ << 16) | (og << 8) | ob;
+}
+
 static void draw_bead_button(unsigned char* buf, int kind, int x, int y,
-                             int pressed, int hovered, int active, int disabled) {
+                             int pressed, int hovered, int active, int disabled,
+                             int hover_progress) {
     int state;
     int bmp_active = active;
     if (disabled) {
@@ -207,13 +224,18 @@ static void draw_bead_button(unsigned char* buf, int kind, int x, int y,
     } else if (pressed) {
         state = WM_THEME_BTN_PRESSED;
         bmp_active = 1;
-    } else if (hovered) {
-        state = WM_THEME_BTN_HOVER;
-        bmp_active = 1; /* hovering restores colour on inactive windows */
     } else {
+        /* Smooth hover is driven by hover_progress (normal <-> hover). */
+        (void)hovered;
         state = WM_THEME_BTN_NORMAL;
     }
     const uint32_t* bmp = wm_theme_button_bitmap(kind, state, bmp_active);
+    const uint32_t* bmp_hover = NULL;
+    if (!disabled && !pressed && hover_progress > 0) {
+        if (hover_progress > 4) hover_progress = 4;
+        bmp = wm_theme_button_bitmap(kind, WM_THEME_BTN_NORMAL, active);
+        bmp_hover = wm_theme_button_bitmap(kind, WM_THEME_BTN_HOVER, 1);
+    }
     int pitch = screen_pitch;
     int bpp = screen_bpp;
     for (int py = 0; py < WM_THEME_BTN_SIZE; py++) {
@@ -223,6 +245,10 @@ static void draw_bead_button(unsigned char* buf, int kind, int x, int y,
             int sx = x + px;
             if (sx < 0 || sx >= screen_w) continue;
             uint32_t p = bmp[py * WM_THEME_BTN_SIZE + px];
+            if (bmp_hover) {
+                p = neko_lerp_argb(p, bmp_hover[py * WM_THEME_BTN_SIZE + px],
+                                   hover_progress);
+            }
             uint32_t a = (p >> 24) & 0xFFu;
             if (a == 0u) continue;
             cpu_blend_argb_pixel(buf, pitch, bpp, sx, sy, p);
@@ -324,18 +350,20 @@ void wm_neko_draw_window(unsigned char* buf, const wm_neko_frame_t* f,
         int hover_min = (f->hover_btn == 2);
         int hover_max = (f->hover_btn == 3);
         draw_bead_button(buf, WM_THEME_BTN_CLOSE, f->btn_close_x, f->btn_y,
-                         f->close_pressed, hover_close, f->active, 0);
+                         f->close_pressed, hover_close, f->active, 0,
+                         f->hover_anim[0]);
         if (f->can_maximize) {
             draw_bead_button(buf,
                              f->maximized ? WM_THEME_BTN_RESTORE : WM_THEME_BTN_MAX,
                              f->btn_max_x, f->btn_y, f->max_pressed, hover_max,
-                             f->active, 0);
+                             f->active, 0, f->hover_anim[2]);
         } else {
             draw_bead_button(buf, WM_THEME_BTN_MAX, f->btn_max_x, f->btn_y,
-                             0, 0, f->active, 1);
+                             0, 0, f->active, 1, 0);
         }
         draw_bead_button(buf, WM_THEME_BTN_MIN, f->btn_min_x, f->btn_y,
-                         f->min_pressed, hover_min, f->active, 0);
+                         f->min_pressed, hover_min, f->active, 0,
+                         f->hover_anim[1]);
     }
     (void)clamp_int;
 }

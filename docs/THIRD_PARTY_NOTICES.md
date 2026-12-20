@@ -209,3 +209,21 @@ Reference sources:
 
 - `https://github.com/X11Libre/xf86-video-mach64`
 - `https://github.com/X11Libre/xf86-video-nv`
+
+## 5. 硬件洁净室参考（无第三方代码）
+
+本项目 26A450a 引入的 Tier 2（Neko Crystal）GPU 实时模糊合成后端完全为洁净室实现，未复制、未移植、未链接任何上游驱动源码，尤其不包含任何 GPL / LGPL 代码：
+
+- **NVIDIA NV40 / NV43 3D 管线**（`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/nvg7x/nv43_shaders.h`）：NV40 寄存器与 FIFO 方法编号、NV40 FP30 微码指令编码、顶点/纹理格式及线性 NPOT 纹理约束等硬件接口信息，参考 [Envytools](https://github.com/envytools/envytools)（MIT 许可）公开的逆向硬件文档规范及 X.Org `xf86-video-nv`（MIT）的既有 2D/显示时序参考（见第 4 节）。4 段 FP30 预汇编微码（`fp_solid`、`fp_tex_tint`、`fp_blur_separable`、`fp_crystal_glass`）、64×64 圆角/高光图集、4-Pass 可分离高斯模糊流水线与离屏回读自检均为本项目独立编写的纯整数代码。
+- **VMware SVGA3D**（`drivers/pdv/vmwgfx/svga3d.inc`、`drivers/pdv/vmwgfx/svga3d_shaders.h`）：依据 VMware 公开的 **MIT 许可** SVGA3D 硬件规范（Legacy `SVGA_3D_CMD_*` 接口与 GBObjects / MOB / STDU 接口、DX9 SM2.0 着色器字节码格式）独立实现；5 段 DX9 SM2.0 字节码着色器（1 个直通顶点着色器 + 4 个像素着色器）由本项目以整数 token 手工构造，未使用外部着色器编译器产物或第三方源码。
+- **能力门控与故障隔离**：上述两个后端仅在各自的离屏 3D 自检（含真实模糊 Pass + `crystal_glass` 合成回读）全部通过后，才向合成器上报 `PDV_GFX_CAP_DWM_BLUR` 并启用 `Neko Crystal` / `VMware SVGA 3D` 名称；任何 FIFO 超时、校验失败或中断故障都会清零全部 3D DWM 能力并安全回退至 2D（`VMware SVGA II (3D Fallback)` 或 NV43 2D/光标路径）与 Tier 1 `Neko Basic`。
+
+## 6. 项目自有资产（MIT 许可）
+
+以下资产均为项目自有原创产物，不含第三方受版权保护的素材，随项目以 **MIT License**（`Copyright (c) 2026 Virtual_Desktop`）发布：
+
+- **默认壁纸 `system/wallpapers/neko_aurora.png`**：1920×1200、24-bit RGB PNG（2,288,225 字节），粉蓝丝绸极光与晶体折射光点主题，用于 `Neko Crystal` / `Neko Basic` 内置主题的默认桌面背景。
+- **系统开关机音效 `system/sounds/startup.wav`（529,244 字节，约 3.0 秒）与 `system/sounds/shutdown.wav`（352,844 字节，约 2.0 秒）**：由仓库内脚本 `scripts/gen_system_sounds.py` 生成。该脚本仅依赖 Python 标准库（`math` / `struct` / `wave` 等），通过程序化加法合成、ADSR 包络整形与小规模立体声延迟混响计算全部采样（44.1 kHz、16-bit 有符号 PCM、立体声，单文件 ≤ 700 KiB），无任何第三方音频素材；生成脚本与生成产物以 MIT 协议随项目发布，可随时复现（`python3 scripts/gen_system_sounds.py --check`）。
+- **内置主题文件 `system/themes/Neko Crystal.pth`、`system/themes/Neko Basic.pth`、`system/themes/Classic.pth`**：项目自有 UTF-8 INI 主题描述文件（`author=Virtual_Desktop`），并以内核/libpxe 内置副本形式供只读介质（LiveCD / ISO9660 / 安装器）使用。
+
+> 第三方字体资产（`system/fonts/NotoSans*.ttf`，SIL OFL 1.1）与第三方开源组件见本文件 §1；均不属于本节自有资产。

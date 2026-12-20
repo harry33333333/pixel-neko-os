@@ -18,6 +18,17 @@
 #define WM_GPU_MAX_MENU_LABELS 8
 #define WM_GPU_MAX_POPUPS      2
 #define WM_GPU_MAX_POPUP_ITEMS 16
+#define WM_GPU_MAX_CLOSE_ANIMS 4
+
+/* Window open/close transition veil colours (pure integer fade). */
+#define WM_GPU_ANIM_OPEN_RGB   0x00E8F0FFu
+#define WM_GPU_ANIM_CLOSE_RGB  0x0032405Au
+
+typedef struct {
+    int active;
+    int x, y, w, h;
+    uint8_t veil_alpha;
+} wm_gpu_close_anim_t;
 
 typedef struct {
     int used;
@@ -35,6 +46,10 @@ typedef struct {
     int no_close;
     int hover_btn;
     int close_pressed, min_pressed, max_pressed;
+    /* Smooth glass-bead hover progress 0..4 (close, collapse, zoom). */
+    int hover_anim[3];
+    /* Window open fade veil alpha 0..255 (0 = no animation). */
+    int open_veil_alpha;
     /* Button positions in screen coordinates (same convention as
      * wm_neko_frame_t used by the CPU trail drawing path). */
     int btn_close_x, btn_min_x, btn_max_x, btn_y;
@@ -100,6 +115,8 @@ typedef struct {
     const char* hint_text;
     int notice_x, notice_y;
     const char* notice_text;
+    int close_anim_count;
+    wm_gpu_close_anim_t close_anims[WM_GPU_MAX_CLOSE_ANIMS];
     int window_count;
     wm_gpu_window_t windows[WM_GPU_MAX_WINDOWS];
 } wm_gpu_scene_t;
@@ -116,6 +133,8 @@ int  wm_gpu_compositor_is_active(void);
 void wm_gpu_compositor_init(void);
 void wm_gpu_compositor_suspend(void);
 void wm_gpu_compositor_on_mode_change(int w, int h, int bpp);
+/* Process deferred surface teardown at a safe compositor frame boundary. */
+void wm_gpu_compositor_service(void);
 
 /* Full-screen desktop layers rendered by the shell into the CPU backbuffer
  * and uploaded to their GPU surfaces (only when their signatures change). */
