@@ -1,6 +1,7 @@
 #ifndef WALLPAPER_H
 #define WALLPAPER_H
 
+#include <stdint.h>
 #include "image_dec.h"
 
 typedef enum {
@@ -21,5 +22,14 @@ const char* wallpaper_get_mode_name(wallpaper_mode_t mode);
 
 // Render wallpaper into desktop backbuffer
 void wallpaper_render(unsigned char* backbuf, int sw, int sh, int sbpp, int spitch);
+
+/* ---- Offline wallpaper blur cache (Neko Basic §4.4) --------------------
+ * Screen-sized XRGB8888 copy of the wallpaper processed with a 1/4
+ * downsample + 3x integer box blur (r=6) + 8.8 fixed-point bilinear
+ * upsample + 1-LSB ordered dither.  Only allocated when an image wallpaper
+ * is active, g_theme.glass is true and bpp >= 16. Pure integer. */
+int  wallpaper_ensure_blur_cache(int sw, int sh, int sbpp);
+void wallpaper_invalidate_blur_cache(void);
+const uint32_t* wallpaper_get_blur_cache(int* out_w, int* out_h);
 
 #endif // WALLPAPER_H

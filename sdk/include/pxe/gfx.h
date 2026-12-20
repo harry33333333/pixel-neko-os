@@ -37,13 +37,39 @@ void pxe_draw_text_ttf(const pxe_win_surface_t* surf, int x, int y,
                        int size_px, uint32_t flags);
 int  pxe_text_width_ttf(const char* text, int size_px, uint32_t flags);
 
-/* Classic Mac Platinum / Win9x 3D UI Widgets */
+/* Classic Mac Platinum / Win9x 3D UI Widgets.
+ * When pxe_ui_theme_active() != PXE_THEME_TIER_CLASSIC and the surface is a
+ * truecolour RGB32 canvas, these render the modern Neko look (4px rounded
+ * soft buttons with ClearType labels, flat 1px light-grey borders and rounded
+ * scrollbars).  Classic theme and PAL8 (8bpp) canvases keep the original
+ * Platinum appearance unchanged. */
 void pxe_draw_bevel_box(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         int sunken, uint32_t fill_col);
 void pxe_draw_button(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                      const char* label, int pressed, int enabled);
 void pxe_draw_scrollbar(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         int offset, int visible_rows, int total_rows);
+
+/* Optional widget states for the *_ex variants (Neko modern look). */
+#define PXE_BTN_STATE_NORMAL   0u
+#define PXE_BTN_STATE_HOVER    (1u << 0) /* highlight / hover fill */
+#define PXE_BTN_STATE_PRESSED  (1u << 1) /* pressed fill */
+
+/* Extended modern-aware widget entry points (classic fallback included). */
+void pxe_draw_button_ex(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                        const char* label, uint32_t state, int enabled);
+void pxe_draw_scrollbar_ex(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                           int offset, int visible_rows, int total_rows,
+                           int thumb_pressed);
+
+/* Lightweight WM theme tier probe (PXE_THEME_TIER_* in <pxe/abi.h>).
+ * The value comes from pxe_basic_sysinfo_t.ui_theme_active and is cached so
+ * widget drawing does not issue a syscall per control; it is refreshed at
+ * most every ~100 ms so a theme switch made in the control panel is picked
+ * up by already running applications.  pxe_ui_theme_invalidate() forces an
+ * immediate refresh on the next call (e.g. on window activation). */
+uint32_t pxe_ui_theme_active(void);
+void     pxe_ui_theme_invalidate(void);
 
 static inline int pxe_point_in_rect(int px, int py, int rx, int ry, int rw, int rh) {
     return px >= rx && px < rx + rw && py >= ry && py < ry + rh;

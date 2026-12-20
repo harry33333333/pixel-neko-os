@@ -16,6 +16,11 @@ static void get_win_geom(int id, int* rx, int* ry, int* rw, int* rh, int* vis, i
 #include "audio.h"
 #include "wallpaper.h"
 #include "wm_theme.h"
+#include "wm_theme_assets.h"
+#include "compositor_cpu.h"
+#include "wm_theme_neko.h"
+#include "image_dec.h"
+#include "log.h"
 #include "speaker.h"
 #include "input.h"
 #include "keyboard.h"
@@ -136,6 +141,24 @@ static wm_dyn_win_t g_dyn_wins[WM_DYN_MAX];
 static volatile int g_pxe_present_dirty = 0;
 static volatile int g_pxe_layout_dirty = 0;
 static int g_fs_menubar_reveal = 0;
+/* Geometry generation: bumped whenever window geometry / Z-order changes so
+ * compositor_cpu.c can reuse cached occluder spans. */
+static volatile uint32_t g_geom_generation = 1;
+/* Last pointer position (for menubar/button hover states) and hovered title
+ * bar bead: 0 none, 1 close, 2 collapse, 3 zoom. */
+static int g_mouse_x = -1;
+static int g_mouse_y = -1;
+static int g_hover_btn_win = -1;
+static int g_hover_btn = 0;
+
+static inline void wm_bump_geom_generation(void) {
+    g_geom_generation++;
+    if (g_geom_generation == 0) g_geom_generation = 1;
+    cpu_compositor_reset_cache();
+}
+static inline int wm_is_neko_theme(void) {
+    return g_theme.tier != WM_THEME_CLASSIC;
+}
 
 static inline int win_is_fullscreen(const wm_dyn_win_t* dw) {
     return dw && dw->win_state == PXE_WIN_STATE_FULLSCREEN;
@@ -166,9 +189,16 @@ static inline int win_btn_close_x(int wx) {
     return wx + g_theme.btn_margin;
 }
 static inline int win_btn_min_x(int wx, int ww) {
+    if (wm_is_neko_theme()) {
+        /* Neko (§3.4): zoom is the outermost right bead, collapse sits left. */
+        return wx + ww - g_theme.btn_margin - g_theme.btn_size * 2 - g_theme.btn_gap;
+    }
     return wx + ww - g_theme.btn_margin - g_theme.btn_size;
 }
 static inline int win_btn_max_x(int wx, int ww) {
+    if (wm_is_neko_theme()) {
+        return wx + ww - g_theme.btn_margin - g_theme.btn_size;
+    }
     /* Gap between the two right-hand hit boxes: btn_gap - 2 (Classic: 14px
      * pitch -> ww-30 / ww-16). */
     int gap = g_theme.btn_gap - WM_TITLE_BTN_GAP_INSET;
@@ -176,7 +206,7 @@ static inline int win_btn_max_x(int wx, int ww) {
     return win_btn_min_x(wx, ww) - g_theme.btn_size - gap;
 }
 static inline int win_btn_draw_y(int wy) {
-    int draw_size = g_theme.btn_size - 1;
+    int draw_size = wm_is_neko_theme() ? g_theme.btn_size : (g_theme.btn_size - 1);
     if (draw_size < 1) draw_size = 1;
     return wy + (g_theme.titlebar_h - draw_size) / 2;
 }
@@ -297,6 +327,7 @@ void bring_to_top(int id) {
         for (int j = i; j < WM_Z_COUNT - 1; j++) z_order[j] = z_order[j + 1];
         z_order[WM_Z_COUNT - 1] = id;
     }
+    wm_bump_geom_generation();
 }
 
 static int top_visible_win_id(void) {
@@ -424,11 +455,58 @@ static int format_clock_text(char* out, int capacity) {
     return used;
 }
 
-static void notification_volume_span(int* out_x, int* out_width) {
+static int wm_menu_font_px(void) {
+    return g_theme.menu_font_px > 0 ? g_theme.menu_font_px : 13;
+}
+
+static uint32_t wm_ttf_flags(uint32_t flags) {
+    if (screen_bpp >= 24) flags |= FONT_FLAG_CLEARTYPE;
+    else flags |= FONT_FLAG_GRAYSCALE;
+    return flags;
+}
+
+static int wm_menu_text_width(const char* text) {
+    if (!text) return 0;
+    if (!g_theme.glass) return font_text_width(text);
+    int w = font_measure_text_ttf(text, wm_menu_font_px(), wm_ttf_flags(FONT_FLAG_GLOW));
+    if (w <= 0) w = font_text_width(text);
+    return w;
+}
+
+/* Text in menubar/popup context: Classic keeps the exact font_draw_text path;
+ * Neko draws 13px ClearType dark text (#1E1E28) with white glow. */
+static void wm_text_pal(unsigned char* v, int x, int y, const char* text, int pal) {
+    if (g_theme.glass) {
+        uint32_t rgb = (pal == 8) ? 0x008A8A94u : 0x001E1E28u;
+        font_draw_text_ttf(v, x, y, text, rgb, wm_menu_font_px(),
+                           wm_ttf_flags(FONT_FLAG_GLOW));
+    } else {
+        font_draw_text(v, x, y, text, (unsigned char)pal);
+    }
+}
+
+static int wm_tray_y0(void) {
+    return g_theme.glass ? ((g_theme.menubar_h - 16) / 2) : 2;
+}
+
+static int wm_bar_text_y(void) {
+    if (!g_theme.glass) return 2;
+    int y = (g_theme.menubar_h - wm_menu_font_px()) / 2 + 1;
+    return y < 2 ? 2 : y;
+}
+
+static int wm_clock_x(int* out_width) {
     char clock_text[32];
     int clock_length = format_clock_text(clock_text, sizeof(clock_text));
-    int clock_x = screen_w - clock_length * 8 - 10;
-    if (clock_x < 24) clock_x = 24;
+    int w = g_theme.glass ? wm_menu_text_width(clock_text) : clock_length * 8;
+    if (out_width) *out_width = w;
+    int x = screen_w - w - 10;
+    if (x < 24) x = 24;
+    return x;
+}
+
+static void notification_volume_span(int* out_x, int* out_width) {
+    int clock_x = wm_clock_x(NULL);
     int x = clock_x - 28;
     if (x < 18) x = 18;
     if (out_x) *out_x = x;
@@ -503,7 +581,7 @@ static void draw_net_indicator(unsigned char* v) {
     if (!info.present) return;
 
     int icon_x = x + (w - 20) / 2;
-    int icon_y = 2;
+    int icon_y = wm_tray_y0();
 
     if (info.type == NEKO_NET_IFACE_TYPE_WIFI) {
         if (info.link_up && info.wifi_enabled) {
@@ -572,8 +650,8 @@ static void draw_ime_indicator(unsigned char* v) {
     bool zh = ime_is_enabled();
     unsigned char bg = zh ? 1 : 7;
     unsigned char fg = zh ? 15 : 0;
-    int ime_y0 = 2;
-    int ime_y1 = g_theme.menubar_h - 3;
+    int ime_y0 = g_theme.glass ? wm_tray_y0() : 2;
+    int ime_y1 = g_theme.glass ? (ime_y0 + 15) : (g_theme.menubar_h - 3);
     for (int yy = ime_y0; yy <= ime_y1; yy++) {
         for (int xx = ime_x; xx < ime_x + ime_w; xx++) PUT_PIXEL(v, xx, yy, bg);
     }
@@ -673,18 +751,22 @@ static void draw_volume_popup(unsigned char* v) {
     if (!volume_popup_open) return;
     int x = 0, y = 0, w = 0, h = 0;
     notification_volume_panel(&x, &y, &w, &h);
-    for (int py = y; py < y + h && py < screen_h; py++) {
-        for (int px = x; px < x + w && px < screen_w; px++) {
-            PUT_PIXEL(v, px, py, 15);
+    if (g_theme.glass) {
+        wm_neko_draw_glass_popup(v, x, y, w, h);
+    } else {
+        for (int py = y; py < y + h && py < screen_h; py++) {
+            for (int px = x; px < x + w && px < screen_w; px++) {
+                PUT_PIXEL(v, px, py, 15);
+            }
         }
-    }
-    for (int px = x; px < x + w; px++) {
-        PUT_PIXEL(v, px, y, 0);
-        PUT_PIXEL(v, px, y + h - 1, 0);
-    }
-    for (int py = y; py < y + h; py++) {
-        PUT_PIXEL(v, x, py, 0);
-        PUT_PIXEL(v, x + w - 1, py, 0);
+        for (int px = x; px < x + w; px++) {
+            PUT_PIXEL(v, px, y, 0);
+            PUT_PIXEL(v, px, y + h - 1, 0);
+        }
+        for (int py = y; py < y + h; py++) {
+            PUT_PIXEL(v, x, py, 0);
+            PUT_PIXEL(v, x + w - 1, py, 0);
+        }
     }
 
     char volume_text[12];
@@ -707,7 +789,12 @@ static void draw_volume_popup(unsigned char* v) {
         volume_text[2] = '%';
         volume_text[3] = '\0';
     }
-    font_draw_text(v, x + 13, y + 6, volume_text, 0);
+    if (g_theme.glass) {
+        font_draw_text_ttf(v, x + 13, y + 6, volume_text, 0x001E1E28u,
+                           wm_menu_font_px(), wm_ttf_flags(FONT_FLAG_GLOW));
+    } else {
+        font_draw_text(v, x + 13, y + 6, volume_text, 0);
+    }
 
     int track_x = x + 24;
     int track_y = y + 28;
@@ -1485,7 +1572,64 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
     }
 }
 
-static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active) {
+static void wm_build_neko_frame(wm_neko_frame_t* f, const wm_dyn_win_t* dw,
+                                int win_id, int active) {
+    int ww = win_frame_w(dw->client_w);
+    int wh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
+    memset(f, 0, sizeof(*f));
+    f->x = dw->x;
+    f->y = dw->y;
+    f->w = ww;
+    f->h = wh;
+    f->client_w = dw->client_w;
+    f->client_h = dw->client_h;
+    f->shaded = dw->shaded ? 1 : 0;
+    f->active = active ? 1 : 0;
+    f->resizable = (dw->flags & PXE_WIN_RESIZABLE) ? 1 : 0;
+    f->can_maximize = win_can_maximize(dw) ? 1 : 0;
+    f->maximized = win_is_maximized(dw) ? 1 : 0;
+    f->no_close = (dw->flags & PXE_WIN_NO_CLOSE) ? 1 : 0;
+    f->btn_close_x = win_btn_close_x(dw->x);
+    f->btn_min_x = win_btn_min_x(dw->x, ww);
+    f->btn_max_x = win_btn_max_x(dw->x, ww);
+    f->btn_y = win_btn_draw_y(dw->y);
+    f->close_pressed = (clp && (clw - 1) == win_id) ? 1 : 0;
+    f->min_pressed = (mip && (miw - 1) == win_id) ? 1 : 0;
+    f->max_pressed = (mxp && (mxw - 1) == win_id) ? 1 : 0;
+    f->hover_btn = (g_hover_btn_win == win_id) ? g_hover_btn : 0;
+}
+
+/* Collect the opaque rectangles of all windows below z_idx in Z-order. */
+static void wm_collect_below_rects(int z_idx, cpu_rect_t* out, int* out_count) {
+    int n = 0;
+    for (int j = 0; j < z_idx && j < WM_Z_COUNT; j++) {
+        int id = z_order[j];
+        if (id < WM_DYN_BASE || id >= WM_DYN_BASE + WM_DYN_MAX) continue;
+        const wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
+        if (!dw->used) continue;
+        if (win_is_fullscreen(dw)) {
+            if (n < CPU_GLASS_MAX_OCCLUDERS) {
+                out[n].x = dw->x;
+                out[n].y = dw->y;
+                out[n].w = dw->client_w;
+                out[n].h = dw->client_h;
+                n++;
+            }
+            continue;
+        }
+        if (n < CPU_GLASS_MAX_OCCLUDERS) {
+            out[n].x = dw->x;
+            out[n].y = dw->y;
+            out[n].w = win_frame_w(dw->client_w);
+            out[n].h = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
+            n++;
+        }
+    }
+    if (out_count) *out_count = n;
+}
+
+static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active,
+                            const cpu_rect_t* below, int below_count, int win_id) {
     int fs = win_is_fullscreen(dw);
     int ww_cur = fs ? dw->client_w : win_frame_w(dw->client_w);
     int wh_cur = fs ? dw->client_h : (dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h));
@@ -1493,8 +1637,15 @@ static void blit_dyn_window(unsigned char* v, const wm_dyn_win_t* dw, int active
     int is_rs = (!fs && (dw->flags & PXE_WIN_RESIZABLE)) ? 1 : 0;
 
     if (!fs) {
-        window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, is_rs, active, no_cl,
-                  win_can_maximize(dw));
+        if (g_theme.glass) {
+            wm_neko_frame_t f;
+            wm_build_neko_frame(&f, dw, win_id, active);
+            wm_neko_draw_window(v, &f, dw->title, below, below_count,
+                                g_geom_generation);
+        } else {
+            window_ex(v, dw->x, dw->y, dw->title, ww_cur, wh_cur, is_rs, active, no_cl,
+                      win_can_maximize(dw));
+        }
     }
     blit_dyn_client_rect(v, dw, 0, 0, dw->client_w, dw->client_h);
 }
@@ -1671,7 +1822,7 @@ static wm_dyn_win_t* get_active_pxe_menubar_win(void) {
 static void get_pxe_menu_span(const pxe_menu_bar_t* mb, int idx, int* out_x, int* out_w) {
     int cur_x = 30;
     for (int i = 0; i < mb->menu_count && i < PXE_MAX_MENUS; i++) {
-        int tw = font_text_width(mb->menus[i].title) + 16;
+        int tw = wm_menu_text_width(mb->menus[i].title) + 16;
         if (tw < 40) tw = 40;
         if (i == idx) {
             *out_x = cur_x;
@@ -1693,7 +1844,10 @@ static void draw_others(unsigned char* v, int dgw)
         if (id >= WM_DYN_BASE && id < WM_DYN_BASE + WM_DYN_MAX) {
             const wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
             if (dw->used) {
-                blit_dyn_window(v, dw, (active_win == id));
+                cpu_rect_t below[CPU_GLASS_MAX_OCCLUDERS];
+                int below_count = 0;
+                wm_collect_below_rects(i, below, &below_count);
+                blit_dyn_window(v, dw, (active_win == id), below, below_count, id);
                 scheduler_compositor_pointer_checkpoint();
             }
         }
@@ -1707,6 +1861,10 @@ static void draw_all(unsigned char* v)
 
 static void draw_menu_popup(unsigned char* v, int x, int y, int w, int h)
 {
+    if (g_theme.glass) {
+        wm_neko_draw_glass_popup(v, x, y, w, h);
+        return;
+    }
     for(int py = y; py < y + h && py < screen_h; py++) {
         for(int px = x; px < x + w && px < screen_w; px++) {
             PUT_PIXEL(v, px, py, 15);
@@ -1801,10 +1959,21 @@ static void draw_net_tooltip(unsigned char* v) {
     int box_h = line2[0] ? 42 : 26;
     int tip_y = g_theme.menubar_h + 2;
     draw_menu_popup(v, box_x, tip_y, box_w, box_h);
-    font_draw_text(v, box_x + 6, tip_y + 4, line1, 0);
+    wm_text_pal(v, box_x + 6, tip_y + 4, line1, 0);
     if (line2[0]) {
-        font_draw_text(v, box_x + 6, tip_y + 20, line2, 0);
+        wm_text_pal(v, box_x + 6, tip_y + 20, line2, 0);
     }
+}
+
+static void wm_menu_popup_hover(unsigned char* v, int px, int py, int pw,
+                                int cnt, int item_y) {
+    if (!g_theme.glass) return;
+    (void)py;
+    if (g_mouse_x < px || g_mouse_x >= px + pw) return;
+    if (g_mouse_y < item_y || g_mouse_y >= item_y + cnt * 18) return;
+    int idx = (g_mouse_y - item_y) / 18;
+    if (idx < 0 || idx >= cnt) return;
+    wm_neko_draw_hover_item(v, px + 2, item_y + idx * 18 - 1, pw - 4, 16);
 }
 
 static void draw_menubar(unsigned char* v)
@@ -1816,9 +1985,14 @@ static void draw_menubar(unsigned char* v)
     int item_y = popup_y + 4;
     int hl_y0 = 2;
     int hl_y1 = mb_h - 3;
+    int text_y = wm_bar_text_y();
 
-    for(int y=0; y<mb_h; y++) for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, y, 15);
-    for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, mb_h, 0);
+    if (g_theme.glass) {
+        wm_neko_draw_menubar_glass(v, mb_h);
+    } else {
+        for(int y=0; y<mb_h; y++) for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, y, 15);
+        for(int x=0; x<screen_w; x++) PUT_PIXEL(v, x, mb_h, 0);
+    }
     int logo_y0 = (mb_h - 12) / 2;
     for(int y=logo_y0; y<logo_y0+12; y++) for(int x=10; x<22; x++) PUT_PIXEL(v, x, y, (y/2)%6+1);
 
@@ -1833,24 +2007,29 @@ static void draw_menubar(unsigned char* v)
             int mx_pos = 0, mw = 0;
             get_pxe_menu_span(mb, m, &mx_pos, &mw);
             if (menu_open && menu_index == m) {
-                for (int y = hl_y0; y <= hl_y1; y++) {
-                    for (int x = mx_pos - 4; x < mx_pos + mw - 4 && x < screen_w; x++) {
-                        PUT_PIXEL(v, x, y, 1);
+                if (g_theme.glass) {
+                    wm_neko_draw_hover_item(v, mx_pos - 4, 2, mw, mb_h - 4);
+                } else {
+                    for (int y = hl_y0; y <= hl_y1; y++) {
+                        for (int x = mx_pos - 4; x < mx_pos + mw - 4 && x < screen_w; x++) {
+                            PUT_PIXEL(v, x, y, 1);
+                        }
                     }
                 }
-                font_draw_text(v, mx_pos + 4, 2, mb->menus[m].title, 15);
+                wm_text_pal(v, mx_pos + 4, text_y, mb->menus[m].title, 15);
             } else {
-                font_draw_text(v, mx_pos + 4, 2, mb->menus[m].title, 0);
+                wm_text_pal(v, mx_pos + 4, text_y, mb->menus[m].title, 0);
             }
         }
         if (menu_open) {
             if (menu_index == 4) {
                 draw_menu_popup(v, 4, popup_y, 176, 5*18+4);
-                font_draw_text(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
-                font_draw_text(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
-                font_draw_text(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
-                font_draw_text(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                wm_menu_popup_hover(v, 4, popup_y, 176, 5, item_y);
+                wm_text_pal(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
+                wm_text_pal(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
+                wm_text_pal(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
+                wm_text_pal(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                wm_text_pal(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             } else if (menu_index >= 0 && menu_index < mb->menu_count && menu_index < PXE_MAX_MENUS) {
                 const pxe_menu_t* pm = &mb->menus[menu_index];
                 int mx_pos = 0, mw = 0;
@@ -1859,13 +2038,14 @@ static void draw_menubar(unsigned char* v)
                 if (cnt < 1) cnt = 1;
                 if (cnt > PXE_MAX_MENU_ITEMS) cnt = PXE_MAX_MENU_ITEMS;
                 draw_menu_popup(v, mx_pos - 4, popup_y, 176, cnt * 18 + 4);
+                wm_menu_popup_hover(v, mx_pos - 4, popup_y, 176, cnt, item_y);
                 if (pm->item_count <= 0) {
-                    font_draw_text(v, mx_pos + 4, item_y, WM_TR("(空)", "(Empty)"), 8);
+                    wm_text_pal(v, mx_pos + 4, item_y, WM_TR("(空)", "(Empty)"), 8);
                 } else {
                     for (int it = 0; it < cnt; it++) {
-                        font_draw_text(v, mx_pos + 4, item_y + it * 18,
-                                       pm->items[it].label,
-                                       pm->items[it].enabled ? 0 : 8);
+                        wm_text_pal(v, mx_pos + 4, item_y + it * 18,
+                                    pm->items[it].label,
+                                    pm->items[it].enabled ? 0 : 8);
                     }
                 }
             }
@@ -1874,71 +2054,81 @@ static void draw_menubar(unsigned char* v)
         if (menu_index != 4 && !install_mode) {
             int mx = 30 + menu_index * 40;
             int mw = 40;
-            for(int y=hl_y0; y<=hl_y1; y++) for(int x=mx-4; x<mx+mw; x++) PUT_PIXEL(v, x, y, 1);
+            if (g_theme.glass) {
+                wm_neko_draw_hover_item(v, mx - 4, 2, mw, mb_h - 4);
+            } else {
+                for(int y=hl_y0; y<=hl_y1; y++) for(int x=mx-4; x<mx+mw; x++) PUT_PIXEL(v, x, y, 1);
+            }
         }
         if (!install_mode) {
-            font_draw_text(v, 30, 2, WM_TR("文件", "File"), menu_index==0?15:0);
-            font_draw_text(v, 70, 2, WM_TR("编辑", "Edit"), menu_index==1?15:0);
-            font_draw_text(v, 110, 2, WM_TR("视图", "View"), menu_index==2?15:0);
+            wm_text_pal(v, 30, text_y, WM_TR("文件", "File"), menu_index==0?15:0);
+            wm_text_pal(v, 70, text_y, WM_TR("编辑", "Edit"), menu_index==1?15:0);
+            wm_text_pal(v, 110, text_y, WM_TR("视图", "View"), menu_index==2?15:0);
         }
 
         if (menu_index == 4) { // Apple Logo
             if (install_mode) {
                 draw_menu_popup(v, 4, popup_y, 176, 2*18+4);
-                font_draw_text(v, 10, item_y, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, item_y+18, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                wm_menu_popup_hover(v, 4, popup_y, 176, 2, item_y);
+                wm_text_pal(v, 10, item_y, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                wm_text_pal(v, 10, item_y+18, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             } else {
                 draw_menu_popup(v, 4, popup_y, 176, 5*18+4);
-                font_draw_text(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
-                font_draw_text(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
-                font_draw_text(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
-                font_draw_text(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
-                font_draw_text(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
+                wm_menu_popup_hover(v, 4, popup_y, 176, 5, item_y);
+                wm_text_pal(v, 10, item_y, WM_TR("关于 Pixel Neko", "About Pixel Neko"), 0);
+                wm_text_pal(v, 10, item_y+18, WM_TR("系统信息", "System Information"), 0);
+                wm_text_pal(v, 10, item_y+36, WM_TR("任务管理器", "Task Manager"), 0);
+                wm_text_pal(v, 10, item_y+54, WM_TR("重新启动计算机", "Restart Computer"), 0);
+                wm_text_pal(v, 10, item_y+72, WM_TR("关闭计算机", "Shut Down Computer"), 0);
             }
         } else if (!install_mode && menu_index == 0) { // File
             draw_menu_popup(v, 30, popup_y, 110, 1*18+4);
-            font_draw_text(v, 38, item_y, WM_TR("(空)", "(Empty)"), 8);
+            wm_menu_popup_hover(v, 30, popup_y, 110, 1, item_y);
+            wm_text_pal(v, 38, item_y, WM_TR("(空)", "(Empty)"), 8);
         } else if (!install_mode && menu_index == 1) { // Edit
             draw_menu_popup(v, 66, popup_y, 120, 6*18+4);
-            font_draw_text(v, 74, item_y, WM_TR("撤销", "Undo"), 8);
-            font_draw_text(v, 74, item_y+18, WM_TR("剪切", "Cut"), 8);
-            font_draw_text(v, 74, item_y+36, WM_TR("复制", "Copy"), 8);
-            font_draw_text(v, 74, item_y+54, WM_TR("粘贴", "Paste"), 8);
-            font_draw_text(v, 74, item_y+72, WM_TR("全选", "Select All"), 8);
-            font_draw_text(v, 74, item_y+90, WM_TR("清除", "Clear"), 8);
+            wm_menu_popup_hover(v, 66, popup_y, 120, 6, item_y);
+            wm_text_pal(v, 74, item_y, WM_TR("撤销", "Undo"), 8);
+            wm_text_pal(v, 74, item_y+18, WM_TR("剪切", "Cut"), 8);
+            wm_text_pal(v, 74, item_y+36, WM_TR("复制", "Copy"), 8);
+            wm_text_pal(v, 74, item_y+54, WM_TR("粘贴", "Paste"), 8);
+            wm_text_pal(v, 74, item_y+72, WM_TR("全选", "Select All"), 8);
+            wm_text_pal(v, 74, item_y+90, WM_TR("清除", "Clear"), 8);
         } else if (!install_mode && menu_index == 2) { // View
             draw_menu_popup(v, 106, popup_y, 160, 1*18+4);
-            font_draw_text(v, 114, item_y, WM_TR("重新排列桌面", "Rearrange Desktop"),
-                           desktop_is_mutable() ? 0 : 8);
+            wm_menu_popup_hover(v, 106, popup_y, 160, 1, item_y);
+            wm_text_pal(v, 114, item_y, WM_TR("重新排列桌面", "Rearrange Desktop"),
+                        desktop_is_mutable() ? 0 : 8);
         }
     } else if (!install_mode) {
-        font_draw_text(v, 30, 2, WM_TR("文件", "File"), 0);
-        font_draw_text(v, 70, 2, WM_TR("编辑", "Edit"), 0);
-        font_draw_text(v, 110, 2, WM_TR("视图", "View"), 0);
+        wm_text_pal(v, 30, text_y, WM_TR("文件", "File"), 0);
+        wm_text_pal(v, 70, text_y, WM_TR("编辑", "Edit"), 0);
+        wm_text_pal(v, 110, text_y, WM_TR("视图", "View"), 0);
     }
 
     char clock_text[32];
-    int clock_length = format_clock_text(clock_text, sizeof(clock_text));
-    int clock_x = screen_w - clock_length * 8 - 10;
-    if (clock_x < 24) clock_x = 24;
+    int clock_w = 0;
+    (void)format_clock_text(clock_text, sizeof(clock_text));
+    int clock_x = wm_clock_x(&clock_w);
+    (void)clock_w;
     draw_net_indicator(v);
     draw_ime_indicator(v);
     if (top_fullscreen_win()) {
         const char* hint = WM_TR("全屏 · F11 退出", "Fullscreen · F11 exits");
-        int hw = font_text_width(hint);
+        int hw = wm_menu_text_width(hint);
         int hx = screen_w / 2 - hw / 2;
         if (hx < 26) hx = 26;
-        font_draw_text(v, hx, 2, hint, 8);
+        wm_text_pal(v, hx, text_y, hint, 8);
     }
     int volume_x = 0;
     notification_volume_span(&volume_x, NULL);
-    draw_volume_icon(v, volume_x, 2);
-    font_draw_text(v, clock_x, 2, clock_text, 0);
+    draw_volume_icon(v, volume_x, wm_tray_y0());
+    wm_text_pal(v, clock_x, text_y, clock_text, 0);
 
     if (opened_msg[0]) {
         int ox = screen_w / 2 - 40;
         if (ox < 10) ox = 10;
-        font_draw_text(v, ox, mb_h + 2, opened_msg, 0);
+        wm_text_pal(v, ox, mb_h + 2, opened_msg, 0);
     }
     draw_volume_popup(v);
     draw_net_tooltip(v);
@@ -2086,6 +2276,10 @@ static int wm_grow_canvas(wm_dyn_win_t* dw, int need_stride, int need_h) {
 void wm_on_resolution_change(int w, int h) {
     volume_popup_open = 0;
     volume_drag_active = 0;
+    wallpaper_invalidate_blur_cache();
+    wm_theme_negotiate(screen_bpp, ui_install_mode_requested() ? 1 : 0);
+    wm_theme_assets_init();
+    wm_bump_geom_generation();
     desktop_on_resolution_change(w, h);
     for (int s = 0; s < WM_DYN_MAX; s++) {
         wm_dyn_win_t* dw = &g_dyn_wins[s];
@@ -2161,10 +2355,96 @@ void wm_on_resolution_change(int w, int h) {
     need_mr = 1;
 }
 
+static int wm_try_load_default_wallpaper(void) {
+    char drv = settings_get_system_drive();
+    char cd = vfs_get_boot_cdrom_letter();
+    char order[4];
+    int n = 0;
+    if (drv) order[n++] = drv;
+    if (cd && cd != drv && n < 3) order[n++] = cd;
+    for (char d = 'C'; d <= 'Z' && n < 3; d++) {
+        if (d != drv && d != cd) order[n++] = d;
+    }
+    for (int i = 0; i < n; i++) {
+        char path[64];
+        int p = 0;
+        path[p++] = order[i];
+        path[p++] = ':';
+        const char* suffix = "\\system\\wallpapers\\neko_aurora.png";
+        for (int k = 0; suffix[k] && p < (int)sizeof(path) - 1; k++) {
+            path[p++] = suffix[k];
+        }
+        path[p] = '\0';
+        vfs_dirent_t ent;
+        if (vfs_find_file(path, &ent) != VFS_OK || ent.is_dir) continue;
+        image_t img;
+        image_init(&img);
+        char err[64];
+        err[0] = '\0';
+        if (image_load_from_file(path, &img, err, sizeof(err)) == 0) {
+            int rc = wallpaper_set_image(&img, WP_MODE_FILL);
+            image_free(&img);
+            if (rc == 0) {
+                log_printf("[WM ] default wallpaper loaded: %s\n", path);
+                return 1;
+            }
+        } else {
+            image_free(&img);
+            log_printf("[WM ] default wallpaper decode failed: %s (%s)\n", path,
+                       err[0] ? err : "unknown");
+        }
+    }
+    return 0;
+}
+
+/* Does a PIXEL.pse / PIXEL2.pse exist on the installed system partition?
+ * Legacy v1/v2 configs (migrated with desktop_color=#A8A8A8) must NOT be
+ * overridden by the Neko Aurora default before the Phase 4 migration. */
+static int wm_system_has_pse_file(void) {
+    char drv = settings_get_system_drive();
+    if (!drv) return 0;
+    const char* suffixes[2] = { "\\system\\PIXEL.pse", "\\system\\PIXEL2.pse" };
+    for (int i = 0; i < 2; i++) {
+        char path[48];
+        int p = 0;
+        path[p++] = drv;
+        path[p++] = ':';
+        for (int k = 0; suffixes[i][k] && p < (int)sizeof(path) - 1; k++) {
+            path[p++] = suffixes[i][k];
+        }
+        path[p] = '\0';
+        vfs_dirent_t ent;
+        if (vfs_find_file(path, &ent) == VFS_OK && !ent.is_dir) return 1;
+    }
+    return 0;
+}
+
+/* Phase 3 interim default: when no PIXEL.pse exists, load
+ * system/wallpapers/neko_aurora.png as the default Neko Basic wallpaper.
+ * If the file is missing, g_desktop_color (#A8A8A8) stays as the fallback. */
+static void wm_load_default_wallpaper_if_needed(void) {
+    if (ui_install_mode_requested()) return;
+    if (wallpaper_is_active()) return;
+    if (wm_system_has_pse_file()) return; /* existing config: keep its state */
+    const pxe_theme_desc_t* committed = settings_get_committed_theme();
+    if (committed && committed->size != 0) return;
+    if (settings_get_theme_path()[0] != '\0') return;
+    if (g_desktop_color != WM_DESKTOP_COLOR_DEFAULT) return;
+    if (!wm_try_load_default_wallpaper()) {
+        log_printf("[WM ] default wallpaper unavailable; using solid #A8A8A8\n");
+    }
+}
+
 void wm_init(void){
     wm_theme_init();
+    wm_theme_assets_init();
+    wm_theme_negotiate(screen_bpp, ui_install_mode_requested() ? 1 : 0);
+    wm_load_default_wallpaper_if_needed();
+    cpu_compositor_reset_cache();
+    wm_bump_geom_generation();
     desktop_init();
     redraw = 1;
+    need_mr = 1;
 }
 
 void wm_installer_activate(void) {
@@ -2183,6 +2463,31 @@ static bool dyn_rect_occluded(int z_idx, int sx, int sy, int sw, int sh) {
         int ox = 0, oy = 0, ow = 0, oh = 0, ovis = 0, omin = 0;
         get_win_geom(oid, &ox, &oy, &ow, &oh, &ovis, &omin);
         if (!ovis || omin) continue;
+        if (g_theme.glass) {
+            /* §4.4: glass titlebar/border/shadow are translucent and never
+             * cull lower content; only an upper window's opaque client area
+             * can occlude. */
+            if (oid >= WM_DYN_BASE && oid < WM_DYN_BASE + WM_DYN_MAX) {
+                const wm_dyn_win_t* odw = &g_dyn_wins[oid - WM_DYN_BASE];
+                if (win_is_fullscreen(odw)) {
+                    /* Fullscreen windows have no glass frame: the whole rect
+                     * returned by get_win_geom() is opaque. */
+                    if (sx < ox + ow && sx2 > ox && sy < oy + oh && sy2 > oy) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            int cw = ow - 2 * g_theme.border_w;
+            int ch = oh - g_theme.titlebar_h - g_theme.border_w;
+            if (cw <= 0 || ch <= 0) continue;
+            int cx = ox + g_theme.border_w;
+            int cy = oy + g_theme.titlebar_h;
+            if (sx < cx + cw && sx2 > cx && sy < cy + ch && sy2 > cy) {
+                return true;
+            }
+            continue;
+        }
         /* Include the window drop shadow on bottom/right */
         int sh = g_theme.shadow_size > 0 ? g_theme.shadow_size : (2 * g_theme.border_w);
         if (sx < ox + ow + sh && sx2 > ox && sy < oy + oh + sh && sy2 > oy) {
@@ -2190,6 +2495,126 @@ static bool dyn_rect_occluded(int z_idx, int sx, int sy, int sw, int sh) {
         }
     }
     return false;
+}
+
+/* Glass theme: does the rect intersect any upper window frame/shadow or the
+ * menubar?  Used to gate the Direct Scanout fast path so translucent glass
+ * above is never bypassed. */
+static bool dyn_rect_overlaps_glass(int z_idx, int sx, int sy, int sw, int sh) {
+    if (!g_theme.glass) return false;
+    int sx2 = sx + sw;
+    int sy2 = sy + sh;
+    if (wm_menubar_visible() && sy < g_theme.menubar_h + 1) return true;
+    int shd = g_theme.shadow_size;
+    for (int j = z_idx + 1; j < WM_Z_COUNT; j++) {
+        int oid = z_order[j];
+        int ox = 0, oy = 0, ow = 0, oh = 0, ovis = 0, omin = 0;
+        get_win_geom(oid, &ox, &oy, &ow, &oh, &ovis, &omin);
+        if (!ovis || omin) continue;
+        if (sx < ox + ow + shd && sx2 > ox - shd &&
+            sy < oy + oh + shd && sy2 > oy - shd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* §4.4 dirty propagation: when lower content changes, any upper glass
+ * frame/shadow or the menubar intersecting the dirty rect must be
+ * re-composited bottom-to-top.  Because re-tinting an in-place glass frame
+ * over its own previous pixels would compound the translucent tint, we
+ * escalate to a full Z-ordered recomposition (bottom->top) that redraws the
+ * fresh backdrop, every window and the top menubar exactly once. */
+static void wm_glass_propagate_rect(unsigned char* v, int rx, int ry, int rw, int rh,
+                                    int min_z_idx) {
+    (void)v;
+    if (!g_theme.glass || rw <= 0 || rh <= 0) return;
+    int rx2 = rx + rw;
+    int ry2 = ry + rh;
+    int need = 0;
+    if (wm_menubar_visible() && ry < g_theme.menubar_h + 1 && ry2 > 0) {
+        need = 1;
+    }
+    int shd = g_theme.shadow_size;
+    for (int i = min_z_idx + 1; !need && i < WM_Z_COUNT; i++) {
+        int id = z_order[i];
+        if (id < WM_DYN_BASE || id >= WM_DYN_BASE + WM_DYN_MAX) continue;
+        const wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
+        if (!dw->used || win_is_fullscreen(dw)) continue;
+        int ww = win_frame_w(dw->client_w);
+        int wh = dw->shaded ? win_shaded_h() : win_frame_h(dw->client_h);
+        int bx = dw->x - shd;
+        int by = dw->y - shd;
+        int bw = ww + 2 * shd;
+        int bh = wh + 2 * shd;
+        if (rx < bx + bw && rx2 > bx && ry < by + bh && ry2 > by) {
+            need = 1;
+        }
+    }
+    if (need) {
+        redraw = 1;
+        need_mr = 1;
+    }
+}
+
+/* Which title-bar bead is under the cursor? 0 none, 1 close, 2 collapse,
+ * 3 zoom.  Hit areas are shared with the press/release handlers. */
+static int wm_hit_title_button(int win_x, int win_y, int win_w,
+                               const wm_dyn_win_t* dw, int mx, int my) {
+    if (!dw || !dw->used || win_is_fullscreen(dw)) return 0;
+    if (dw->flags & PXE_WIN_NO_CLOSE) return 0;
+    int cy = win_btn_hit_y(win_y);
+    int cx = win_btn_close_x(win_x);
+    if (in_cl(mx, my, cx, cy)) return 1;
+    if (win_can_maximize(dw)) {
+        int mxx = win_btn_max_x(win_x, win_w);
+        if (in_mx(mx, my, mxx, cy)) return 3;
+    }
+    int mcx = win_btn_min_x(win_x, win_w);
+    if (in_mi(mx, my, mcx, cy)) return 2;
+    return 0;
+}
+
+static void wm_update_hover(unsigned char* v, int mx, int my) {
+    if (!g_theme.glass) return;
+    int new_win = -1;
+    int new_btn = 0;
+    if (!wm_is_dragging() && !menu_open && !power_confirm && !crash_dialog_active &&
+        !r0_confirm_active && !uninit_dialog_active && !volume_popup_open &&
+        !alt_tab_active && !desktop_rename_active) {
+        /* Scan Z-order from the top so hovering an inactive window's bead
+         * restores its colour as well. */
+        for (int z = WM_Z_COUNT - 1; z >= 0; z--) {
+            int id = z_order[z];
+            if (id < WM_DYN_BASE || id >= WM_DYN_BASE + WM_DYN_MAX) continue;
+            wm_dyn_win_t* dw = &g_dyn_wins[id - WM_DYN_BASE];
+            if (!dw->used || dw->shaded) continue;
+            int rx = 0, ry = 0, rw = 0, rh = 0, vis = 0, min = 0;
+            get_win_geom(id, &rx, &ry, &rw, &rh, &vis, &min);
+            if (!vis || min) continue;
+            if (win_is_fullscreen(dw)) {
+                /* Opaque fullscreen window covers everything below it. */
+                if (mx >= rx && mx < rx + rw && my >= ry && my < ry + rh) break;
+                continue;
+            }
+            new_btn = wm_hit_title_button(rx, ry, rw, dw, mx, my);
+            if (new_btn) new_win = id;
+            if (new_btn || (mx >= rx && mx < rx + rw && my >= ry && my < ry + rh)) {
+                break; /* pointer is over this window (opaque client or bead) */
+            }
+        }
+    }
+    if (new_win == g_hover_btn_win && new_btn == g_hover_btn) return;
+    int old_win = g_hover_btn_win;
+    g_hover_btn_win = new_win;
+    g_hover_btn = new_btn;
+    (void)v;
+    (void)old_win;
+    if (!g_theme.glass) return;
+    /* Button hover changes require a clean Z-ordered recomposition so the
+     * translucent title bar is never tinted twice in place. */
+    redraw = 1;
+    need_mr = 1;
 }
 
 /* Nearest 8bpp palette index for an arbitrary 0x00RRGGBB colour. */
@@ -2259,7 +2684,13 @@ void wm_draw(unsigned char* v){
         g_dirty_rect_count = 0;
         if (wallpaper_is_active()) {
             wallpaper_render(v, screen_w, screen_h, screen_bpp, screen_pitch);
+            if (g_theme.glass) {
+                (void)wallpaper_ensure_blur_cache(screen_w, screen_h, screen_bpp);
+            } else {
+                wallpaper_invalidate_blur_cache();
+            }
         } else {
+            wallpaper_invalidate_blur_cache();
             wm_fill_desktop_color(v);
         }
         if (!ui_install_mode_requested() && desktop_shell_is_active()) {
@@ -2533,8 +2964,9 @@ static void draw_desktop_context_menu(unsigned char* v) {
 }
 
 static int in_title_btn(int mx, int my, int cx, int cy) {
-    return (mx >= cx && mx < cx + g_theme.btn_size &&
-            my >= cy && my < cy + g_theme.btn_size);
+    int pad = wm_is_neko_theme() ? 2 : 0;
+    return (mx >= cx - pad && mx < cx + g_theme.btn_size + pad &&
+            my >= cy - pad && my < cy + g_theme.btn_size + pad);
 }
 static int in_cl(int mx, int my, int cx, int cy) { return in_title_btn(mx, my, cx, cy); }
 static int in_mi(int mx, int my, int cx, int cy) { return in_title_btn(mx, my, cx, cy); }
@@ -2650,6 +3082,7 @@ static int wm_apply_win_state(wm_dyn_win_t* dw, int new_state) {
     wm_dyn_push_simple(dw, PXE_EV_REDRAW);
     g_pxe_layout_dirty = 1;
     g_pxe_present_dirty = 1;
+    wm_bump_geom_generation();
     redraw = 1;
     need_mr = 1;
     return 1;
@@ -2833,6 +3266,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     static net_info_t net_state;
     int dt = global_tick - last_processed_tick;
     if (dt < 0) dt = 0;
+    g_mouse_x = mx;
+    g_mouse_y = my;
 
     if (global_tick != last_status_tick) {
         last_status_tick = global_tick;
@@ -2896,6 +3331,23 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         g_pxe_layout_dirty = 0;
         redraw = 1;
         need_mr = 1;
+    }
+
+    if (g_theme.glass) {
+        wm_update_hover(v, mx, my);
+        if (menu_open) {
+            static int last_menu_hover_y = -999;
+            static int last_menu_hover_x = -999;
+            int hy = my;
+            if (hy != last_menu_hover_y || mx != last_menu_hover_x) {
+                last_menu_hover_y = hy;
+                last_menu_hover_x = mx;
+                if (my >= g_theme.menubar_h + 4) {
+                    redraw = 1;
+                    need_mr = 1;
+                }
+            }
+        }
     }
 
     int volume_x = 0, volume_width = 0;
@@ -3027,6 +3479,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 if (!redraw && !dragging && !power_confirm && !crash_dialog_active &&
                     !r0_confirm_active && !uninit_dialog_active && !menu_open &&
                     !volume_popup_open && icon_dragging == -1 && g_dirty_rect_count == 0 &&
+                    !dyn_rect_overlaps_glass(i, sx, sy, drw, drh) &&
                     (dw->format == PXE_CANVAS_RGB32 || dw->format == PXE_CANVAS_RGB565)) {
                     const uint8_t* front = (const uint8_t*)dw->canvas_kvirt +
                                            (size_t)dw->front_buf * dw->slot_bytes;
@@ -3050,6 +3503,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                             int rem_h = drh - main_h;
                             blit_dyn_client_rect(v, dw, drx, rem_y, drw, rem_h);
                             wm_push_dirty_rect(sx, sy + main_h, drw, rem_h);
+                            wm_glass_propagate_rect(v, sx, sy + main_h, drw, rem_h, i);
                             direct_ok = true;
                         }
                     }
@@ -3057,6 +3511,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 if (!direct_ok) {
                     blit_dyn_client_rect(v, dw, drx, dry, drw, drh);
                     wm_push_dirty_rect(sx, sy, drw, drh);
+                    wm_glass_propagate_rect(v, sx, sy, drw, drh, i);
                 }
             }
             if (need_full) {
@@ -3082,28 +3537,38 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 if (!redraw && v && !power_confirm && !crash_dialog_active &&
                     !r0_confirm_active && !uninit_dialog_active && !menu_open &&
                     !volume_popup_open && icon_dragging == -1) {
-                    int old_width = (int)strlen(last_clock_text) * 8;
-                    int new_width = (int)strlen(next_clock) * 8;
-                    int width = old_width > new_width ? old_width : new_width;
-                    int volume_x = 0, volume_width = 0;
-                    notification_volume_span(&volume_x, &volume_width);
-                    int ime_x = 0;
-                    notification_ime_span(&ime_x, NULL);
-                    int cx0 = screen_w - width - 84;
-                    if (ime_x - 4 < cx0) cx0 = ime_x - 4;
-                    if (cx0 < 24) cx0 = 24;
-                    for (int cy = 0; cy < g_theme.menubar_h; cy++) {
-                        for (int cx = cx0; cx < screen_w; cx++) {
-                            PUT_PIXEL(v, cx, cy, 15);
+                    if (g_theme.glass) {
+                        /* Glass menubar: redraw the transparent bar in place. */
+                        if (wm_menubar_visible() && !g_net_hover && !opened_msg[0]) {
+                            draw_menubar(v);
+                            wm_push_dirty_rect(0, 0, screen_w, g_theme.menubar_h + 1);
+                        } else {
+                            redraw = 1;
                         }
-                    }
-                    int tx = screen_w - new_width - 10;
-                    if (tx < 24) tx = 24;
-                    if (wm_menubar_visible()) {
-                        draw_ime_indicator(v);
-                        draw_volume_icon(v, volume_x, 2);
-                        font_draw_text(v, tx, 2, next_clock, 0);
-                        wm_push_dirty_rect(cx0, 0, screen_w - cx0, g_theme.menubar_h);
+                    } else {
+                        int old_width = (int)strlen(last_clock_text) * 8;
+                        int new_width = (int)strlen(next_clock) * 8;
+                        int width = old_width > new_width ? old_width : new_width;
+                        int volume_x = 0, volume_width = 0;
+                        notification_volume_span(&volume_x, &volume_width);
+                        int ime_x = 0;
+                        notification_ime_span(&ime_x, NULL);
+                        int cx0 = screen_w - width - 84;
+                        if (ime_x - 4 < cx0) cx0 = ime_x - 4;
+                        if (cx0 < 24) cx0 = 24;
+                        for (int cy = 0; cy < g_theme.menubar_h; cy++) {
+                            for (int cx = cx0; cx < screen_w; cx++) {
+                                PUT_PIXEL(v, cx, cy, 15);
+                            }
+                        }
+                        int tx = screen_w - new_width - 10;
+                        if (tx < 24) tx = 24;
+                        if (wm_menubar_visible()) {
+                            draw_ime_indicator(v);
+                            draw_volume_icon(v, volume_x, 2);
+                            font_draw_text(v, tx, 2, next_clock, 0);
+                            wm_push_dirty_rect(cx0, 0, screen_w - cx0, g_theme.menubar_h);
+                        }
                     }
                 } else {
                     redraw = 1;
@@ -3968,6 +4433,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             rs_active = 0;
             rs_win_id = -1;
             dgw = 0;
+            wm_bump_geom_generation();
             redraw = 1;
             need_mr = 1;
         }
@@ -4013,6 +4479,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             dragging = 0;
             drag_active = 0;
             dgw = 0;
+            wm_bump_geom_generation();
             redraw = 1;
             need_mr = 1;
         }
@@ -4044,6 +4511,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             int mcy = win_btn_hit_y(dw->y);
             if (dw->used && in_mi(mx, my, mcx, mcy)) {
                 dw->shaded = !dw->shaded;
+                wm_bump_geom_generation();
             }
         }
         mip = 0;
@@ -4116,7 +4584,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 int cy = win_btn_hit_y(win_y);
                 if (in_cl(mx, my, cx, cy)) {
                     clp = 1; clw = top_id + 1; clcx = cx; clcy = cy;
-                    cl_btn(v, cx, win_btn_draw_y(win_y), 1);
+                    if (g_theme.glass) { redraw = 1; }
+                    else cl_btn(v, cx, win_btn_draw_y(win_y), 1);
                     need_mr = 1;
                     return;
                 }
@@ -4125,7 +4594,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                     int mxy = win_btn_hit_y(win_y);
                     if (in_mx(mx, my, mxx, mxy)) {
                         mxp = 1; mxw = top_id + 1;
-                        mx_btn(v, mxx, win_btn_draw_y(win_y), 1);
+                        if (g_theme.glass) { redraw = 1; }
+                        else mx_btn(v, mxx, win_btn_draw_y(win_y), 1);
                         need_mr = 1;
                         return;
                     }
@@ -4134,7 +4604,8 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 int mcy = win_btn_hit_y(win_y);
                 if (in_mi(mx, my, mcx, mcy)) {
                     mip = 1; miw = top_id + 1;
-                    mi_btn(v, mcx, win_btn_draw_y(win_y), 1);
+                    if (g_theme.glass) { redraw = 1; }
+                    else mi_btn(v, mcx, win_btn_draw_y(win_y), 1);
                     need_mr = 1;
                     return;
                 }
@@ -4290,6 +4761,7 @@ static void wm_pxe_destroy_slot(int slot) {
     size_t cpages = dw->canvas_pages;
     uint64_t uvirt = dw->canvas_uvirt;
 
+    wm_bump_geom_generation();
     memset(dw, 0, sizeof(*dw));
     if (g_pxe_capture_win == win_id) g_pxe_capture_win = -1;
     g_pxe_layout_dirty = 1;
@@ -4492,6 +4964,7 @@ int wm_pxe_win_create(struct process* proc, const pxe_win_desc_t* desc, pxe_win_
 
     wm_dyn_push_simple(dw, PXE_EV_REDRAW);
     wm_notify_banner(dw->title);
+    wm_bump_geom_generation();
     g_pxe_layout_dirty = 1;
     g_pxe_present_dirty = 1;
     return dw->win_id;
@@ -4750,6 +5223,7 @@ int wm_pxe_focus_pid(uint32_t pid, const char* activate_arg) {
         }
     }
     if (focused) {
+        wm_bump_geom_generation();
         g_pxe_layout_dirty = 1;
         g_pxe_present_dirty = 1;
     }

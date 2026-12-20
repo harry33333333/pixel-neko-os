@@ -14,10 +14,10 @@
  *   WM_THEME_NEKO_BASIC   (Tier 1) - transparent glass titlebar/menubar (CPU).
  *   WM_THEME_NEKO_CRYSTAL (Tier 2) - GPU realtime blur glass.
  *
- * Phase 2 keeps the default tier at Classic so the classic UI stays
- * pixel-identical to the previous release; Phase 3 flips the default to
- * Neko Basic.  Basic and Crystal share every geometric field, so switching
- * between them never moves client rectangles.
+ * Phase 3 makes Neko Basic (Tier 1) the default active theme; Classic stays
+ * available as the zero-regression 8bpp / safe-mode fallback.  Basic and
+ * Crystal share every geometric field, so switching between them never moves
+ * client rectangles.
  */
 
 typedef enum {
@@ -59,13 +59,26 @@ extern uint32_t g_desktop_color;
 #define WM_THEME_BASIC_GLASS_OPACITY 55u
 #define WM_THEME_CRYSTAL_GLASS_OPACITY 50u
 
-/* Load the Phase 2 default metrics (Classic) into g_theme. */
+/* Load the default preference (Neko Basic) into g_theme. */
 void wm_theme_init(void);
 
-/* Set both the preferred tier (persisted by the theme session) and the
- * active tier.  In Phase 2 the active tier always equals the preferred tier;
- * Phase 5/6 add the Crystal capability fallback here. */
+/* Set the preferred tier (persisted by the theme session) and renegotiate
+ * the active tier against the last known display/capability state. */
 void wm_theme_set_tier(wm_theme_tier_t tier);
+
+/* Capability negotiation (§2.3):
+ *   8bpp or safe/installer mode -> active CLASSIC (pref kept)
+ *   Crystal without GPU DWM      -> active NEKO_BASIC, pref stays CRYSTAL
+ *   else                         -> active = pref
+ * Also selects the ClearType AA mode: 32bpp keeps RGB ClearType, 16bpp uses
+ * grayscale AA for Neko tiers.  Custom glass colour/opacity survive every
+ * renegotiation. */
+void wm_theme_negotiate(int bpp, int safe_or_installer);
+
+/* User/theme glass override (0x00RRGGBB + 0..100).  Preserved across
+ * renegotiation and tier changes. */
+void wm_theme_set_glass(uint32_t color, uint8_t opacity);
+void wm_theme_reset_glass(void);
 
 /* Preferred tier as requested by the user/theme file. */
 wm_theme_tier_t wm_theme_get_pref_tier(void);

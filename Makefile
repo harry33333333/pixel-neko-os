@@ -161,6 +161,9 @@ C_SRCS   = kernel/core/main.c \
            wm/wallpaper.c \
            wm/image_dec.c \
            wm/theme.c \
+           wm/theme_assets.c \
+           wm/compositor_cpu.c \
+           wm/theme_neko.c \
            wm/wm.c
 
 USER_CFLAGS ?= -m64 -march=core2 -msse2 -mno-red-zone \
@@ -300,6 +303,7 @@ include/version.h: version
 
 kernel/core/main.o kernel/process/pxe.o kernel/splash.o wm/wm.o: include/version.h
 wm/theme.o wm/wm.o wm/wallpaper.o kernel/ui_settings.o kernel/process/pxe.o: include/wm_theme.h include/settings.h
+wm/theme.o wm/theme_assets.o wm/theme_neko.o wm/wm.o: include/wm_theme_assets.h include/compositor_cpu.h include/wm_theme_neko.h include/wallpaper.h
 
 $(filter net/%.o drivers/net/%.o,$(C_OBJS)): include/net.h include/net_internal.h include/neko_abi.h
 arch/x86_64/syscall.o kernel/process/scheduler.o fs/procfs.o: include/net.h include/neko_abi.h

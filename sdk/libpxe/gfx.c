@@ -1,5 +1,6 @@
 #include <pxe/gfx.h>
 #include <pxe/str.h>
+#include <pxe/sys.h>
 
 extern const void* __pxe_get_cjk_font_table(void);
 
@@ -562,9 +563,363 @@ int pxe_text_width_small(const char* text) {
     return w;
 }
 
+/* =========================================================================
+ * Neko theme aware Ring 3 controls (Neko Crystal plan §3.6)
+ *
+ * The active WM theme tier is reported through
+ * pxe_basic_sysinfo_t.ui_theme_active.  Issuing a syscall for every single
+ * widget would be wasteful, so the tier is cached and refreshed at most once
+ * per ~100 ms (or immediately after pxe_ui_theme_invalidate()), which keeps
+ * a theme switch made in the control panel visible to running applications.
+ *
+ * Modern rendering is only used when the active tier is not Classic AND the
+ * canvas is truecolour (RGB32, i.e. not PAL8 / 8bpp).  In every other case
+ * (Classic tier, PAL8 canvases) the original Mac Platinum widgets below are
+ * rendered byte for byte unchanged.
+ * All math is integer-only: gfx.c is also linked into Ring 0 applications
+ * built with -mgeneral-regs-only.
+ * ========================================================================= */
+
+#define PXE_UI_THEME_TTL_TICKS    10u  /* pxe_get_ticks() = 10 ms per tick */
+#define PXE_UI_THEME_PROBE_EVERY  8u   /* widget calls between tick probes */
+
+/* Modern widget palette (0x00RRGGBB) */
+#define PXE_UI_BTN_TOP            0x00FAFAFCu /* normal face, top row */
+#define PXE_UI_BTN_BOTTOM         0x00EAEAF0u /* normal face, bottom row */
+#define PXE_UI_BTN_HOVER          0x00EEF4FCu /* hover / highlight face */
+#define PXE_UI_BTN_PRESSED        0x00DCE6F4u /* pressed face */
+#define PXE_UI_BTN_OFF_TOP        0x00F2F2F5u /* disabled face, top row */
+#define PXE_UI_BTN_OFF_BOTTOM     0x00E4E4E9u /* disabled face, bottom row */
+#define PXE_UI_BTN_BORDER         0x00B8BCC8u
+#define PXE_UI_BTN_BORDER_OFF     0x00CFD2DAu
+#define PXE_UI_BTN_TEXT           0x001E1E28u
+#define PXE_UI_BTN_TEXT_PRESSED   0x00141C2Au
+#define PXE_UI_BTN_TEXT_OFF       0x00A2A5AFu
+
+#define PXE_UI_BEVEL_BORDER       0x00C8CCD6u
+#define PXE_UI_BEVEL_SURFACE      0x00F3F4F7u /* raised soft face */
+#define PXE_UI_BEVEL_SURFACE_SINK 0x00F7F8FAu /* sunken soft face */
+#define PXE_UI_BEVEL_GROOVE       0x00E8EAF0u
+#define PXE_UI_BEVEL_GROOVE_SINK  0x00E4E6ECu
+
+#define PXE_UI_SB_TRACK           0x00EEF0F4u
+#define PXE_UI_SB_TRACK_BORDER    0x00E2E5EBu
+#define PXE_UI_SB_THUMB           0x00C0C6D2u
+#define PXE_UI_SB_THUMB_PRESSED   0x0098A2B4u
+#define PXE_UI_SB_ARROW           0x006A6E7Au
+
+/* Anti-aliased circular corner coverage (0..255) for a 4px / 3px radius.
+ * Both tables are symmetric in X and Y, so a single table serves all four
+ * corners: coverage = clamp(radius + 0.5 - distance, 0, 1). */
+static const uint8_t s_round4_mask[16] = {
+    0,   51,  176, 246,
+    51,  246, 255, 255,
+    176, 255, 255, 255,
+    246, 255, 255, 255
+};
+
+static const uint8_t s_round3_mask[9] = {
+    0,   149, 242,
+    149, 255, 255,
+    242, 255, 255
+};
+
+/* ---- cached theme tier probe ------------------------------------------ */
+
+static uint32_t s_ui_theme_active = PXE_THEME_TIER_CLASSIC;
+static uint64_t s_ui_theme_tick = 0;           /* pxe_get_ticks() at refresh */
+static uint32_t s_ui_theme_calls = 0;          /* calls until next tick probe */
+static int      s_ui_theme_valid = 0;
+
+static void pxe_ui_theme_refresh(void) {
+    pxe_basic_sysinfo_t info;
+    if (pxe_sys_get_basic_info(&info) == 0) {
+        s_ui_theme_active = (uint32_t)info.ui_theme_active;
+    }
+    s_ui_theme_valid = 1;
+    s_ui_theme_tick = pxe_get_ticks();
+    s_ui_theme_calls = PXE_UI_THEME_PROBE_EVERY;
+}
+
+uint32_t pxe_ui_theme_active(void) {
+    if (!s_ui_theme_valid) {
+        pxe_ui_theme_refresh();
+        return s_ui_theme_active;
+    }
+    if (s_ui_theme_calls > 0u) s_ui_theme_calls--;
+    if (s_ui_theme_calls != 0u) return s_ui_theme_active;
+
+    /* Probe the clock only every PROBE_EVERY widget calls; refresh the tier
+     * once the TTL elapsed (or immediately when ticks are unavailable). */
+    s_ui_theme_calls = PXE_UI_THEME_PROBE_EVERY;
+    uint64_t now = pxe_get_ticks();
+    if (now == 0u || now < s_ui_theme_tick ||
+        (now - s_ui_theme_tick) >= (uint64_t)PXE_UI_THEME_TTL_TICKS) {
+        pxe_ui_theme_refresh();
+    }
+    return s_ui_theme_active;
+}
+
+void pxe_ui_theme_invalidate(void) {
+    s_ui_theme_valid = 0;
+    s_ui_theme_calls = 0;
+}
+
+/* Modern widgets: Neko tier on a truecolour canvas.  PAL8 (8bpp) windows and
+ * non-RGB32 canvases always keep the classic Platinum look. */
+static int pxe_ui_modern_widgets(const pxe_win_surface_t* surf) {
+    if (!surf || !surf->pixels) return 0;
+    if (surf->format != PXE_CANVAS_RGB32) return 0;
+    return pxe_ui_theme_active() != PXE_THEME_TIER_CLASSIC;
+}
+
+/* ---- integer colour / pixel helpers ----------------------------------- */
+
+static inline uint32_t pxe_ui_blend_rgb(uint32_t dst, uint32_t src, uint32_t a) {
+    if (a == 0u) return dst & 0x00FFFFFFu;
+    if (a >= 255u) return src & 0x00FFFFFFu;
+    uint32_t dr = (dst >> 16) & 0xFFu, dg = (dst >> 8) & 0xFFu, db = dst & 0xFFu;
+    uint32_t sr = (src >> 16) & 0xFFu, sg = (src >> 8) & 0xFFu, sb = src & 0xFFu;
+    uint32_t ia = 255u - a;
+    uint32_t r = (sr * a + dr * ia + 127u) / 255u;
+    uint32_t g = (sg * a + dg * ia + 127u) / 255u;
+    uint32_t b = (sb * a + db * ia + 127u) / 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
+static void pxe_ui_blend_px(const pxe_win_surface_t* surf, int x, int y,
+                            uint32_t rgb, uint32_t a) {
+    if (!surf || !surf->pixels || surf->format != PXE_CANVAS_RGB32) return;
+    if (x < 0 || y < 0 || x >= surf->width || y >= surf->height || a == 0u) return;
+    uint32_t* row = (uint32_t*)((uint8_t*)surf->pixels + (size_t)y * (size_t)surf->pitch);
+    row[x] = pxe_ui_blend_rgb(row[x], rgb, a);
+}
+
+static uint32_t pxe_ui_grad_color(uint32_t top, uint32_t bottom, int row, int h) {
+    if (top == bottom || h <= 1 || row <= 0) return top;
+    if (row >= h - 1) return bottom;
+    int t = (row * 255) / (h - 1);
+    int r0 = (int)((top >> 16) & 0xFFu), r1 = (int)((bottom >> 16) & 0xFFu);
+    int g0 = (int)((top >> 8) & 0xFFu),  g1 = (int)((bottom >> 8) & 0xFFu);
+    int b0 = (int)(top & 0xFFu),         b1 = (int)(bottom & 0xFFu);
+    int r = r0 + ((r1 - r0) * t) / 255;
+    int g = g0 + ((g1 - g0) * t) / 255;
+    int b = b0 + ((b1 - b0) * t) / 255;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+/* Filled rounded rectangle with an optional vertical gradient.
+ * radius: 0 (square), 3 or 4 pixels (anti-aliased corners). */
+static void pxe_ui_fill_rounded(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                int radius, uint32_t c_top, uint32_t c_bottom) {
+    if (!surf || !surf->pixels || surf->format != PXE_CANVAS_RGB32) return;
+    if (w <= 0 || h <= 0) return;
+    if (radius != 3 && radius != 4) radius = 0;
+    if (radius != 0 && (w <= radius + 1 || h <= radius + 1)) radius = 0;
+    const uint8_t* mask = (radius == 4) ? s_round4_mask : s_round3_mask;
+
+    for (int row = 0; row < h; row++) {
+        int py = y + row;
+        if (py < 0 || py >= surf->height) continue;
+        uint32_t col = pxe_ui_grad_color(c_top, c_bottom, row, h);
+        uint32_t* drow = (uint32_t*)((uint8_t*)surf->pixels + (size_t)py * (size_t)surf->pitch);
+        int ly = radius ? (row < radius ? row : ((h - 1 - row) < radius ? (h - 1 - row) : radius)) : 0;
+        for (int cx = 0; cx < w; cx++) {
+            int px = x + cx;
+            if (px < 0 || px >= surf->width) continue;
+            uint32_t cov = 255u;
+            if (radius) {
+                int lx = cx < radius ? cx : ((w - 1 - cx) < radius ? (w - 1 - cx) : radius);
+                if (lx < radius && ly < radius) cov = mask[ly * radius + lx];
+                if (cov == 0u) continue;
+            }
+            if (cov >= 255u) drow[px] = col;
+            else drow[px] = pxe_ui_blend_rgb(drow[px], col, cov);
+        }
+    }
+}
+
+/* Rounded box: 1px border (#border_rgb) + inset vertical gradient fill.
+ * Falls back to a crisp rectangular box when the rectangle is too small. */
+static void pxe_ui_round_border_fill(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                     uint32_t border_rgb, uint32_t fill_top, uint32_t fill_bottom) {
+    if (w < 2 || h < 2) return;
+    if (w < 10 || h < 10) {
+        pxe_ui_fill_rounded(surf, x, y, w, h, 0, border_rgb, border_rgb);
+        if (w > 2 && h > 2) {
+            pxe_ui_fill_rounded(surf, x + 1, y + 1, w - 2, h - 2, 0, fill_top, fill_bottom);
+        }
+        return;
+    }
+    pxe_ui_fill_rounded(surf, x, y, w, h, 4, border_rgb, border_rgb);
+    pxe_ui_fill_rounded(surf, x + 1, y + 1, w - 2, h - 2, 3, fill_top, fill_bottom);
+}
+
+/* 1px soft inner line at row `y`, inset 4px on both sides (inside the arcs). */
+static void pxe_ui_inner_top_line(const pxe_win_surface_t* surf, int x, int y, int w,
+                                  uint32_t rgb, uint32_t alpha) {
+    if (w < 10) return;
+    for (int px = x + 4; px < x + w - 4; px++) {
+        pxe_ui_blend_px(surf, px, y, rgb, alpha);
+    }
+}
+
+/* ---- modern button ---------------------------------------------------- */
+
+static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                   const char* label, uint32_t state, int enabled) {
+    int pressed = (state & PXE_BTN_STATE_PRESSED) != 0u;
+    int hover = (state & PXE_BTN_STATE_HOVER) != 0u;
+
+    uint32_t fill_top, fill_bottom, border, text_rgb;
+    if (!enabled) {
+        fill_top = PXE_UI_BTN_OFF_TOP;
+        fill_bottom = PXE_UI_BTN_OFF_BOTTOM;
+        border = PXE_UI_BTN_BORDER_OFF;
+        text_rgb = PXE_UI_BTN_TEXT_OFF;
+    } else if (pressed) {
+        fill_top = PXE_UI_BTN_PRESSED;
+        fill_bottom = PXE_UI_BTN_PRESSED;
+        border = PXE_UI_BTN_BORDER;
+        text_rgb = PXE_UI_BTN_TEXT_PRESSED;
+    } else if (hover) {
+        fill_top = PXE_UI_BTN_HOVER;
+        fill_bottom = PXE_UI_BTN_HOVER;
+        border = PXE_UI_BTN_BORDER;
+        text_rgb = PXE_UI_BTN_TEXT;
+    } else {
+        fill_top = PXE_UI_BTN_TOP;
+        fill_bottom = PXE_UI_BTN_BOTTOM;
+        border = PXE_UI_BTN_BORDER;
+        text_rgb = PXE_UI_BTN_TEXT;
+    }
+
+    pxe_ui_round_border_fill(surf, x, y, w, h, border, fill_top, fill_bottom);
+
+    /* Top 1px soft inner highlight (pressed gets a faint inner shadow). */
+    if (h >= 8) {
+        if (!enabled) {
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 90u);
+        } else if (pressed) {
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00000000u, 22u);
+        } else {
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, hover ? 200u : 170u);
+        }
+    }
+
+    if (!label || !label[0]) return;
+
+    int off = pressed ? 1 : 0;
+    if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
+        const int size_px = 14;
+        const uint32_t flags = PXE_FONT_FLAG_CLEARTYPE;
+        int tw = pxe_text_width_ttf(label, size_px, flags);
+        int tx = x + (w - tw) / 2 + off;
+        int ty = y + (h - size_px) / 2 + off;
+        pxe_draw_text_ttf(surf, tx, ty, label, text_rgb, size_px, flags);
+    } else {
+        int tw = pxe_text_width(label);
+        int tx = x + (w - tw) / 2 + off;
+        int ty = y + (h - 16) / 2 + off;
+        pxe_draw_text(surf, tx, ty, label, text_rgb);
+    }
+}
+
+/* ---- modern bevel / panel box ----------------------------------------- */
+
+static uint32_t pxe_ui_bevel_surface(uint32_t fill_col, int sunken) {
+    if (fill_col == PXE_COL_TRANSPARENT) {
+        return sunken ? PXE_UI_BEVEL_SURFACE_SINK : PXE_UI_BEVEL_SURFACE;
+    }
+    uint32_t rgb = (fill_col <= 255u) ? pxe_palette_to_rgb32((uint8_t)fill_col)
+                                      : (fill_col & 0x00FFFFFFu);
+    /* Soften the heavy Platinum greys into modern light surfaces; explicit
+     * RGB colours chosen by applications are preserved. */
+    if (rgb == 0x00C0C0C0u) return sunken ? PXE_UI_BEVEL_SURFACE_SINK : PXE_UI_BEVEL_SURFACE;
+    if (rgb == 0x00808080u) return sunken ? PXE_UI_BEVEL_GROOVE_SINK : PXE_UI_BEVEL_GROOVE;
+    return rgb;
+}
+
+static void pxe_draw_bevel_box_modern(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                      int sunken, uint32_t fill_col) {
+    uint32_t rgb = pxe_ui_bevel_surface(fill_col, sunken);
+    pxe_ui_round_border_fill(surf, x, y, w, h, PXE_UI_BEVEL_BORDER, rgb, rgb);
+    if (w >= 12 && h >= 8) {
+        if (sunken) {
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00000000u, 18u);
+        } else {
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 120u);
+        }
+    }
+}
+
+/* ---- modern scrollbar -------------------------------------------------- */
+
+static void pxe_draw_scrollbar_modern(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                      int offset, int visible_rows, int total_rows,
+                                      int thumb_pressed) {
+    if (!surf || !surf->pixels || surf->format != PXE_CANVAS_RGB32) return;
+    if (w < 10 || h < 34) return;
+
+    int btn_h = 14; /* kept identical to the classic geometry for hit-testing */
+    int track_y = y + btn_h;
+    int track_bot = y + h - btn_h;
+    int track_h = track_bot - track_y;
+    if (track_h <= 0) return;
+
+    /* Soft track with a faint 1px outline so it stays visible on light faces */
+    if (w >= 10 && track_h >= 10) {
+        pxe_ui_round_border_fill(surf, x, track_y, w, track_h, PXE_UI_SB_TRACK_BORDER,
+                                 PXE_UI_SB_TRACK, PXE_UI_SB_TRACK);
+    } else {
+        pxe_ui_fill_rounded(surf, x, track_y, w, track_h, 0,
+                            PXE_UI_SB_TRACK, PXE_UI_SB_TRACK);
+    }
+
+    /* Thin chevron arrow cues */
+    int cx = x + w / 2;
+    int uy = y + 6;
+    for (int i = 0; i < 4; i++) {
+        pxe_ui_blend_px(surf, cx - i, uy + i, PXE_UI_SB_ARROW, 255u);
+        pxe_ui_blend_px(surf, cx + i, uy + i, PXE_UI_SB_ARROW, 255u);
+    }
+    int dy = y + h - btn_h + 5;
+    for (int i = 0; i < 4; i++) {
+        pxe_ui_blend_px(surf, cx - i, dy + 3 - i, PXE_UI_SB_ARROW, 255u);
+        pxe_ui_blend_px(surf, cx + i, dy + 3 - i, PXE_UI_SB_ARROW, 255u);
+    }
+
+    if (total_rows > visible_rows && visible_rows > 0 && track_h > 12) {
+        int thumb_h = (track_h * visible_rows) / total_rows;
+        if (thumb_h < 12) thumb_h = 12;
+        if (thumb_h > track_h) thumb_h = track_h;
+        int max_scroll = total_rows - visible_rows;
+        if (offset < 0) offset = 0;
+        if (offset > max_scroll) offset = max_scroll;
+        int thumb_y = track_y + (offset * (track_h - thumb_h)) / max_scroll;
+
+        uint32_t tc = thumb_pressed ? PXE_UI_SB_THUMB_PRESSED : PXE_UI_SB_THUMB;
+        int inset = (w >= 14) ? 2 : 1;
+        int tw = w - 2 * inset;
+        int tr = (tw > 8 && thumb_h > 8) ? 3 : 0;
+        pxe_ui_fill_rounded(surf, x + inset, thumb_y, tw, thumb_h, tr, tc, tc);
+        if (tr == 3 && tw >= 10) {
+            for (int px = x + inset + 3; px < x + inset + tw - 3; px++) {
+                pxe_ui_blend_px(surf, px, thumb_y + 1, 0x00FFFFFFu, 70u);
+            }
+        }
+    }
+}
+
+/* ---- public widget entry points --------------------------------------- */
+
 void pxe_draw_bevel_box(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         int sunken, uint32_t fill_col) {
     if (w < 2 || h < 2) return;
+    if (pxe_ui_modern_widgets(surf)) {
+        pxe_draw_bevel_box_modern(surf, x, y, w, h, sunken, fill_col);
+        return;
+    }
     if (fill_col != PXE_COL_TRANSPARENT) {
         pxe_fill_rect(surf, x, y, w, h, fill_col);
     }
@@ -583,6 +938,12 @@ void pxe_draw_bevel_box(const pxe_win_surface_t* surf, int x, int y, int w, int 
 void pxe_draw_button(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                      const char* label, int pressed, int enabled) {
     if (w < 4 || h < 4) return;
+    if (pxe_ui_modern_widgets(surf)) {
+        pxe_draw_button_modern(surf, x, y, w, h, label,
+                               pressed ? PXE_BTN_STATE_PRESSED : PXE_BTN_STATE_NORMAL,
+                               enabled);
+        return;
+    }
     pxe_fill_rect(surf, x, y, w, h, pressed ? PXE_COL_DARK_GRAY : PXE_COL_LIGHT_GRAY);
     if (pressed) {
         pxe_draw_hline(surf, x, y, w, PXE_COL_BLACK);
@@ -602,9 +963,24 @@ void pxe_draw_button(const pxe_win_surface_t* surf, int x, int y, int w, int h,
     }
 }
 
+void pxe_draw_button_ex(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                        const char* label, uint32_t state, int enabled) {
+    if (w < 4 || h < 4) return;
+    if (pxe_ui_modern_widgets(surf)) {
+        pxe_draw_button_modern(surf, x, y, w, h, label, state, enabled);
+        return;
+    }
+    pxe_draw_button(surf, x, y, w, h, label,
+                    (state & PXE_BTN_STATE_PRESSED) ? 1 : 0, enabled);
+}
+
 void pxe_draw_scrollbar(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         int offset, int visible_rows, int total_rows) {
     if (!surf || w < 10 || h < 34) return;
+    if (pxe_ui_modern_widgets(surf)) {
+        pxe_draw_scrollbar_modern(surf, x, y, w, h, offset, visible_rows, total_rows, 0);
+        return;
+    }
 
     int btn_h = 14;
     int track_y = y + btn_h;
@@ -648,4 +1024,16 @@ void pxe_draw_scrollbar(const pxe_win_surface_t* surf, int x, int y, int w, int 
         int thumb_y = track_y + (offset * (track_h - thumb_h)) / max_scroll;
         pxe_draw_bevel_box(surf, x + 1, thumb_y, w - 2, thumb_h, 0, PXE_COL_LIGHT_GRAY);
     }
+}
+
+void pxe_draw_scrollbar_ex(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                           int offset, int visible_rows, int total_rows,
+                           int thumb_pressed) {
+    if (!surf || w < 10 || h < 34) return;
+    if (pxe_ui_modern_widgets(surf)) {
+        pxe_draw_scrollbar_modern(surf, x, y, w, h, offset, visible_rows, total_rows,
+                                  thumb_pressed);
+        return;
+    }
+    pxe_draw_scrollbar(surf, x, y, w, h, offset, visible_rows, total_rows);
 }
