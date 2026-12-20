@@ -38,6 +38,11 @@ static pxe_win_surface_t g_surf;   /* surface handed to the dialog */
 static int g_listdir_calls;
 static int g_listdir_fail_calls;
 static uint64_t g_ticks = 1000u;
+static int g_filter_choice_seen;
+static int g_filter_choice_small;
+static int g_filter_choice_w;
+static char g_filter_choice_lbl[160];
+static int g_filter_big_btn_seen;
 
 void pxe_beep(void) {}
 int  pxe_is_zh(void) { return 1; }
@@ -166,9 +171,23 @@ void pxe_draw_text_small(const pxe_win_surface_t* s, int x, int y, const char* t
 int  pxe_text_width(const char* t) { return t ? (int)strlen(t) * 8 : 0; }
 int  pxe_text_width_small(const char* t) { return t ? (int)strlen(t) * 6 : 0; }
 void pxe_draw_bevel_box(const pxe_win_surface_t* s, int x, int y, int w, int h, int sunken, uint32_t f) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)sunken; (void)f; }
-void pxe_draw_button(const pxe_win_surface_t* s, int x, int y, int w, int h, const char* l, int p, int e) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)l; (void)p; (void)e; }
+void pxe_draw_button(const pxe_win_surface_t* s, int x, int y, int w, int h, const char* l, int p, int e) {
+    (void)s; (void)x; (void)p; (void)e;
+    if (y >= 280 && y < 315 && h == 22 && w > 80 && l && l[0]) {
+        g_filter_big_btn_seen++;
+    }
+}
 void pxe_draw_scrollbar(const pxe_win_surface_t* s, int x, int y, int w, int h, int o, int v, int t) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)o; (void)v; (void)t; }
-void pxe_draw_choice_btn(const pxe_win_surface_t* s, int x, int y, int w, int h, const char* l, int a, int sm) { (void)s; (void)x; (void)y; (void)w; (void)h; (void)l; (void)a; (void)sm; }
+void pxe_draw_choice_btn(const pxe_win_surface_t* s, int x, int y, int w, int h, const char* l, int a, int sm) {
+    (void)s; (void)a;
+    if (x > 250 && y >= 280 && y < 315 && h == 22 && l) {
+        g_filter_choice_seen++;
+        g_filter_choice_small = sm;
+        g_filter_choice_w = w;
+        strncpy(g_filter_choice_lbl, l, sizeof(g_filter_choice_lbl) - 1);
+        g_filter_choice_lbl[sizeof(g_filter_choice_lbl) - 1] = '\0';
+    }
+}
 
 /* Minimal UTF-8 helpers (ASCII only is enough for the loop test). */
 uint32_t utf8_decode_next(const char** p) {
@@ -212,6 +231,11 @@ static void reset_fake(void) {
     g_wait_calls = 0;
     g_listdir_fail_calls = 0;
     g_ticks = 1000u;
+    g_filter_choice_seen = 0;
+    g_filter_choice_small = 0;
+    g_filter_choice_w = 0;
+    g_filter_choice_lbl[0] = '\0';
+    g_filter_big_btn_seen = 0;
 }
 
 /* The dialog is 504x358; its footer buttons live at y = 320..344:
@@ -319,10 +343,31 @@ int main(void) {
                g_listdir_calls);
     }
 
+    /* 7. A long filter label must render with the small font clipped inside
+     *    the filter button bounds (not overflowing via full-size pxe_draw_button). */
+    reset_fake();
+    opts.filter_label = "Text Files (*.txt;*.ini;*.md;*.c;*.h;*.conf;*.log)";
+    opts.filter_exts = "txt;ini;md;c;h";
+    push_ev(1, PXE_EV_MOUSE_UP, 10, 10, 0, 0);
+    rc = pxe_file_dialog_run(&opts, out, sizeof(out));
+    if (rc != 0 || g_filter_big_btn_seen != 0 || g_filter_choice_seen == 0 ||
+        g_filter_choice_small != 1 || g_filter_choice_w <= 0 ||
+        pxe_text_width_small(g_filter_choice_lbl) > g_filter_choice_w - 8) {
+        printf("FAIL filter-btn-clip: rc=%d big=%d choice=%d small=%d w=%d tw=%d lbl='%s'\n",
+               rc, g_filter_big_btn_seen, g_filter_choice_seen, g_filter_choice_small,
+               g_filter_choice_w, pxe_text_width_small(g_filter_choice_lbl),
+               g_filter_choice_lbl);
+        failures++;
+    } else {
+        printf("PASS filter-btn-clip: small clipped label '%s' (tw=%d <= w-8=%d)\n",
+               g_filter_choice_lbl, pxe_text_width_small(g_filter_choice_lbl),
+               g_filter_choice_w - 8);
+    }
+
     if (failures) {
         printf("test_file_dialog_host: %d FAILURE(S)\n", failures);
         return 1;
     }
-    printf("test_file_dialog_host: all 6 checks passed\n");
+    printf("test_file_dialog_host: all 7 checks passed\n");
     return 0;
 }

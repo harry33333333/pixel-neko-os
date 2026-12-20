@@ -869,6 +869,7 @@ int main(int argc, char** argv) {
                             pxe_file_dialog_opts_t opts;
                             memset(&opts, 0, sizeof(opts));
                             opts.mode = PXE_FDLG_OPEN;
+                            opts.zh = s->zh;
                             opts.title = s->zh ? "加载 .pdv 驱动" : "Load .pdv Driver";
                             opts.filter_label = s->zh ? "驱动文件 (*.pdv)" : "Drivers (*.pdv)";
                             opts.filter_exts = "pdv";

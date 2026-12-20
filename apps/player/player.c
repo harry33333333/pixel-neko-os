@@ -542,6 +542,7 @@ static void player_open_dialog(player_t* pl) {
     pxe_file_dialog_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.mode = PXE_FDLG_OPEN;
+    opts.zh = pl->zh;
     opts.title = PL_TR(pl, "打开音频文件", "Open Audio File");
     opts.filter_label = PL_TR(pl, "音频 (*.wav;*.mp3;*.flac)", "Audio (*.wav;*.mp3;*.flac)");
     opts.filter_exts = "wav;mp3;flac";

@@ -1214,6 +1214,7 @@ static void vp_open_dialog(vplayer_t* vp) {
     pxe_file_dialog_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.mode = PXE_FDLG_OPEN;
+    opts.zh = vp->zh;
     opts.title = VP_TR(vp, "打开视频文件", "Open Video File");
     opts.filter_label = VP_TR(vp, "视频 (*.mp4;*.mov;*.h264)", "Video (*.mp4;*.mov;*.h264)");
     opts.filter_exts = "mp4;mov;h264;264";

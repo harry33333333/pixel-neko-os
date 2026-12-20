@@ -465,6 +465,16 @@ static int svga3d_fence_supported(void) {
     return (svga_fifo_read(SVGA_FIFO_CAPABILITIES) & SVGA_FIFO_CAP_FENCE) != 0U;
 }
 
+/* Wake the SVGA host FIFO processor explicitly. */
+static void svga3d_fifo_kick(void) {
+    if ((g_capabilities & SVGA_CAP_EXTENDED_FIFO) &&
+        g_fifo_min >= (SVGA_FIFO_BUSY + 1U) * 4U) {
+        svga_fifo_write(SVGA_FIFO_BUSY, 1U);
+    }
+    svga_hw_mb();
+    svga_write_reg(SVGA_REG_SYNC, 1U);
+}
+
 /* Emit SVGA_CMD_FENCE and wait (bounded) for the device to reach it. */
 static int svga3d_emit_fence_wait(void) {
     if (!g_fifo_ready || !g_active) return 0;
@@ -487,13 +497,78 @@ static int svga3d_emit_fence_wait(void) {
         svga3d_fault("FIFO fence emit failed");
         return 0;
     }
-    for (int i = 0; i < SVGA3D_FENCE_LOOPS; i++) {
+
+    /* Fast path: avoid a VM-exit if the host already retired the fence. */
+    for (int i = 0; i < 4096; i++) {
         if ((int)(svga_fifo_read(SVGA_FIFO_FENCE) - seq) >= 0) {
-            /* Every previously submitted command has completed. */
             g_s3d_inflight = 0ULL;
             return 1;
         }
         __asm__ __volatile__("pause");
+    }
+
+    /* Explicitly kick SVGA_REG_SYNC so a sleeping host FIFO thread wakes up
+     * and processes the queued 3D draw/readback commands (cold-start shader
+     * compilation on VMware Workstation / Fusion can take hundreds of ms). */
+    svga3d_fifo_kick();
+
+    int has_mono = (g_kapi && g_kapi->monotonic_ns != NULL) ? 1 : 0;
+    uint64_t start_ns = has_mono ? g_kapi->monotonic_ns() : 0ULL;
+    uint64_t last_ns = start_ns;
+    uint64_t timeout_ns = (!g_s3d_ready || g_s3d_selftesting)
+                              ? 3000000000ULL /* 3.0 s during 3D bring-up / self-test */
+                              : 1500000000ULL; /* 1.5 s during steady-state rendering */
+    unsigned int no_progress_ticks = 0U;
+
+    for (unsigned int i = 0U; ; i++) {
+        if ((int)(svga_fifo_read(SVGA_FIFO_FENCE) - seq) >= 0) {
+            g_s3d_inflight = 0ULL;
+            return 1;
+        }
+        if (!has_mono && i >= (unsigned int)SVGA3D_FENCE_LOOPS) {
+            break;
+        }
+        if ((i & 0x3FFU) == 0x3FFU) {
+            if (has_mono) {
+                uint64_t now_ns = g_kapi->monotonic_ns();
+                if (now_ns > start_ns && (now_ns - start_ns) >= timeout_ns) {
+                    break;
+                }
+                if (now_ns == last_ns) {
+                    if (++no_progress_ticks >= 256U) break; /* frozen clock guard */
+                } else {
+                    last_ns = now_ns;
+                    no_progress_ticks = 0U;
+                }
+            }
+            /* Re-ring SVGA_REG_SYNC if the host cleared BUSY while unread
+             * commands remain in the FIFO ring. */
+            if (svga_fifo_read(SVGA_FIFO_NEXT_CMD) != svga_fifo_read(SVGA_FIFO_STOP)) {
+                if (!((g_capabilities & SVGA_CAP_EXTENDED_FIFO) &&
+                      g_fifo_min >= (SVGA_FIFO_BUSY + 1U) * 4U) ||
+                    svga_fifo_read(SVGA_FIFO_BUSY) == 0U) {
+                    svga3d_fifo_kick();
+                }
+            }
+            /* Light I/O pace (~1 us on real hardware) to avoid starving the
+             * hypervisor host thread during long GPU readbacks. */
+            outb(0x80, 0);
+        } else {
+            __asm__ __volatile__("pause");
+        }
+    }
+
+    {
+        unsigned int got_fence = svga_fifo_read(SVGA_FIFO_FENCE);
+        unsigned int next_cmd  = svga_fifo_read(SVGA_FIFO_NEXT_CMD);
+        unsigned int stop_cmd  = svga_fifo_read(SVGA_FIFO_STOP);
+        unsigned int fifo_busy = ((g_capabilities & SVGA_CAP_EXTENDED_FIFO) &&
+                                  g_fifo_min >= (SVGA_FIFO_BUSY + 1U) * 4U)
+                                     ? svga_fifo_read(SVGA_FIFO_BUSY)
+                                     : 0U;
+        unsigned int reg_busy  = svga_read_reg(SVGA_REG_BUSY);
+        klog_warn("[SVGA3D] fence wait timed out: want=%u got=%u next=%u stop=%u fifo_busy=%u reg_busy=%u",
+                  seq, got_fence, next_cmd, stop_cmd, fifo_busy, reg_busy);
     }
     svga3d_fault("FIFO fence timeout");
     return 0;
@@ -2028,7 +2103,7 @@ static int svga3d_selftest(void) {
 
     /* RT is X8R8G8B8 and the texture is A8R8G8B8. */
     uint32_t rt_flags = SVGA3D_SURFACE_HINT_RENDERTARGET | SVGA3D_SURFACE_HINT_TEXTURE |
-                        SVGA3D_SURFACE_HINT_DYNAMIC;
+                        SVGA3D_SURFACE_HINT_DYNAMIC | SVGA3D_SURFACE_HINT_RT_LOCKABLE;
     uint32_t tex_flags = SVGA3D_SURFACE_HINT_TEXTURE | SVGA3D_SURFACE_HINT_DYNAMIC;
     fail = "surface allocation failed";
     rt_slot = svga3d_surface_alloc(ST_DIM, ST_DIM, SVGA3D_X8R8G8B8, rt_flags, 0, 0);

@@ -104,6 +104,11 @@ static uint32_t stub_hwversion;
 static uint32_t stub_hwversion_revised;
 static int stub_allow_2d;
 static int stub_stall_fence;
+static int stub_defer_fence_until_sync;
+static uint32_t stub_deferred_fence_seq;
+static unsigned int stub_sync_writes;
+static uint64_t stub_mono_clock_ns;
+static uint64_t stub_mono_step_ns;
 static int stub_corrupt_readback;
 static int stub_no_blur; /* inject: ps_blur_separable degenerates to centre tap */
 
@@ -366,6 +371,11 @@ static uint16_t stub_pci_enable(const pdv_pci_device_t* dev) {
     return 0;
 }
 
+static uint64_t stub_monotonic_ns(void) {
+    stub_mono_clock_ns += stub_mono_step_ns;
+    return stub_mono_clock_ns;
+}
+
 static const pdv_kernel_api_t stub_api = {
     .ddk_version = PDV_DDK_VERSION_1_0,
     .log_printf = stub_log,
@@ -383,6 +393,7 @@ static const pdv_kernel_api_t stub_api = {
     .fb_set_surface = stub_fb_set_surface,
     .fb_get_desktop_mode = stub_fb_get_mode,
     .register_display_driver = stub_register_display,
+    .monotonic_ns = stub_monotonic_ns,
 };
 
 /* --------------------------------------------------------------------------
@@ -1201,12 +1212,18 @@ static void stub_process(uint32_t* w, size_t total) {
         stub_fence_cmds++;
         if (!stub_stall_fence) {
             uint32_t seq = w[1];
-            uint32_t cur = 0;
-            memcpy(&cur, stub_fifo + SVGA_FIFO_FENCE * 4, 4);
-            if ((int)(seq - cur) > 0) memcpy(stub_fifo + SVGA_FIFO_FENCE * 4, &seq, 4);
-            /* A completed fence retires every queued draw: their vertex reads
-             * can no longer observe later guest writes. */
-            stub_vb_pending_count = 0;
+            if (stub_defer_fence_until_sync) {
+                if ((int)(seq - stub_deferred_fence_seq) > 0) {
+                    stub_deferred_fence_seq = seq;
+                }
+            } else {
+                uint32_t cur = 0;
+                memcpy(&cur, stub_fifo + SVGA_FIFO_FENCE * 4, 4);
+                if ((int)(seq - cur) > 0) memcpy(stub_fifo + SVGA_FIFO_FENCE * 4, &seq, 4);
+                /* A completed fence retires every queued draw: their vertex reads
+                 * can no longer observe later guest writes. */
+                stub_vb_pending_count = 0;
+            }
         }
         break;
     case 34: /* DEFINE_SCREEN */
@@ -1381,6 +1398,19 @@ static void stub_reg_write(uint32_t reg, uint32_t value) {
         }
     }
     if (reg == SVGA_REG_SYNC || reg == SVGA_REG_CONFIG_DONE) {
+        if (reg == SVGA_REG_SYNC) {
+            stub_sync_writes++;
+            if (stub_defer_fence_until_sync && !stub_stall_fence &&
+                stub_deferred_fence_seq != 0U) {
+                uint32_t cur = 0;
+                memcpy(&cur, stub_fifo + SVGA_FIFO_FENCE * 4, 4);
+                if ((int)(stub_deferred_fence_seq - cur) > 0) {
+                    memcpy(stub_fifo + SVGA_FIFO_FENCE * 4,
+                           &stub_deferred_fence_seq, 4);
+                }
+                stub_vb_pending_count = 0;
+            }
+        }
         uint32_t zero = 0;
         memcpy(stub_fifo + SVGA_FIFO_BUSY * 4, &zero, 4);
     }
@@ -1496,6 +1526,11 @@ static void stub_reset(const stub_cfg_t* cfg) {
     stub_hwversion_revised = cfg->hwversion_revised;
     stub_allow_2d = cfg->allow_2d;
     stub_stall_fence = cfg->stall_fence;
+    stub_defer_fence_until_sync = 0;
+    stub_deferred_fence_seq = 0U;
+    stub_sync_writes = 0U;
+    stub_mono_clock_ns = 1000000ULL;
+    stub_mono_step_ns = 10000000ULL; /* 10 ms per poll so stall tests exit fast */
     stub_corrupt_readback = cfg->corrupt_readback;
     stub_no_blur = cfg->no_blur;
 
@@ -2820,6 +2855,21 @@ static void test_gb_vb_ring_wrap(void) {
     CHECK(ops->frame_present(1) == 1);
 }
 
+/* GB: a slow host GPU (e.g. VMware Workstation cold-start shader compilation
+ * or sleeping FIFO thread) only retires SVGA_CMD_FENCE after SVGA_REG_SYNC is
+ * rung during svga3d_emit_fence_wait().  Self-test must still pass cleanly. */
+static void test_gb_delayed_fence_sync_wakeup(void) {
+    stub_reset(&k_cfg_gb_3d);
+    stub_defer_fence_until_sync = 1;
+    CHECK(stub_probe() == 1);
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    CHECK(ops->has_faulted() == 0);
+    CHECK(stub_sync_writes > 0U);
+    CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA 3D (GBObjects)");
+    CHECK((ops->get_caps() & PDV_GFX_CAP_DWM_BLUR) != 0U);
+}
+
 int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
@@ -2841,6 +2891,7 @@ int main(void) {
     test_svga3d_protocol_ids();
     test_pixel_exact_transform();
     test_gb_vb_ring_wrap();
+    test_gb_delayed_fence_sync_wakeup();
 
     if (g_failures) {
         printf("test_svga3d: %d failure(s), %d checks\n", g_failures, g_checks);

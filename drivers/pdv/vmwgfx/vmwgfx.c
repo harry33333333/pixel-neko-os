@@ -251,6 +251,19 @@ static unsigned int svga_bytes_per_pixel(int bpp) {
     return 4;
 }
 
+/* Hardware memory fence between FIFO ring stores and SVGA_FIFO_BUSY loads.
+ * On x86-64 TSO a subsequent load (SVGA_FIFO_BUSY) can bypass a buffered store
+ * (SVGA_FIFO_NEXT_CMD), causing the guest to observe BUSY==1 while the host
+ * already saw NEXT_CMD==STOP, cleared BUSY=0 and went to sleep without a
+ * SVGA_REG_SYNC wakeup. */
+static inline void svga_hw_mb(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("mfence" : : : "memory");
+#else
+    mmio_barrier();
+#endif
+}
+
 static int svga_fifo_emit(const unsigned int* words, unsigned int count);
 
 static void vmware_svga_sync_hard(void) {
@@ -317,9 +330,9 @@ static int svga_fifo_emit(const unsigned int* words, unsigned int count) {
                 cursor += 4U;
                 if (cursor == g_fifo_max) cursor = g_fifo_min;
             }
-            mmio_barrier();
+            svga_hw_mb();
             svga_fifo_write(SVGA_FIFO_NEXT_CMD, cursor);
-            mmio_barrier();
+            svga_hw_mb();
             if ((g_capabilities & SVGA_CAP_EXTENDED_FIFO) &&
                 g_fifo_min >= (SVGA_FIFO_BUSY + 1U) * 4U &&
                 svga_fifo_read(SVGA_FIFO_BUSY) == 0U) {

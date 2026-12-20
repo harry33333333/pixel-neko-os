@@ -430,7 +430,11 @@ static void fd_render(const fdlg_state_t* st, const pxe_win_surface_t* surf) {
         const char* flbl = st->filter_active
                                ? (st->filter_label[0] ? st->filter_label : st->filter_exts)
                                : FD_TR(st, "所有文件 (*.*)", "All Files (*.*)");
-        pxe_draw_button(surf, fn_x + fn_w + 8, fy, W - (fn_x + fn_w + 16), 22, flbl, 0, 1);
+        int fx = fn_x + fn_w + 8;
+        int fw = W - (fn_x + fn_w + 16);
+        char clip_flbl[128];
+        utf8_clip_by_pixels(flbl, fw - 10, 1, clip_flbl, sizeof(clip_flbl));
+        pxe_draw_choice_btn(surf, fx, fy, fw, 22, clip_flbl, 0, 1);
     }
 
     int by = fy + 30;

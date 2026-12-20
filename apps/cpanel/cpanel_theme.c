@@ -703,6 +703,7 @@ static void th_open_path_modal(cpanel_theme_t* t, int target) {
     pxe_file_dialog_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.mode = PXE_FDLG_OPEN;
+    opts.zh = t->zh;
     char init_buf[PXE_THEME_PATH_MAX];
     const char* cur = "";
     if (target == CP_THEME_PATH_WALLPAPER) {

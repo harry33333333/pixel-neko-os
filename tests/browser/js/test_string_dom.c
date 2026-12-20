@@ -180,6 +180,36 @@ static void test_dom_child_lifetime(neko_js_t *js)
         "true:2:2", "buildFragment sequence keeps nodes usable");
 }
 
+static void test_url_search_params_leading_qmark(neko_js_t *js)
+{
+    /* Regression test for Baidu navigation crash (#PF CR2=0x1f59):
+     * new URLSearchParams("?a=1") used to advance the JS_ToCString pointer
+     * past '?' before passing it to JS_FreeCString, decrementing a misaligned
+     * address inside the JSString header (corrupting ref_count and len on an
+     * interned atom and triggering a double-free during neko_js_destroy/GC). */
+    test_string(js,
+        "(function(){"
+        "var s='?a=1';"
+        "var o={}; o[s]=42;"
+        "var p=new URLSearchParams(s);"
+        "var p2=new URLSearchParams('?foo=bar&baz=9');"
+        "var o2={}; o2['?foo=bar&baz=9']=7;"
+        "return s.length+':'+s+':'+p.get('a')+':'+p2.get('foo')+':'+p2.get('baz')+':'+o[s]+':'+o2['?foo=bar&baz=9'];"
+        "})()",
+        "4:?a=1:1:bar:9:42:7", "URLSearchParams leading '?' preserves JSString/atom header");
+
+    /* Concatenating onto a single-ref string that is also an interned atom
+     * must not mutate the atom in place. */
+    test_string(js,
+        "(function(){"
+        "var o={}; o['atom_key_xyz']=99;"
+        "var k=Object.keys(o)[0];"
+        "var c=k+'_suffix';"
+        "return k+':'+c+':'+o['atom_key_xyz'];"
+        "})()",
+        "atom_key_xyz:atom_key_xyz_suffix:99", "concat on atom string does not mutate atom in place");
+}
+
 int main(void)
 {
     test_host_t h;
@@ -197,6 +227,7 @@ int main(void)
 
     test_string_ropes_and_slices(js);
     test_dom_child_lifetime(js);
+    test_url_search_params_leading_qmark(js);
 
     neko_js_destroy(js);
     lxb_html_document_destroy(doc);

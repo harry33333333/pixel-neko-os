@@ -5543,9 +5543,10 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
         goto ret_op1;
     }
     /* In-place concatenation writes past p1->len inside p1's own block, which
-     * is only valid for flat strings (a slice's block holds the slice struct
-     * right after the header, not its bytes). */
-    if (JS_REF_COUNT(p1) == 1 && p1->kind == JS_STRING_KIND_NORMAL && p1->is_wide_char == p2->is_wide_char
+     * is only valid for flat, non-atom strings (a slice's block holds the
+     * slice struct right after the header, and an atom is registered in
+     * rt->atom_hash under its original length and hash). */
+    if (JS_REF_COUNT(p1) == 1 && p1->kind == JS_STRING_KIND_NORMAL && p1->atom_type == 0 && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->is_wide_char) {

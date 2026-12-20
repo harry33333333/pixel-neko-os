@@ -853,6 +853,52 @@ static void pxe_ui_crystal_gloss(const pxe_win_surface_t* surf, int x, int y, in
 
 /* ---- modern button ---------------------------------------------------- */
 
+/* Clip a UTF-8 label to fit within max_px using the active TTF font metrics,
+ * appending "..." when truncated.  Guarantees dst is NUL-terminated. */
+static const char* pxe_clip_label_ttf(const char* src, int max_px,
+                                      int size_px, uint32_t flags,
+                                      char* dst, size_t dst_cap) {
+    if (!src || !src[0] || !dst || dst_cap == 0u) return src;
+    if (max_px <= 0) {
+        dst[0] = '\0';
+        return dst;
+    }
+    if (pxe_text_width_ttf(src, size_px, flags) <= max_px) {
+        return src;
+    }
+    int ell_w = pxe_text_width_ttf("...", size_px, flags);
+    if (ell_w > max_px || dst_cap <= 4u) {
+        dst[0] = '\0';
+        return dst;
+    }
+    size_t best_len = 0u;
+    const char* p = src;
+    char tmp[160];
+    while (*p) {
+        const char* prev = p;
+        uint32_t cp = utf8_decode_next(&p);
+        if (cp == 0u) break;
+        size_t nlen = (size_t)(p - src);
+        if (nlen + 4u > dst_cap || nlen + 4u > sizeof(tmp)) break;
+        memcpy(tmp, src, nlen);
+        tmp[nlen] = '.';
+        tmp[nlen + 1u] = '.';
+        tmp[nlen + 2u] = '.';
+        tmp[nlen + 3u] = '\0';
+        if (pxe_text_width_ttf(tmp, size_px, flags) > max_px) {
+            break;
+        }
+        best_len = nlen;
+        (void)prev;
+    }
+    if (best_len > 0u) memcpy(dst, src, best_len);
+    dst[best_len] = '.';
+    dst[best_len + 1u] = '.';
+    dst[best_len + 2u] = '.';
+    dst[best_len + 3u] = '\0';
+    return dst;
+}
+
 static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                                    const char* label, uint32_t state, int enabled) {
     int pressed = (state & PXE_BTN_STATE_PRESSED) != 0u;
@@ -902,18 +948,31 @@ static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, 
     if (!label || !label[0]) return;
 
     int off = pressed ? 1 : 0;
+    int max_w = w - 8;
+    if (max_w <= 0) return;
+    char clip_buf[160];
     if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
         const int size_px = 14;
         const uint32_t flags = PXE_FONT_FLAG_CLEARTYPE;
-        int tw = pxe_text_width_ttf(label, size_px, flags);
+        const char* draw_lbl = pxe_clip_label_ttf(label, max_w, size_px, flags,
+                                                  clip_buf, sizeof(clip_buf));
+        int tw = pxe_text_width_ttf(draw_lbl, size_px, flags);
         int tx = x + (w - tw) / 2 + off;
+        if (tx < x + 4) tx = x + 4;
         int ty = y + (h - size_px) / 2 + off;
-        pxe_draw_text_ttf(surf, tx, ty, label, text_rgb, size_px, flags);
+        pxe_draw_text_ttf(surf, tx, ty, draw_lbl, text_rgb, size_px, flags);
     } else {
-        int tw = pxe_text_width(label);
+        const char* draw_lbl = label;
+        int tw = pxe_text_width(draw_lbl);
+        if (tw > max_w) {
+            utf8_clip_by_pixels(label, max_w, 0, clip_buf, sizeof(clip_buf));
+            draw_lbl = clip_buf;
+            tw = pxe_text_width(draw_lbl);
+        }
         int tx = x + (w - tw) / 2 + off;
+        if (tx < x + 4) tx = x + 4;
         int ty = y + (h - 16) / 2 + off;
-        pxe_draw_text(surf, tx, ty, label, text_rgb);
+        pxe_draw_text(surf, tx, ty, draw_lbl, text_rgb);
     }
 }
 
@@ -1017,13 +1076,22 @@ void pxe_draw_choice_btn(const pxe_win_surface_t* surf, int x, int y, int w, int
     if (!surf || w < 4 || h < 4) return;
     if (!pxe_ui_modern_widgets(surf)) {
         pxe_draw_bevel_box(surf, x, y, w, h, 0, active ? PXE_COL_BLUE : PXE_COL_LIGHT_GRAY);
-        if (label && label[0]) {
-            int tw = small ? pxe_text_width_small(label) : pxe_text_width(label);
+        if (label && label[0] && w > 8) {
+            int max_w = w - 8;
+            char clip_buf[160];
+            const char* draw_lbl = label;
+            int tw = small ? pxe_text_width_small(draw_lbl) : pxe_text_width(draw_lbl);
+            if (tw > max_w) {
+                utf8_clip_by_pixels(label, max_w, small, clip_buf, sizeof(clip_buf));
+                draw_lbl = clip_buf;
+                tw = small ? pxe_text_width_small(draw_lbl) : pxe_text_width(draw_lbl);
+            }
             int th = small ? 12 : 16;
             int tx = x + (w - tw) / 2;
+            if (tx < x + 4) tx = x + 4;
             int ty = y + (h - th) / 2;
-            if (small) pxe_draw_text_small(surf, tx, ty, label, active ? PXE_COL_WHITE : PXE_COL_BLACK);
-            else pxe_draw_text(surf, tx, ty, label, active ? PXE_COL_WHITE : PXE_COL_BLACK);
+            if (small) pxe_draw_text_small(surf, tx, ty, draw_lbl, active ? PXE_COL_WHITE : PXE_COL_BLACK);
+            else pxe_draw_text(surf, tx, ty, draw_lbl, active ? PXE_COL_WHITE : PXE_COL_BLACK);
         }
         return;
     }
@@ -1044,22 +1112,34 @@ void pxe_draw_choice_btn(const pxe_win_surface_t* surf, int x, int y, int w, int
         if (crystal) pxe_ui_crystal_gloss(surf, x, y, w, h, 130u, 20u);
         pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 190u);
     }
-    if (label && label[0]) {
+    if (label && label[0] && w > 8) {
         uint32_t fg = active ? 0x00FFFFFFu : PXE_UI_BTN_TEXT;
+        int max_w = w - 8;
+        char clip_buf[160];
         if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
             int fpx = small ? 12 : 14;
             uint32_t flags = PXE_FONT_FLAG_CLEARTYPE;
-            int tw = pxe_text_width_ttf(label, fpx, flags);
+            const char* draw_lbl = pxe_clip_label_ttf(label, max_w, fpx, flags,
+                                                      clip_buf, sizeof(clip_buf));
+            int tw = pxe_text_width_ttf(draw_lbl, fpx, flags);
             int tx = x + (w - tw) / 2;
+            if (tx < x + 4) tx = x + 4;
             int ty = y + (h - fpx) / 2;
-            pxe_draw_text_ttf(surf, tx, ty, label, fg, fpx, flags);
+            pxe_draw_text_ttf(surf, tx, ty, draw_lbl, fg, fpx, flags);
         } else {
-            int tw = small ? pxe_text_width_small(label) : pxe_text_width(label);
+            const char* draw_lbl = label;
+            int tw = small ? pxe_text_width_small(draw_lbl) : pxe_text_width(draw_lbl);
+            if (tw > max_w) {
+                utf8_clip_by_pixels(label, max_w, small, clip_buf, sizeof(clip_buf));
+                draw_lbl = clip_buf;
+                tw = small ? pxe_text_width_small(draw_lbl) : pxe_text_width(draw_lbl);
+            }
             int th = small ? 12 : 16;
             int tx = x + (w - tw) / 2;
+            if (tx < x + 4) tx = x + 4;
             int ty = y + (h - th) / 2;
-            if (small) pxe_draw_text_small(surf, tx, ty, label, fg);
-            else pxe_draw_text(surf, tx, ty, label, fg);
+            if (small) pxe_draw_text_small(surf, tx, ty, draw_lbl, fg);
+            else pxe_draw_text(surf, tx, ty, draw_lbl, fg);
         }
     }
 }
@@ -1165,12 +1245,21 @@ void pxe_draw_button(const pxe_win_surface_t* surf, int x, int y, int w, int h,
         pxe_draw_bevel_box(surf, x, y, w, h, 0, PXE_COL_TRANSPARENT);
     }
 
-    if (label && label[0]) {
-        int tw = pxe_text_width(label);
+    if (label && label[0] && w > 8) {
+        int max_w = w - 8;
+        char clip_buf[160];
+        const char* draw_lbl = label;
+        int tw = pxe_text_width(draw_lbl);
+        if (tw > max_w) {
+            utf8_clip_by_pixels(label, max_w, 0, clip_buf, sizeof(clip_buf));
+            draw_lbl = clip_buf;
+            tw = pxe_text_width(draw_lbl);
+        }
         int tx = x + (w - tw) / 2 + (pressed ? 1 : 0);
+        if (tx < x + 4) tx = x + 4;
         int ty = y + (h - 16) / 2 + (pressed ? 1 : 0);
         uint32_t fg = !enabled ? PXE_COL_DARK_GRAY : (pressed ? PXE_COL_WHITE : PXE_COL_BLACK);
-        pxe_draw_text(surf, tx, ty, label, fg);
+        pxe_draw_text(surf, tx, ty, draw_lbl, fg);
     }
 }
 

@@ -163,6 +163,7 @@ static void ed_open_modal_path(notepad_t* ed, int kind) {
     pxe_file_dialog_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.mode = (kind == MODAL_SAVE_AS) ? PXE_FDLG_SAVE : PXE_FDLG_OPEN;
+    opts.zh = ed->zh;
     opts.title = (kind == MODAL_SAVE_AS)
         ? NP_TR(ed, "保存文件", "Save File")
         : NP_TR(ed, "打开文件", "Open File");

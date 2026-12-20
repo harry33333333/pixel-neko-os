@@ -883,9 +883,11 @@ JSValue neko_url_construct(neko_js_t *js, JSValueConst new_target, int iface,
             s = "";
             slen = 0;
         }
-        if (s && slen > 0 && s[0] == '?') {
-            s++;
-            slen--;
+        const char *q = s;
+        size_t qlen = slen;
+        if (q && qlen > 0 && q[0] == '?') {
+            q++;
+            qlen--;
         }
         mraw = lexbor_mraw_create();
         if (!mraw || lexbor_mraw_init(mraw, 256) != LXB_STATUS_OK) {
@@ -894,7 +896,7 @@ JSValue neko_url_construct(neko_js_t *js, JSValueConst new_target, int iface,
             if (have_init == 2) JS_FreeCString(ctx, s);
             return JS_ThrowInternalError(ctx, "out of memory");
         }
-        sp = lxb_url_search_params_init(mraw, (const lxb_char_t *)s, slen);
+        sp = lxb_url_search_params_init(mraw, (const lxb_char_t *)q, qlen);
         if (have_init == 1)
             free(init);
         if (have_init == 2)

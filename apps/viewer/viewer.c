@@ -1851,6 +1851,7 @@ static void viewer_open_dialog(viewer_t* vw) {
     pxe_file_dialog_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.mode = PXE_FDLG_OPEN;
+    opts.zh = vw->zh;
     opts.title = VW_TR(vw, "打开图片", "Open Image");
     opts.filter_label = VW_TR(vw, "图片 (*.bmp;*.png;*.jpg)", "Images (*.bmp;*.png;*.jpg)");
     opts.filter_exts = "bmp;png;jpg;jpeg";
