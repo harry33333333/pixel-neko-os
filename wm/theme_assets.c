@@ -20,6 +20,11 @@ uint8_t wm_corner_alpha[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
 uint8_t wm_corner_outline[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
 uint8_t wm_corner_highlight[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
 
+uint8_t wm_corner8_alpha[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+uint8_t wm_corner8_outline[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+uint8_t wm_corner8_highlight[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+uint8_t wm_client_corner6_alpha[WM_THEME_CLIENT_CORNER_R][WM_THEME_CLIENT_CORNER_R];
+
 uint8_t wm_shadow_corner_basic[WM_THEME_SHADOW_BASIC][WM_THEME_SHADOW_BASIC];
 uint8_t wm_shadow_corner_crystal[WM_THEME_SHADOW_CRYSTAL][WM_THEME_SHADOW_CRYSTAL];
 static uint8_t g_shadow_edge_basic[WM_THEME_SHADOW_BASIC];
@@ -189,39 +194,83 @@ static void build_button_bitmap(uint32_t* out, int kind, int state, int active) 
     }
 }
 
-static void build_corner_masks(void) {
-    /* Top-left 5x5 corner of a 5px radius. Pixel centers in half-px units:
-     * pixel (x,y) centre = (2x+1, 2y+1), circle centre = (10, 10), R = 10. */
-    const int R_Q8 = 10 * 256; /* 5.0px in half-px q8 */
-    const int AA_W = 512;      /* 1px transition */
-    for (int y = 0; y < WM_THEME_CORNER_RADIUS; y++) {
-        for (int x = 0; x < WM_THEME_CORNER_RADIUS; x++) {
-            int dx2 = 2 * x + 1 - 10;
-            int dy2 = 2 * y + 1 - 10;
+static void build_corner_table(int radius, uint8_t* alpha_out,
+                               uint8_t* outline_out, uint8_t* highlight_out) {
+    /* Top-left r x r corner. Pixel centers in half-px units:
+     * pixel (x,y) centre = (2x+1, 2y+1), circle centre = (2r, 2r), R = 2r. */
+    const int center = radius * 2;
+    const int R_Q8 = center * 256;
+    const int AA_W = 512; /* 1px transition */
+    for (int y = 0; y < radius; y++) {
+        for (int x = 0; x < radius; x++) {
+            int dx2 = 2 * x + 1 - center;
+            int dy2 = 2 * y + 1 - center;
             uint32_t d2 = (uint32_t)(dx2 * dx2 + dy2 * dy2);
             uint32_t dq8 = wm_theme_isqrt32(d2 << 16);
             int cov = ((R_Q8 + (AA_W / 2)) - (int)dq8) * 255 / AA_W;
             cov = clamp255(cov);
-            wm_corner_alpha[y][x] = (uint8_t)cov;
+            alpha_out[y * radius + x] = (uint8_t)cov;
 
-            /* Outer 1px dark stroke: band [R-512, R] weighted 0..115. */
-            int out_w = 0;
-            int d_out = (int)dq8 - (R_Q8 - 512);
-            if (d_out > 0) out_w = (d_out >= 512) ? 255 : (d_out * 255) / 512;
-            if (cov < out_w) out_w = cov;
-            wm_corner_outline[y][x] = (uint8_t)((out_w * 115) / 255);
-
-            /* Inner 1px white highlight: band [R-1024, R-512] weighted 0..128. */
-            int hl_w = 0;
-            int d_hl = (int)dq8 - (R_Q8 - 1024);
-            if (d_hl > 0 && d_hl < 512) {
-                hl_w = (d_hl < 256) ? ((d_hl * 255) / 256)
-                                    : (((512 - d_hl) * 255) / 256);
+            if (outline_out) {
+                int out_w = 0;
+                int d_out = (int)dq8 - (R_Q8 - 512);
+                if (d_out > 0) out_w = (d_out >= 512) ? 255 : (d_out * 255) / 512;
+                if (cov < out_w) out_w = cov;
+                outline_out[y * radius + x] = (uint8_t)((out_w * 115) / 255);
             }
-            if (hl_w > cov) hl_w = cov;
-            wm_corner_highlight[y][x] = (uint8_t)((hl_w * 128) / 255);
+            if (highlight_out) {
+                int hl_w = 0;
+                int d_hl = (int)dq8 - (R_Q8 - 1024);
+                if (d_hl > 0 && d_hl < 512) {
+                    hl_w = (d_hl < 256) ? ((d_hl * 255) / 256)
+                                        : (((512 - d_hl) * 255) / 256);
+                }
+                if (hl_w > cov) hl_w = cov;
+                highlight_out[y * radius + x] = (uint8_t)((hl_w * 128) / 255);
+            }
         }
     }
+}
+
+static void build_corner_masks(void) {
+    build_corner_table(WM_THEME_CORNER_RADIUS,
+                       &wm_corner_alpha[0][0],
+                       &wm_corner_outline[0][0],
+                       &wm_corner_highlight[0][0]);
+    build_corner_table(WM_THEME_CORNER_RADIUS_CRYSTAL,
+                       &wm_corner8_alpha[0][0],
+                       &wm_corner8_outline[0][0],
+                       &wm_corner8_highlight[0][0]);
+    build_corner_table(WM_THEME_CLIENT_CORNER_R,
+                       &wm_client_corner6_alpha[0][0],
+                       NULL, NULL);
+}
+
+void wm_corner_mask_lookup(int radius, int cx, int cy,
+                           uint8_t* alpha, uint8_t* outline, uint8_t* highlight) {
+    if (radius >= WM_THEME_CORNER_RADIUS_CRYSTAL) {
+        if (cx < 0 || cy < 0 || cx >= WM_THEME_CORNER_RADIUS_CRYSTAL ||
+            cy >= WM_THEME_CORNER_RADIUS_CRYSTAL) {
+            if (alpha) *alpha = 255;
+            if (outline) *outline = 0;
+            if (highlight) *highlight = 0;
+            return;
+        }
+        if (alpha) *alpha = wm_corner8_alpha[cy][cx];
+        if (outline) *outline = wm_corner8_outline[cy][cx];
+        if (highlight) *highlight = wm_corner8_highlight[cy][cx];
+        return;
+    }
+    if (cx < 0 || cy < 0 || cx >= WM_THEME_CORNER_RADIUS ||
+        cy >= WM_THEME_CORNER_RADIUS) {
+        if (alpha) *alpha = 255;
+        if (outline) *outline = 0;
+        if (highlight) *highlight = 0;
+        return;
+    }
+    if (alpha) *alpha = wm_corner_alpha[cy][cx];
+    if (outline) *outline = wm_corner_outline[cy][cx];
+    if (highlight) *highlight = wm_corner_highlight[cy][cx];
 }
 
 static void build_shadow_table(uint8_t* table, int size) {

@@ -109,7 +109,7 @@ static const wm_theme_metrics_t k_metrics_neko_crystal = {
     .menubar_h       = 24,
     .titlebar_h      = 23,
     .border_w        = 2,
-    .corner_radius   = 5,
+    .corner_radius   = 8,
     .shadow_size     = 12,
     .btn_size        = 14,
     .btn_margin      = 6,
@@ -367,29 +367,8 @@ int wm_theme_safe_mode_requested(void) {
 }
 
 int wm_theme_find_system_drive(void) {
-    char drv = settings_get_system_drive();
+    char drv = settings_get_active_drive();
     if (drv) return (int)(unsigned char)drv;
-    char cd = vfs_get_boot_cdrom_letter();
-    if (cd) {
-        char p[40];
-        int n = 0;
-        p[n++] = cd; p[n++] = ':';
-        const char* suf = "\\system\\fonts\\fonts.ini";
-        for (int i = 0; suf[i]; i++) p[n++] = suf[i];
-        p[n] = '\0';
-        vfs_dirent_t ent;
-        if (vfs_find_file(p, &ent) == VFS_OK && !ent.is_dir) return (int)(unsigned char)cd;
-    }
-    for (char d = 'C'; d <= 'Z'; d++) {
-        char p[40];
-        int n = 0;
-        p[n++] = d; p[n++] = ':';
-        const char* suf = "\\system\\fonts\\fonts.ini";
-        for (int i = 0; suf[i]; i++) p[n++] = suf[i];
-        p[n] = '\0';
-        vfs_dirent_t ent;
-        if (vfs_find_file(p, &ent) == VFS_OK && !ent.is_dir) return (int)(unsigned char)d;
-    }
     return 0;
 }
 
@@ -541,16 +520,69 @@ void wm_theme_builtin_desc(int index, pxe_theme_desc_t* out) {
                            out->shutdown_wav, sizeof(out->shutdown_wav));
 }
 
+static int theme_match_system_token(const char* p) {
+    static const char k_tok[] = "%SYSTEM%";
+    for (int i = 0; i < 8; i++) {
+        char c = p[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != k_tok[i]) return 0;
+    }
+    return 1;
+}
+
+static int theme_is_system_subpath(const char* p) {
+    if (!p || !p[0] || p[1] != ':') return 0;
+    static const char k_sys[] = "\\system\\";
+    for (int i = 0; k_sys[i]; i++) {
+        char c = p[2 + i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != k_sys[i]) return 0;
+    }
+    return 1;
+}
+
 static void theme_resolve_path(const char* in, char* out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!in || !in[0]) return;
-    if (in[1] == ':') {
-        theme_copy(out, cap, in);
-        return;
-    }
     char drive = (char)wm_theme_find_system_drive();
     if (!drive) drive = 'C';
+    if (theme_match_system_token(in)) {
+        size_t i = 0;
+        out[i++] = drive;
+        if (i + 1 < cap) out[i++] = ':';
+        const char* sys = "\\system";
+        for (size_t k = 0; sys[k] && i + 1 < cap; k++) out[i++] = sys[k];
+        for (size_t k = 8; in[k] && i + 1 < cap; k++) {
+            out[i++] = (in[k] == '/') ? '\\' : in[k];
+        }
+        out[i] = '\0';
+        return;
+    }
+    if (in[1] == ':') {
+        theme_copy(out, cap, in);
+        /* If a \system\... asset points to another drive letter (e.g. C: while
+         * running Live CD on D:) and doesn't exist there, remap to the active
+         * system partition when present. */
+        if (theme_is_system_subpath(out)) {
+            char cur = out[0];
+            if (cur >= 'a' && cur <= 'z') cur = (char)(cur - 'a' + 'A');
+            if (cur != drive) {
+                vfs_dirent_t ent;
+                if (vfs_find_file(out, &ent) != VFS_OK || ent.is_dir) {
+                    char alt[256];
+                    alt[0] = drive;
+                    alt[1] = ':';
+                    theme_copy(alt + 2, sizeof(alt) - 2, out + 2);
+                    if (vfs_find_file(alt, &ent) == VFS_OK && !ent.is_dir) {
+                        theme_copy(out, cap, alt);
+                    }
+                }
+            }
+        }
+        return;
+    }
     size_t i = 0;
     out[i++] = drive;
     if (i + 1 < cap) out[i++] = ':';
@@ -603,24 +635,40 @@ int wm_theme_apply_desc(const pxe_theme_desc_t* desc, const char* theme_path) {
     int bpp = screen_bpp;
 
     /* 1. Prepare wallpaper / solid background before switching metrics. */
-    (void)apply_wallpaper_desc(desc);
+    pxe_theme_desc_t resolved = *desc;
+    if (resolved.desktop_mode == PXE_DESKTOP_MODE_WALLPAPER && resolved.wallpaper_path[0]) {
+        char wp_res[256];
+        theme_resolve_path(resolved.wallpaper_path, wp_res, sizeof(wp_res));
+        theme_copy(resolved.wallpaper_path, sizeof(resolved.wallpaper_path), wp_res);
+    }
+    if (resolved.startup_wav[0]) {
+        char sw_res[256];
+        theme_resolve_path(resolved.startup_wav, sw_res, sizeof(sw_res));
+        theme_copy(resolved.startup_wav, sizeof(resolved.startup_wav), sw_res);
+    }
+    if (resolved.shutdown_wav[0]) {
+        char dw_res[256];
+        theme_resolve_path(resolved.shutdown_wav, dw_res, sizeof(dw_res));
+        theme_copy(resolved.shutdown_wav, sizeof(resolved.shutdown_wav), dw_res);
+    }
+    (void)apply_wallpaper_desc(&resolved);
 
     /* 2. Atomically switch metrics, tier preference, glass & font AA. */
-    g_pref_font_aa = (desc->font_aa <= PXE_FONT_AA_CLEARTYPE_BGR)
-                         ? desc->font_aa : PXE_FONT_AA_CLEARTYPE_RGB;
-    g_custom_glass_color = desc->glass_color & 0x00FFFFFFu;
-    g_custom_glass_opacity = desc->glass_opacity > 100u ? 100u : desc->glass_opacity;
+    g_pref_font_aa = (resolved.font_aa <= PXE_FONT_AA_CLEARTYPE_BGR)
+                         ? resolved.font_aa : PXE_FONT_AA_CLEARTYPE_RGB;
+    g_custom_glass_color = resolved.glass_color & 0x00FFFFFFu;
+    g_custom_glass_opacity = resolved.glass_opacity > 100u ? 100u : resolved.glass_opacity;
     g_glass_customized = 1;
-    g_pref_tier = (wm_theme_tier_t)desc->tier;
+    g_pref_tier = (wm_theme_tier_t)resolved.tier;
     wm_theme_negotiate(bpp, safe);
 
-    g_active_desc = *desc;
+    g_active_desc = resolved;
     g_active_desc_valid = 1;
     theme_copy(g_active_path, sizeof(g_active_path), theme_path ? theme_path : "");
     g_theme_revision++;
 
     int rc = PXE_THEME_RC_OK;
-    if (desc->tier == PXE_THEME_TIER_NEKO_CRYSTAL &&
+    if (resolved.tier == PXE_THEME_TIER_NEKO_CRYSTAL &&
         wm_theme_get_active_tier() != WM_THEME_NEKO_CRYSTAL) {
         rc = PXE_THEME_RC_CRYSTAL_UNAVAILABLE;
     }
@@ -756,12 +804,12 @@ int wm_theme_session_commit(uint32_t owner_pid, const pxe_theme_desc_t* desc,
     const pxe_theme_desc_t* target = g_active_desc_valid ? &g_active_desc : desc;
     if (desc) {
         if (!wm_theme_desc_validate(desc)) return PXE_THEME_RC_ERR_INVALID;
-        target = desc;
         if (!theme_desc_same(desc, &g_active_desc) ||
             (theme_path && strcmp(theme_path, g_active_path) != 0)) {
             int arc = wm_theme_apply_desc(desc, theme_path);
             if (arc < 0) return arc;
         }
+        target = g_active_desc_valid ? &g_active_desc : desc;
     }
     if (!target || !wm_theme_desc_validate(target)) return PXE_THEME_RC_ERR_INVALID;
     char path[256];
@@ -808,14 +856,59 @@ int wm_theme_session_apply(uint32_t owner_pid, const pxe_theme_desc_t* desc,
     if (crystal_rc < 0) return crystal_rc;
     char path[256];
     theme_copy(path, sizeof(path), theme_path ? theme_path : "");
-    int persist_rc = persist_committed(desc, path);
-    g_active_desc = *desc;
-    g_active_desc_valid = 1;
+    int persist_rc = persist_committed(&g_active_desc, path);
     theme_copy(g_active_path, sizeof(g_active_path), path);
     g_session_active = 0;
     g_session_owner = 0;
     sys_sound_on_theme_commit(&g_active_desc);
     return combine_rc(crystal_rc, persist_rc);
+}
+
+void wm_theme_sync_external_wallpaper(const char* path, uint8_t active,
+                                      uint8_t mode) {
+    pxe_theme_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    if (g_active_desc_valid) {
+        desc = g_active_desc;
+    } else {
+        const pxe_theme_desc_t* committed = settings_get_committed_theme();
+        if (committed && wm_theme_desc_validate(committed)) {
+            desc = *committed;
+        } else {
+            wm_theme_builtin_desc(1, &desc);
+        }
+    }
+
+    if (active) {
+        desc.desktop_mode = PXE_DESKTOP_MODE_WALLPAPER;
+        desc.wallpaper_mode = (mode <= WP_MODE_CENTER) ? mode : WP_MODE_FILL;
+        if (path && path[0]) {
+            char resolved[256];
+            theme_resolve_path(path, resolved, sizeof(resolved));
+            theme_copy(desc.wallpaper_path, sizeof(desc.wallpaper_path), resolved);
+        }
+    } else {
+        desc.desktop_mode = PXE_DESKTOP_MODE_COLOR;
+        desc.wallpaper_path[0] = '\0';
+        desc.desktop_color = settings_get_desktop_color() & 0x00FFFFFFu;
+    }
+
+    g_active_desc = desc;
+    g_active_desc_valid = 1;
+    /* Clear theme_path since desktop background was customized outside a .pth preset,
+     * keeping it updated in memory (and persisted in local mode). */
+    g_active_path[0] = '\0';
+    settings_set_committed_theme(&desc, "");
+    if (!settings_is_system_readonly() && settings_storage_available()) {
+        (void)settings_save();
+    }
+
+    wallpaper_invalidate_blur_cache();
+    if (g_theme.glass && screen_w > 0 && screen_h > 0 && screen_bpp >= 16) {
+        (void)wallpaper_ensure_blur_cache(screen_w, screen_h, screen_bpp);
+    }
+    g_theme_revision++;
+    wm_request_desktop_redraw();
 }
 
 void wm_theme_session_on_process_exit(uint32_t pid) {

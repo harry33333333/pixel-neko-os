@@ -125,6 +125,7 @@ endif
 
 PXE_HEADERS := $(SDK_DIR)/include/pxe/abi.h \
                $(SDK_DIR)/include/pxe/audio.h \
+               $(SDK_DIR)/include/pxe/file_dialog.h \
                $(SDK_DIR)/include/pxe/format.h \
                $(SDK_DIR)/include/pxe/fs.h \
                $(SDK_DIR)/include/pxe/gfx.h \
@@ -153,12 +154,14 @@ PXE_R3_OBJS := $(SDK_DIR)/lib/obj_r3/runtime_r3.o \
                $(SDK_DIR)/lib/obj_r3/thread.o \
                $(SDK_DIR)/lib/obj_r3/gfx.o \
                $(SDK_DIR)/lib/obj_r3/gfx_ttf.o \
+               $(SDK_DIR)/lib/obj_r3/file_dialog.o \
                $(SDK_DIR)/lib/obj_r3/theme.o \
                $(SDK_DIR)/lib/obj_r3/str.o \
                $(PXE_FT_R3_OBJS)
 
 PXE_R0_OBJS := $(SDK_DIR)/lib/obj_r0/runtime_r0.o \
                $(SDK_DIR)/lib/obj_r0/gfx.o \
+               $(SDK_DIR)/lib/obj_r0/file_dialog.o \
                $(SDK_DIR)/lib/obj_r0/str.o
 
 APP_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(APP_SRCS)) \

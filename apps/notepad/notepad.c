@@ -2,6 +2,7 @@
 #include <pxe/sys.h>
 #include <pxe/gui.h>
 #include <pxe/gfx.h>
+#include <pxe/file_dialog.h>
 #include <pxe/fs.h>
 #include <pxe/mem.h>
 #include <pxe/str.h>
@@ -159,21 +160,35 @@ static void ed_save_to(notepad_t* ed, const char* path) {
 }
 
 static void ed_open_modal_path(notepad_t* ed, int kind) {
-    ed->modal = kind;
-    ed->btn_ok_pressed = 0;
-    ed->btn_cancel_pressed = 0;
-    if ((kind == MODAL_SAVE_AS || kind == MODAL_OPEN) && ed->filename[0]) {
-        strncpy(ed->modal_input, ed->filename, sizeof(ed->modal_input) - 1);
-        ed->modal_input[sizeof(ed->modal_input) - 1] = '\0';
+    pxe_file_dialog_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = (kind == MODAL_SAVE_AS) ? PXE_FDLG_SAVE : PXE_FDLG_OPEN;
+    opts.title = (kind == MODAL_SAVE_AS)
+        ? NP_TR(ed, "保存文件", "Save File")
+        : NP_TR(ed, "打开文件", "Open File");
+    opts.filter_label = NP_TR(ed, "文本文件 (*.txt;*.ini;*.md;*.c;*.h)",
+                                  "Text Files (*.txt;*.ini;*.md;*.c;*.h)");
+    opts.filter_exts = "txt;ini;md;c;h;pth;log;conf";
+
+    char init_buf[256];
+    if (ed->filename[0]) {
+        opts.initial_path = ed->filename;
     } else {
         pxe_basic_sysinfo_t info;
         char drv = 'C';
         if (pxe_sys_get_basic_info(&info) == 0 && info.system_drive) {
             drv = info.system_drive;
         }
-        snprintf(ed->modal_input, sizeof(ed->modal_input), "%c:\\NOTE.TXT", drv);
+        snprintf(init_buf, sizeof(init_buf), "%c:\\", drv);
+        opts.initial_path = init_buf;
     }
-    ed->modal_len = (int)strlen(ed->modal_input);
+    if (kind == MODAL_SAVE_AS) opts.default_name = "NOTE.TXT";
+
+    char chosen[256];
+    if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+        if (kind == MODAL_OPEN) ed_open_file(ed, chosen);
+        else if (kind == MODAL_SAVE_AS) ed_save_to(ed, chosen);
+    }
 }
 
 static int has_selection(const notepad_t* ed) {
@@ -433,7 +448,7 @@ static void render_notepad(const pxe_win_surface_t* surf, const notepad_t* ed) {
 
     /* Status bar */
     int sby = text_h;
-    pxe_fill_rect(surf, 0, sby, surf->width, surf->height - sby, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, sby, surf->width, surf->height - sby, pxe_ui_panel_bg(surf));
     pxe_draw_hline(surf, 0, sby, surf->width, PXE_COL_DARK_GRAY);
     pxe_draw_hline(surf, 0, sby + 1, surf->width, PXE_COL_WHITE);
 

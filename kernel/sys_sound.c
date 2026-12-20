@@ -115,7 +115,7 @@ static size_t snd_append(char* dst, size_t cap, size_t pos, const char* src) {
 }
 
 static char snd_system_drive(void) {
-    char drive = settings_get_system_drive();
+    char drive = settings_get_active_drive();
     if (drive >= 'a' && drive <= 'z') drive = (char)(drive - 'a' + 'A');
     if (drive < 'A' || drive > 'Z') drive = 'C';
     return drive;
@@ -136,6 +136,28 @@ static void snd_default_wav_path(char* dst, size_t cap, const char* leaf) {
     (void)snd_append(dst, cap, pos, leaf);
 }
 
+static int snd_match_system_token(const char* s) {
+    static const char k_tok[] = "%SYSTEM%";
+    for (int i = 0; i < 8; i++) {
+        char c = s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != k_tok[i]) return 0;
+    }
+    return 1;
+}
+
+static int snd_is_system_subpath(const char* p) {
+    if (!p || !p[0] || p[1] != ':') return 0;
+    static const char k_sys[] = "\\system\\";
+    for (int i = 0; k_sys[i]; i++) {
+        char c = p[2 + i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != k_sys[i]) return 0;
+    }
+    return 1;
+}
+
 /* Resolve a themed sound path: empty -> default, "%SYSTEM%" -> "X:\system". */
 static void snd_resolve_path(char* dst, size_t cap, const char* src,
                              const char* leaf) {
@@ -145,7 +167,7 @@ static void snd_resolve_path(char* dst, size_t cap, const char* src,
         snd_default_wav_path(dst, cap, leaf);
         return;
     }
-    if (strncmp(src, "%SYSTEM%", 8) == 0) {
+    if (snd_match_system_token(src)) {
         char prefix[16];
         size_t k = 0;
         prefix[k++] = snd_system_drive();
@@ -162,6 +184,27 @@ static void snd_resolve_path(char* dst, size_t cap, const char* src,
         (void)snd_append(dst, cap, pos, src + 8);
     } else {
         (void)snd_append(dst, cap, 0, src);
+        /* If a system sound path points to a different partition (e.g. C: on
+         * a Live CD booted from D:) and does not exist there, remap to the
+         * active system partition when present. */
+        if (snd_is_system_subpath(dst)) {
+            char act = snd_system_drive();
+            char cur = dst[0];
+            if (cur >= 'a' && cur <= 'z') cur = (char)(cur - 'a' + 'A');
+            if (cur != act) {
+                vfs_dirent_t ent;
+                if (vfs_find_file(dst, &ent) != VFS_OK || ent.is_dir) {
+                    char alt[256];
+                    alt[0] = act;
+                    alt[1] = ':';
+                    alt[2] = '\0';
+                    (void)snd_append(alt, sizeof(alt), 2, dst + 2);
+                    if (vfs_find_file(alt, &ent) == VFS_OK && !ent.is_dir) {
+                        (void)snd_append(dst, cap, 0, alt);
+                    }
+                }
+            }
+        }
     }
     if (dst[0] == '\0') snd_default_wav_path(dst, cap, leaf);
 }

@@ -2,6 +2,7 @@
 #include <pxe/sys.h>
 #include <pxe/gui.h>
 #include <pxe/gfx.h>
+#include <pxe/file_dialog.h>
 #include <pxe/fs.h>
 #include <pxe/mem.h>
 #include <pxe/str.h>
@@ -1695,7 +1696,7 @@ static uint32_t blend_bg_rgb32(uint32_t argb) {
 
 static void render_viewer(const pxe_win_surface_t* surf, viewer_t* vw) {
     /* Toolbar (y=0..25) */
-    pxe_fill_rect(surf, 0, 0, surf->width, 26, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, 26, pxe_ui_panel_bg(surf));
     pxe_draw_hline(surf, 0, 25, surf->width, PXE_COL_DARK_GRAY);
     pxe_draw_button(surf, 6,   3, 46, 20, VW_TR(vw, "打开", "Open"), 0, 1);
     pxe_draw_button(surf, 56,  3, 24, 20, "-", 0, 1);
@@ -1706,7 +1707,7 @@ static void render_viewer(const pxe_win_surface_t* surf, viewer_t* vw) {
 
     /* Status bar */
     int sb_y = surf->height - 20;
-    pxe_fill_rect(surf, 0, sb_y, surf->width, 20, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, sb_y, surf->width, 20, pxe_ui_panel_bg(surf));
     pxe_draw_hline(surf, 0, sb_y, surf->width, PXE_COL_DARK_GRAY);
     char status[128];
     if (vw->img.pixels && vw->img.width > 0) {
@@ -1846,6 +1847,32 @@ static void zoom_out(viewer_t* vw) {
     }
 }
 
+static void viewer_open_dialog(viewer_t* vw) {
+    pxe_file_dialog_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = PXE_FDLG_OPEN;
+    opts.title = VW_TR(vw, "打开图片", "Open Image");
+    opts.filter_label = VW_TR(vw, "图片 (*.bmp;*.png;*.jpg)", "Images (*.bmp;*.png;*.jpg)");
+    opts.filter_exts = "bmp;png;jpg;jpeg";
+    char init_buf[256];
+    if (vw->img_path[0]) {
+        opts.initial_path = vw->img_path;
+    } else {
+        pxe_basic_sysinfo_t info;
+        char drv = 'C';
+        if (pxe_sys_get_basic_info(&info) == 0) {
+            if (info.system_drive) drv = info.system_drive;
+            else if (info.cdrom_drive) drv = info.cdrom_drive;
+        }
+        snprintf(init_buf, sizeof(init_buf), "%c:\\system\\wallpapers", drv);
+        opts.initial_path = init_buf;
+    }
+    char chosen[256];
+    if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+        viewer_open_file(vw, chosen);
+    }
+}
+
 int main(int argc, char** argv) {
     viewer_t* vw = (viewer_t*)calloc(1, sizeof(viewer_t));
     if (!vw) return 1;
@@ -1870,8 +1897,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    snprintf(vw->open_input, sizeof(vw->open_input), "C:\\");
-    vw->open_len = 3;
+    {
+        pxe_basic_sysinfo_t info;
+        char drv = 'C';
+        if (pxe_sys_get_basic_info(&info) == 0) {
+            if (info.system_drive) drv = info.system_drive;
+            else if (info.cdrom_drive) drv = info.cdrom_drive;
+        }
+        snprintf(vw->open_input, sizeof(vw->open_input), "%c:\\", drv);
+        vw->open_len = 3;
+    }
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         viewer_open_file(vw, argv[1]);
@@ -1966,7 +2001,7 @@ int main(int argc, char** argv) {
 
                     if (my >= 3 && my < 23) {
                         if (pxe_point_in_rect(mx, my, 6, 3, 46, 20)) {
-                            vw->open_modal = 1;
+                            viewer_open_dialog(vw);
                         } else if (pxe_point_in_rect(mx, my, 56, 3, 24, 20)) {
                             zoom_out(vw);
                         } else if (pxe_point_in_rect(mx, my, 84, 3, 24, 20)) {
@@ -2066,7 +2101,7 @@ int main(int argc, char** argv) {
                     vw->pan_y = 0;
                     dirty = 1;
                 } else if (ev.key == 'o' || ev.key == 'O') {
-                    vw->open_modal = 1;
+                    viewer_open_dialog(vw);
                     dirty = 1;
                 } else if (ev.key == PXE_KEY_F11) {
                     int cur = pxe_win_get_state(vw->win_id);

@@ -9,7 +9,7 @@
 
 const char* firmware_dir_path(void) {
     static char path[64];
-    char drive = settings_get_system_drive();
+    char drive = settings_get_active_drive();
     if (!drive) { path[0] = 0; return path; }
     path[0] = drive; path[1] = ':'; path[2] = '\\';
     strncpy(path + 3, "system\\firmware", sizeof(path) - 4);
@@ -22,7 +22,7 @@ int request_firmware(const char* name, void** out_buf, size_t* out_len) {
     *out_buf = NULL;
     *out_len = 0;
     char path[160];
-    char drive = settings_get_system_drive();
+    char drive = settings_get_active_drive();
     if (!drive) return -2;
     path[0] = drive; path[1] = ':'; path[2] = '\\';
     strncpy(path + 3, "system\\firmware\\", sizeof(path) - 4);

@@ -434,35 +434,16 @@ static void draw_graph_box(const pxe_win_surface_t* surf, int gx, int gy, int gw
 }
 
 static void render_tab_bar(const pxe_win_surface_t* surf, const taskmgr_state_t* st) {
-    pxe_fill_rect(surf, 0, 0, surf->width, TAB_BAR_H, PXE_COL_LIGHT_GRAY);
-    pxe_draw_hline(surf, 0, TAB_BAR_H - 1, surf->width, PXE_COL_DARK_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, TAB_BAR_H, pxe_ui_panel_bg(surf));
+    pxe_draw_hline(surf, 0, TAB_BAR_H - 1, surf->width, pxe_ui_border_col(surf));
 
     int t0_x = 8, t0_w = 104;
     int t1_x = 116, t1_w = 112;
 
-    /* Tab 0: Processes */
-    if (st->active_tab == TAB_PROCESSES) {
-        pxe_fill_rect(surf, t0_x, 3, t0_w, TAB_BAR_H - 3, PXE_COL_WHITE);
-        pxe_draw_hline(surf, t0_x, 3, t0_w, PXE_COL_BLACK);
-        pxe_draw_vline(surf, t0_x, 3, TAB_BAR_H - 3, PXE_COL_BLACK);
-        pxe_draw_vline(surf, t0_x + t0_w - 1, 3, TAB_BAR_H - 3, PXE_COL_BLACK);
-        pxe_draw_text(surf, t0_x + 12, 6, st->zh ? "进程" : "Processes", PXE_COL_DARK_BLUE);
-    } else {
-        pxe_draw_bevel_box(surf, t0_x, 5, t0_w, TAB_BAR_H - 6, 0, PXE_COL_LIGHT_GRAY);
-        pxe_draw_text(surf, t0_x + 12, 7, st->zh ? "进程" : "Processes", PXE_COL_BLACK);
-    }
-
-    /* Tab 1: Performance */
-    if (st->active_tab == TAB_PERFORMANCE) {
-        pxe_fill_rect(surf, t1_x, 3, t1_w, TAB_BAR_H - 3, PXE_COL_WHITE);
-        pxe_draw_hline(surf, t1_x, 3, t1_w, PXE_COL_BLACK);
-        pxe_draw_vline(surf, t1_x, 3, TAB_BAR_H - 3, PXE_COL_BLACK);
-        pxe_draw_vline(surf, t1_x + t1_w - 1, 3, TAB_BAR_H - 3, PXE_COL_BLACK);
-        pxe_draw_text(surf, t1_x + 10, 6, st->zh ? "性能" : "Performance", PXE_COL_DARK_BLUE);
-    } else {
-        pxe_draw_bevel_box(surf, t1_x, 5, t1_w, TAB_BAR_H - 6, 0, PXE_COL_LIGHT_GRAY);
-        pxe_draw_text(surf, t1_x + 10, 7, st->zh ? "性能" : "Performance", PXE_COL_BLACK);
-    }
+    pxe_draw_tab(surf, t0_x, 3, t0_w, TAB_BAR_H - 4,
+                 st->zh ? "进程" : "Processes", st->active_tab == TAB_PROCESSES);
+    pxe_draw_tab(surf, t1_x, 3, t1_w, TAB_BAR_H - 4,
+                 st->zh ? "性能" : "Performance", st->active_tab == TAB_PERFORMANCE);
 
     /* Right side compact SMP badge */
     if (surf->width >= 360) {
@@ -692,7 +673,7 @@ static void render_taskmgr_into(const pxe_win_surface_t* surf, const taskmgr_sta
 
     if (!surf || !surf->pixels) return;
 
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
     render_tab_bar(surf, st);
 
     if (st->active_tab == TAB_PERFORMANCE) {
@@ -747,8 +728,8 @@ static void render_taskmgr_into(const pxe_win_surface_t* surf, const taskmgr_sta
         int hx = tx + 1;
         int hy = ty + 1;
 
-        pxe_fill_rect(surf, hx, hy, tw - 2, HEADER_H, PXE_COL_LIGHT_GRAY);
-        pxe_draw_hline(surf, hx, hy + HEADER_H - 1, tw - 2, PXE_COL_DARK_GRAY);
+        pxe_fill_rect(surf, hx, hy, tw - 2, HEADER_H, pxe_ui_panel_bg(surf));
+        pxe_draw_hline(surf, hx, hy + HEADER_H - 1, tw - 2, pxe_ui_border_col(surf));
 
         pxe_draw_text(surf, hx + 4,   hy + 1, "PID",   (st->sort_mode == SORT_PID) ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
         pxe_draw_text(surf, hx + 36,  hy + 1, st->zh ? "环" : "R",     PXE_COL_BLACK);

@@ -838,26 +838,34 @@ static void clock_leaf(const cpuz_app_t* app, uint32_t* base,
 }
 
 static void render_tabs(const pxe_win_surface_t* surf, const cpuz_app_t* app) {
+    if (pxe_ui_is_modern(surf)) {
+        pxe_fill_rect(surf, 0, 0, surf->width, 30, pxe_ui_panel_bg(surf));
+        pxe_draw_hline(surf, 0, 30, surf->width, pxe_ui_border_col(surf));
+    }
     for (int tab = 0; tab < TAB_COUNT; tab++) {
         int active = app->tab == tab;
-        int y = active ? TAB_STRIP_Y : TAB_STRIP_Y + 2;
-        int h = active ? TAB_STRIP_H : TAB_STRIP_H - 3;
-        uint32_t fill = active ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY;
-        pxe_fill_rect(surf, k_tab_x[tab], y, k_tab_w[tab], h, fill);
-        pxe_draw_hline(surf, k_tab_x[tab], y, k_tab_w[tab], PXE_COL_WHITE);
-        pxe_draw_vline(surf, k_tab_x[tab], y, h, PXE_COL_WHITE);
-        pxe_draw_vline(surf, k_tab_x[tab] + k_tab_w[tab] - 1, y, h,
-                       PXE_COL_DARK_GRAY);
-        if (!active) {
-            pxe_draw_hline(surf, k_tab_x[tab], y + h - 1, k_tab_w[tab],
-                           PXE_COL_DARK_GRAY);
-        }
         const char* tname = app->zh ? k_tab_names_zh[tab] : k_tab_names[tab];
-        int text_width = pxe_text_width_small(tname);
-        pxe_draw_text_small(surf, k_tab_x[tab] +
-                            (k_tab_w[tab] - text_width) / 2, y + 6,
-                            tname,
-                            active ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
+        if (pxe_ui_is_modern(surf)) {
+            pxe_draw_tab(surf, k_tab_x[tab], TAB_STRIP_Y, k_tab_w[tab], TAB_STRIP_H, tname, active);
+        } else {
+            int y = active ? TAB_STRIP_Y : TAB_STRIP_Y + 2;
+            int h = active ? TAB_STRIP_H : TAB_STRIP_H - 3;
+            uint32_t fill = active ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY;
+            pxe_fill_rect(surf, k_tab_x[tab], y, k_tab_w[tab], h, fill);
+            pxe_draw_hline(surf, k_tab_x[tab], y, k_tab_w[tab], PXE_COL_WHITE);
+            pxe_draw_vline(surf, k_tab_x[tab], y, h, PXE_COL_WHITE);
+            pxe_draw_vline(surf, k_tab_x[tab] + k_tab_w[tab] - 1, y, h,
+                           PXE_COL_DARK_GRAY);
+            if (!active) {
+                pxe_draw_hline(surf, k_tab_x[tab], y + h - 1, k_tab_w[tab],
+                               PXE_COL_DARK_GRAY);
+            }
+            int text_width = pxe_text_width_small(tname);
+            pxe_draw_text_small(surf, k_tab_x[tab] +
+                                (k_tab_w[tab] - text_width) / 2, y + 6,
+                                tname,
+                                active ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
+        }
     }
     pxe_draw_button(surf, surf->width - 66, 6, 58, 22,
                     app->zh ? "刷新" : "Refresh", 0, 1);
@@ -1344,12 +1352,14 @@ static void render_status(const pxe_win_surface_t* surf, cpuz_app_t* app) {
 
 static void render(cpuz_app_t* app, const pxe_win_surface_t* surf) {
     pxe_fill_rect(surf, 0, 0, surf->width, surf->height,
-                  PXE_COL_LIGHT_GRAY);
+                  pxe_ui_window_bg(surf));
     render_tabs(surf, app);
 
     int frame_h = surf->height - TAB_STRIP_H - STATUS_H - 8;
-    pxe_draw_bevel_box(surf, 6, 30, surf->width - 12, frame_h, 0,
-                       PXE_COL_LIGHT_GRAY);
+    if (!pxe_ui_is_modern(surf)) {
+        pxe_draw_bevel_box(surf, 6, 30, surf->width - 12, frame_h, 0,
+                           PXE_COL_LIGHT_GRAY);
+    }
 
     switch (app->tab) {
         case TAB_CACHES:    render_caches(surf, app); break;

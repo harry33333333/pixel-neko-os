@@ -191,7 +191,7 @@ static void format_i64(int64_t val, char* out, size_t cap) {
 }
 
 static void render_calc(const pxe_win_surface_t* surf, const calc_state_t* st) {
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     int disp_w = surf->width - 16;
     pxe_draw_bevel_box(surf, 8, 8, disp_w, 26, 1, PXE_COL_WHITE);

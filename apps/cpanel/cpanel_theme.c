@@ -7,6 +7,7 @@
  * change interception and double-click .pth application.
  */
 #include "cpanel_internal.h"
+#include <pxe/file_dialog.h>
 
 #define CPTH_TR(t, zh_s, en_s) ((t)->zh ? (zh_s) : (en_s))
 
@@ -228,7 +229,15 @@ static void th_sync_sysinfo(cpanel_theme_t* t) {
         t->info.ui_lang = (uint8_t)(t->zh ? PXE_LANG_ZH : PXE_LANG_EN);
     }
     t->zh = (t->info.ui_lang != PXE_LANG_EN);
-    t->drive = t->info.system_drive ? t->info.system_drive : 'C';
+    if (t->info.boot_mode == 2 && t->info.system_drive) {
+        t->drive = t->info.system_drive;
+    } else if (t->info.cdrom_drive) {
+        t->drive = t->info.cdrom_drive;
+    } else if (t->info.system_drive) {
+        t->drive = t->info.system_drive;
+    } else {
+        t->drive = 'C';
+    }
     t->pref_tier = t->info.ui_theme_pref;
     t->active_tier = t->info.ui_theme_active;
     if (t->info.gfx_backend[0]) {
@@ -307,7 +316,7 @@ static void th_sync_current(cpanel_theme_t* t) {
     t->dirty = 0;
     t->session_active = 0;
     int idx = th_find_entry_by_path(t, path);
-    if (idx < 0) {
+    if (idx < 0 && path[0]) {
         for (int i = 0; i < t->entry_count; i++) {
             if (t->entries[i].valid && t->entries[i].kind != PXE_THEME_ITEM_BROKEN &&
                 th_ieq(t->entries[i].desc.theme_name, t->desc.theme_name)) {
@@ -317,7 +326,7 @@ static void th_sync_current(cpanel_theme_t* t) {
         }
     }
     th_set_base_from_entry(t, idx);
-    t->selected = (idx >= 0) ? idx : 0;
+    t->selected = idx;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -367,13 +376,33 @@ static void th_preview_push(cpanel_theme_t* t) {
     (void)th_handle_ctl_rc(t, rc, 0);
 }
 
-/* Recomputes the dirty flag; starts/ends the preview session accordingly. */
+/* Recomputes the dirty flag; starts/ends the preview session accordingly.
+ * On read-only / Live media, edits are committed directly in memory so they
+ * persist for the session instead of reverting when Control Panel closes. */
 static void th_mark_changed(cpanel_theme_t* t) {
+    if (t->readonly) {
+        if (t->session_active) {
+            (void)pxe_theme_ctl(PXE_THEME_REVERT, (const pxe_theme_desc_t*)0, (const char*)0);
+            t->session_active = 0;
+        }
+        int rc = pxe_theme_ctl(PXE_THEME_APPLY, &t->desc, "");
+        t->saved = t->desc;
+        t->dirty = 0;
+        t->selected = -1;
+        t->base_selected = -1;
+        t->base_path[0] = '\0';
+        t->based_user = 0;
+        t->based_builtin = 0;
+        (void)th_handle_ctl_rc(t, rc, 0);
+        pxe_ui_theme_invalidate();
+        return;
+    }
     int now_dirty = (memcmp(&t->desc, &t->saved, sizeof(t->desc)) != 0);
     if (now_dirty) {
         t->dirty = 1;
         t->selected = t->entry_count; /* virtual "[未保存的主题 ●]" card */
         th_preview_push(t);
+        pxe_ui_theme_invalidate();
         return;
     }
     /* Back to the saved state: end the preview session cleanly. */
@@ -386,8 +415,9 @@ static void th_mark_changed(cpanel_theme_t* t) {
         }
     }
     t->dirty = 0;
-    t->selected = (t->base_selected >= 0) ? t->base_selected : 0;
+    t->selected = t->base_selected;
     th_sync_sysinfo(t);
+    pxe_ui_theme_invalidate();
 }
 
 /* Issues THEME_REVERT and resets the page to the last committed theme. */
@@ -427,6 +457,7 @@ static void th_apply_entry(cpanel_theme_t* t, int idx) {
     }
     pxe_theme_desc_t d = e->desc;
     int rc = pxe_theme_ctl(PXE_THEME_APPLY, &d, e->path);
+    pxe_ui_theme_invalidate();
     th_sync_sysinfo(t);
     th_rescan(t);
     th_sync_current(t);
@@ -666,18 +697,61 @@ static void th_confirm_delete(cpanel_theme_t* t) {
     }
 }
 
-/* Wallpaper / sound file path modal */
+/* Wallpaper / sound file picker (Windows-style file dialog window) */
 static void th_open_path_modal(cpanel_theme_t* t, int target) {
-    t->modal_path_target = target;
+    if (!t) return;
+    pxe_file_dialog_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = PXE_FDLG_OPEN;
+    char init_buf[PXE_THEME_PATH_MAX];
     const char* cur = "";
-    if (target == CP_THEME_PATH_WALLPAPER) cur = t->desc.wallpaper_path;
-    else if (target == CP_THEME_PATH_STARTUP) cur = t->desc.startup_wav;
-    else cur = t->desc.shutdown_wav;
-    th_edit_init(&t->path_edit, cur, PXE_THEME_PATH_MAX - 1);
-    th_strlcpy(t->path_edit.text, sizeof(t->path_edit.text), cur);
-    t->path_edit.len = (int)strlen(t->path_edit.text);
-    t->path_edit.cursor = t->path_edit.len;
-    t->modal = CP_THEME_MODAL_PATH;
+    if (target == CP_THEME_PATH_WALLPAPER) {
+        opts.title = CPTH_TR(t, "选择壁纸文件", "Select Wallpaper");
+        opts.filter_label = CPTH_TR(t, "图片 (*.bmp;*.png;*.jpg)", "Images (*.bmp;*.png;*.jpg)");
+        opts.filter_exts = "bmp;png;jpg;jpeg";
+        cur = t->desc.wallpaper_path;
+        if (!cur[0]) {
+            snprintf(init_buf, sizeof(init_buf), "%c:\\system\\wallpapers", t->drive ? t->drive : 'C');
+            cur = init_buf;
+        }
+    } else if (target == CP_THEME_PATH_STARTUP) {
+        opts.title = CPTH_TR(t, "选择开机声音文件", "Select Startup Sound");
+        opts.filter_label = CPTH_TR(t, "音频 (*.wav)", "Audio (*.wav)");
+        opts.filter_exts = "wav";
+        cur = t->desc.startup_wav;
+        if (!cur[0]) {
+            snprintf(init_buf, sizeof(init_buf), "%c:\\system\\sounds", t->drive ? t->drive : 'C');
+            cur = init_buf;
+        }
+    } else {
+        opts.title = CPTH_TR(t, "选择关机声音文件", "Select Shutdown Sound");
+        opts.filter_label = CPTH_TR(t, "音频 (*.wav)", "Audio (*.wav)");
+        opts.filter_exts = "wav";
+        cur = t->desc.shutdown_wav;
+        if (!cur[0]) {
+            snprintf(init_buf, sizeof(init_buf), "%c:\\system\\sounds", t->drive ? t->drive : 'C');
+            cur = init_buf;
+        }
+    }
+    opts.initial_path = cur;
+
+    char chosen[PXE_THEME_PATH_MAX];
+    if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+        char path[PXE_THEME_PATH_MAX];
+        if (pxe_theme_path_expand(chosen, t->drive, path, sizeof(path)) != 0) {
+            th_set_notice(t, 2, CPTH_TR(t, "路径过长。", "Path is too long."));
+            return;
+        }
+        if (target == CP_THEME_PATH_WALLPAPER) {
+            th_strlcpy(t->desc.wallpaper_path, sizeof(t->desc.wallpaper_path), path);
+            t->desc.desktop_mode = PXE_THEME_DESKTOP_WALLPAPER;
+        } else if (target == CP_THEME_PATH_STARTUP) {
+            th_strlcpy(t->desc.startup_wav, sizeof(t->desc.startup_wav), path);
+        } else {
+            th_strlcpy(t->desc.shutdown_wav, sizeof(t->desc.shutdown_wav), path);
+        }
+        th_mark_changed(t);
+    }
 }
 
 static void th_commit_path_modal(cpanel_theme_t* t) {
@@ -1038,8 +1112,28 @@ static void th_draw_swatch(const pxe_win_surface_t* surf, int x, int y, int w, i
     }
 }
 
+static void th_draw_divider(const pxe_win_surface_t* surf, int x, int y, int w) {
+    if (pxe_ui_is_modern(surf)) {
+        pxe_draw_hline(surf, x, y, w, pxe_ui_border_col(surf));
+    } else {
+        pxe_draw_hline(surf, x, y, w, PXE_COL_DARK_GRAY);
+        pxe_draw_hline(surf, x, y + 1, w, PXE_COL_WHITE);
+    }
+}
+
 static void th_draw_slider(const pxe_win_surface_t* surf, int x, int y, int w,
                            int value, int dragging) {
+    if (pxe_ui_is_modern(surf)) {
+        uint32_t acc = pxe_ui_accent_col(surf);
+        pxe_fill_rect(surf, x, y + 2, w, 4, 0x00E2E7EEu);
+        pxe_draw_rect(surf, x, y + 2, w, 4, pxe_ui_border_col(surf));
+        int fill_w = (value * (w - 4) + 50) / 100;
+        if (fill_w > 0) pxe_fill_rect(surf, x + 1, y + 3, fill_w, 2, acc);
+        int knob_x = x + (value * (w - 10) + 50) / 100;
+        pxe_fill_rect(surf, knob_x, y - 3, 10, 14, dragging ? acc : 0x00FFFFFFu);
+        pxe_draw_rect(surf, knob_x, y - 3, 10, 14, acc);
+        return;
+    }
     pxe_draw_bevel_box(surf, x, y, w, 8, 1, PXE_COL_WHITE);
     int fill_w = (value * (w - 6) + 50) / 100;
     if (fill_w > 0) pxe_fill_rect(surf, x + 3, y + 2, fill_w, 4, PXE_COL_DARK_BLUE);
@@ -1072,13 +1166,23 @@ static void th_draw_cards(cpanel_theme_t* t, const pxe_win_surface_t* surf,
                        (!t->dirty && t->selected == i && i < t->entry_count);
         if (t->dirty && !unsaved) selected = 0;
 
-        pxe_draw_bevel_box(surf, cx, cy, TH_CARD_FRAME_W, TH_CARD_FRAME_H, 0,
-                           selected ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY);
-        if (selected) {
-            pxe_draw_rect(surf, cx + 1, cy + 1, TH_CARD_FRAME_W - 2, TH_CARD_FRAME_H - 2,
-                          PXE_COL_DARK_BLUE);
-            pxe_draw_rect(surf, cx + 2, cy + 2, TH_CARD_FRAME_W - 4, TH_CARD_FRAME_H - 4,
-                          PXE_COL_DARK_BLUE);
+        if (pxe_ui_is_modern(surf)) {
+            uint32_t acc = pxe_ui_accent_col(surf);
+            pxe_fill_rect(surf, cx, cy, TH_CARD_FRAME_W, TH_CARD_FRAME_H, 0x00FFFFFFu);
+            pxe_draw_rect(surf, cx, cy, TH_CARD_FRAME_W, TH_CARD_FRAME_H,
+                          selected ? acc : pxe_ui_border_col(surf));
+            if (selected) {
+                pxe_draw_rect(surf, cx + 1, cy + 1, TH_CARD_FRAME_W - 2, TH_CARD_FRAME_H - 2, acc);
+            }
+        } else {
+            pxe_draw_bevel_box(surf, cx, cy, TH_CARD_FRAME_W, TH_CARD_FRAME_H, 0,
+                               selected ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY);
+            if (selected) {
+                pxe_draw_rect(surf, cx + 1, cy + 1, TH_CARD_FRAME_W - 2, TH_CARD_FRAME_H - 2,
+                              PXE_COL_DARK_BLUE);
+                pxe_draw_rect(surf, cx + 2, cy + 2, TH_CARD_FRAME_W - 4, TH_CARD_FRAME_H - 4,
+                              PXE_COL_DARK_BLUE);
+            }
         }
         int slot = th_get_thumb(t, i);
         if (slot >= 0 && t->thumb_buf) {
@@ -1100,20 +1204,19 @@ static void th_draw_cards(cpanel_theme_t* t, const pxe_win_surface_t* surf,
             const pxe_theme_entry_t* e = &t->entries[i];
             int bidx = pxe_theme_builtin_index_of_file(e->path);
             if (e->kind == PXE_THEME_ITEM_BUILTIN && bidx >= 0) {
-                snprintf(zbuf, sizeof(zbuf), "%s%s", selected ? "✓ " : "",
-                         pxe_theme_builtin_name(bidx, t->zh));
+                snprintf(zbuf, sizeof(zbuf), "%s", pxe_theme_builtin_name(bidx, t->zh));
                 label = zbuf;
             } else if (e->kind == PXE_THEME_ITEM_BROKEN) {
                 snprintf(zbuf, sizeof(zbuf), t->zh ? "损坏: %s" : "Broken: %s", e->name);
                 label = zbuf;
             } else {
-                snprintf(zbuf, sizeof(zbuf), "%s%s", selected ? "✓ " : "", e->name);
+                snprintf(zbuf, sizeof(zbuf), "%s", e->name);
                 label = zbuf;
             }
         } else {
             label = "";
         }
-        uint32_t fg = PXE_COL_BLACK;
+        uint32_t fg = selected ? pxe_ui_accent_col(surf) : (uint32_t)PXE_COL_BLACK;
         if (!unsaved && i < t->entry_count &&
             t->entries[i].kind == PXE_THEME_ITEM_BROKEN) {
             fg = PXE_COL_DARK_GRAY;
@@ -1130,7 +1233,7 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
     int max_w = w - 16 - (t->content_h > t->view_h ? 14 : 0);
     if (max_w < 120) max_w = 120;
 
-    pxe_fill_rect(surf, 0, 0, w, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, w, surf->height, pxe_ui_window_bg(surf));
 
     /* Top banner / notice */
     int banner_h = 0;
@@ -1154,8 +1257,7 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
 
     /* ---------------- Desktop background ---------------- */
     int y = L.bg_y;
-    pxe_draw_hline(surf, TH_M, y - 6, max_w, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, TH_M, y - 5, max_w, PXE_COL_WHITE);
+    th_draw_divider(surf, TH_M, y - 6, max_w);
     th_draw_section_label(surf, TH_LABEL_X, y + 3, CPTH_TR(t, "桌面背景", "Background"));
     int wallpaper_mode = (t->desc.desktop_mode == PXE_THEME_DESKTOP_WALLPAPER);
     pxe_draw_button(surf, TH_CTRL_X, y, 92, 20,
@@ -1223,8 +1325,7 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
 
     /* ---------------- Visual effects ---------------- */
     y = L.visual_y;
-    pxe_draw_hline(surf, TH_M, y - 6, max_w, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, TH_M, y - 5, max_w, PXE_COL_WHITE);
+    th_draw_divider(surf, TH_M, y - 6, max_w);
     th_draw_section_label(surf, TH_LABEL_X, y + 3, CPTH_TR(t, "视觉效果", "Visual"));
     for (int i = 0; i < 3; i++) {
         int bx = TH_CTRL_X + i * 122;
@@ -1277,8 +1378,7 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
 
     /* ---------------- System sounds ---------------- */
     y = L.sound_y;
-    pxe_draw_hline(surf, TH_M, y - 6, max_w, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, TH_M, y - 5, max_w, PXE_COL_WHITE);
+    th_draw_divider(surf, TH_M, y - 6, max_w);
     th_draw_section_label(surf, TH_LABEL_X, y + 3, CPTH_TR(t, "系统声音", "Sounds"));
     for (int i = 0; i < 3; i++) {
         uint8_t scheme = (uint8_t)i;
@@ -1293,13 +1393,13 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
     pxe_draw_bevel_box(surf, TH_CTRL_X, y, 226, 20, 1, PXE_COL_WHITE);
     th_text_clip(surf, TH_CTRL_X + 4, y + 6, 218, t->desc.startup_wav, PXE_COL_BLACK, 1);
     pxe_draw_button(surf, 318, y, 44, 20, CPTH_TR(t, "浏览", "Browse"), 0, 1);
-    pxe_draw_button(surf, 366, y, 56, 20, CPTH_TR(t, "▶试听", "▶Test"), 0, 1);
+    pxe_draw_button(surf, 366, y, 56, 20, CPTH_TR(t, "试听", "Test"), 0, 1);
     y += 26;
     pxe_draw_text_small(surf, TH_LABEL_X, y + 6, CPTH_TR(t, "关机音", "Shutdown"), PXE_COL_BLACK);
     pxe_draw_bevel_box(surf, TH_CTRL_X, y, 226, 20, 1, PXE_COL_WHITE);
     th_text_clip(surf, TH_CTRL_X + 4, y + 6, 218, t->desc.shutdown_wav, PXE_COL_BLACK, 1);
     pxe_draw_button(surf, 318, y, 44, 20, CPTH_TR(t, "浏览", "Browse"), 0, 1);
-    pxe_draw_button(surf, 366, y, 56, 20, CPTH_TR(t, "▶试听", "▶Test"), 0, 1);
+    pxe_draw_button(surf, 366, y, 56, 20, CPTH_TR(t, "试听", "Test"), 0, 1);
     y += 26;
     pxe_draw_text_small(surf, TH_LABEL_X, y + 6, CPTH_TR(t, "音量", "Volume"), PXE_COL_BLACK);
     th_draw_slider(surf, TH_CTRL_X, y + 6, 120, (int)t->desc.sound_volume, t->drag_volume);
@@ -1309,8 +1409,7 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
 
     /* ---------------- Actions ---------------- */
     y = L.actions_y;
-    pxe_draw_hline(surf, TH_M, y - 6, max_w, PXE_COL_DARK_GRAY);
-    pxe_draw_hline(surf, TH_M, y - 5, max_w, PXE_COL_WHITE);
+    th_draw_divider(surf, TH_M, y - 6, max_w);
     int can_save = (!t->readonly && t->based_user && t->dirty) ? 1 : 0;
     int can_saveas = (!t->readonly) ? 1 : 0;
     int can_delete = (!t->readonly && t->based_user) ? 1 : 0;
@@ -1341,6 +1440,13 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
 /* Modal helper: draws a dialog frame with title bar and returns body origin. */
 static void th_dialog_frame(const pxe_win_surface_t* surf, int dx, int dy, int dw, int dh,
                             const char* title) {
+    if (pxe_ui_is_modern(surf)) {
+        pxe_fill_rect(surf, dx, dy, dw, dh, pxe_ui_window_bg(surf));
+        pxe_draw_rect(surf, dx, dy, dw, dh, pxe_ui_border_col(surf));
+        pxe_fill_rect(surf, dx + 1, dy + 1, dw - 2, 20, pxe_ui_accent_col(surf));
+        th_text_clip(surf, dx + 8, dy + 3, dw - 16, title, 0x00FFFFFFu, 0);
+        return;
+    }
     pxe_draw_bevel_box(surf, dx, dy, dw, dh, 0, PXE_COL_LIGHT_GRAY);
     pxe_fill_rect(surf, dx + 2, dy + 2, dw - 4, 18, PXE_COL_DARK_BLUE);
     th_text_clip(surf, dx + 8, dy + 3, dw - 16, title, PXE_COL_WHITE, 0);
@@ -1831,7 +1937,10 @@ int cpanel_theme_event(cpanel_theme_t* t, const pxe_event_t* ev,
                     t->modal_pending_card = idx;
                     return 1;
                 }
-                if (idx != t->selected) th_apply_entry(t, idx);
+                if (idx != t->selected ||
+                    memcmp(&t->entries[idx].desc, &t->desc, sizeof(t->desc)) != 0) {
+                    th_apply_entry(t, idx);
+                }
                 return 1;
             }
         }
@@ -2042,15 +2151,19 @@ int cpanel_theme_tick(cpanel_theme_t* t) {
     if (!t) return 0;
     pxe_basic_sysinfo_t info;
     if (pxe_sys_get_basic_info(&info) != 0) return 0;
-    if (info.ui_theme_active == t->info.ui_theme_active &&
-        info.ui_theme_pref == t->info.ui_theme_pref &&
-        info.ui_lang == t->info.ui_lang) {
-        return 0;
-    }
+    int changed = (info.ui_theme_active != t->info.ui_theme_active ||
+                   info.ui_theme_pref != t->info.ui_theme_pref ||
+                   info.ui_lang != t->info.ui_lang ||
+                   info.wallpaper_active != t->info.wallpaper_active ||
+                   info.wallpaper_mode != t->info.wallpaper_mode);
+    if (!changed) return 0;
     t->info = info;
     t->zh = (info.ui_lang != PXE_LANG_EN);
     t->pref_tier = info.ui_theme_pref;
     t->active_tier = info.ui_theme_active;
+    if (!t->dirty) {
+        th_sync_current(t);
+    }
     return 1;
 }
 

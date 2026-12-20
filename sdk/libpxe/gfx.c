@@ -608,9 +608,25 @@ int pxe_text_width_small(const char* text) {
 #define PXE_UI_SB_THUMB_PRESSED   0x0098A2B4u
 #define PXE_UI_SB_ARROW           0x006A6E7Au
 
-/* Anti-aliased circular corner coverage (0..255) for a 4px / 3px radius.
- * Both tables are symmetric in X and Y, so a single table serves all four
- * corners: coverage = clamp(radius + 0.5 - distance, 0, 1). */
+/* Anti-aliased circular corner coverage (0..255) for 6px, 5px, 4px, and 3px radii.
+ * All tables are symmetric in X and Y, so a single table serves all four corners. */
+static const uint8_t s_round6_mask[36] = {
+    0,   0,   14,  88,  176, 238,
+    0,   64,  188, 250, 255, 255,
+    14,  188, 255, 255, 255, 255,
+    88,  250, 255, 255, 255, 255,
+    176, 255, 255, 255, 255, 255,
+    238, 255, 255, 255, 255, 255
+};
+
+static const uint8_t s_round5_mask[25] = {
+    0,   16,  112, 206, 250,
+    16,  156, 252, 255, 255,
+    112, 252, 255, 255, 255,
+    206, 255, 255, 255, 255,
+    250, 255, 255, 255, 255
+};
+
 static const uint8_t s_round4_mask[16] = {
     0,   51,  176, 246,
     51,  246, 255, 255,
@@ -673,6 +689,34 @@ static int pxe_ui_modern_widgets(const pxe_win_surface_t* surf) {
     return pxe_ui_theme_active() != PXE_THEME_TIER_CLASSIC;
 }
 
+int pxe_ui_is_modern(const pxe_win_surface_t* surf) {
+    return pxe_ui_modern_widgets(surf);
+}
+
+int pxe_ui_is_crystal(const pxe_win_surface_t* surf) {
+    if (!surf || !surf->pixels || surf->format != PXE_CANVAS_RGB32) return 0;
+    return pxe_ui_theme_active() == PXE_THEME_TIER_NEKO_CRYSTAL;
+}
+
+uint32_t pxe_ui_window_bg(const pxe_win_surface_t* surf) {
+    return pxe_ui_modern_widgets(surf) ? 0x00FFFFFFu : (uint32_t)PXE_COL_LIGHT_GRAY;
+}
+
+uint32_t pxe_ui_panel_bg(const pxe_win_surface_t* surf) {
+    if (!pxe_ui_modern_widgets(surf)) return (uint32_t)PXE_COL_LIGHT_GRAY;
+    return pxe_ui_is_crystal(surf) ? 0x00F4F7FCu : 0x00F6F7FAu;
+}
+
+uint32_t pxe_ui_border_col(const pxe_win_surface_t* surf) {
+    if (!pxe_ui_modern_widgets(surf)) return (uint32_t)PXE_COL_DARK_GRAY;
+    return pxe_ui_is_crystal(surf) ? 0x00C2D0E4u : 0x00D6DAE4u;
+}
+
+uint32_t pxe_ui_accent_col(const pxe_win_surface_t* surf) {
+    if (!pxe_ui_modern_widgets(surf)) return (uint32_t)PXE_COL_DARK_BLUE;
+    return pxe_ui_is_crystal(surf) ? 0x00307AE6u : 0x002B72D6u;
+}
+
 /* ---- integer colour / pixel helpers ----------------------------------- */
 
 static inline uint32_t pxe_ui_blend_rgb(uint32_t dst, uint32_t src, uint32_t a) {
@@ -709,28 +753,38 @@ static uint32_t pxe_ui_grad_color(uint32_t top, uint32_t bottom, int row, int h)
 }
 
 /* Filled rounded rectangle with an optional vertical gradient.
- * radius: 0 (square), 3 or 4 pixels (anti-aliased corners). */
-static void pxe_ui_fill_rounded(const pxe_win_surface_t* surf, int x, int y, int w, int h,
-                                int radius, uint32_t c_top, uint32_t c_bottom) {
+ * radius: 0 (square), 3, 4, 5, or 6 pixels (anti-aliased corners).
+ * round_bottom: 1 to round all four corners, 0 to round top corners only. */
+static void pxe_ui_fill_rounded_ex(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                   int radius, uint32_t c_top, uint32_t c_bottom,
+                                   int round_bottom) {
     if (!surf || !surf->pixels || surf->format != PXE_CANVAS_RGB32) return;
     if (w <= 0 || h <= 0) return;
-    if (radius != 3 && radius != 4) radius = 0;
-    if (radius != 0 && (w <= radius + 1 || h <= radius + 1)) radius = 0;
-    const uint8_t* mask = (radius == 4) ? s_round4_mask : s_round3_mask;
+    if (radius > 6) radius = 6;
+    if (radius < 3) radius = 0;
+    while (radius >= 3 && (w <= radius * 2 || h <= radius + 1)) radius--;
+    if (radius < 3) radius = 0;
+    const uint8_t* mask = (radius == 6) ? s_round6_mask :
+                          (radius == 5) ? s_round5_mask :
+                          (radius == 4) ? s_round4_mask : s_round3_mask;
 
     for (int row = 0; row < h; row++) {
         int py = y + row;
         if (py < 0 || py >= surf->height) continue;
         uint32_t col = pxe_ui_grad_color(c_top, c_bottom, row, h);
         uint32_t* drow = (uint32_t*)((uint8_t*)surf->pixels + (size_t)py * (size_t)surf->pitch);
-        int ly = radius ? (row < radius ? row : ((h - 1 - row) < radius ? (h - 1 - row) : radius)) : 0;
+        int ly = radius;
+        if (radius) {
+            if (row < radius) ly = row;
+            else if (round_bottom && (h - 1 - row) < radius) ly = h - 1 - row;
+        }
         for (int cx = 0; cx < w; cx++) {
             int px = x + cx;
             if (px < 0 || px >= surf->width) continue;
             uint32_t cov = 255u;
-            if (radius) {
+            if (radius && ly < radius) {
                 int lx = cx < radius ? cx : ((w - 1 - cx) < radius ? (w - 1 - cx) : radius);
-                if (lx < radius && ly < radius) cov = mask[ly * radius + lx];
+                if (lx < radius) cov = mask[ly * radius + lx];
                 if (cov == 0u) continue;
             }
             if (cov >= 255u) drow[px] = col;
@@ -739,28 +793,61 @@ static void pxe_ui_fill_rounded(const pxe_win_surface_t* surf, int x, int y, int
     }
 }
 
+static void pxe_ui_fill_rounded(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                int radius, uint32_t c_top, uint32_t c_bottom) {
+    pxe_ui_fill_rounded_ex(surf, x, y, w, h, radius, c_top, c_bottom, 1);
+}
+
 /* Rounded box: 1px border (#border_rgb) + inset vertical gradient fill.
  * Falls back to a crisp rectangular box when the rectangle is too small. */
-static void pxe_ui_round_border_fill(const pxe_win_surface_t* surf, int x, int y, int w, int h,
-                                     uint32_t border_rgb, uint32_t fill_top, uint32_t fill_bottom) {
+static void pxe_ui_round_border_fill_r(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                       int outer_r, uint32_t border_rgb,
+                                       uint32_t fill_top, uint32_t fill_bottom) {
     if (w < 2 || h < 2) return;
-    if (w < 10 || h < 10) {
+    if (w < 10 || h < 10 || outer_r < 3) {
         pxe_ui_fill_rounded(surf, x, y, w, h, 0, border_rgb, border_rgb);
         if (w > 2 && h > 2) {
             pxe_ui_fill_rounded(surf, x + 1, y + 1, w - 2, h - 2, 0, fill_top, fill_bottom);
         }
         return;
     }
-    pxe_ui_fill_rounded(surf, x, y, w, h, 4, border_rgb, border_rgb);
-    pxe_ui_fill_rounded(surf, x + 1, y + 1, w - 2, h - 2, 3, fill_top, fill_bottom);
+    int r = outer_r;
+    if (r > 6) r = 6;
+    while (r > 3 && (w <= r * 2 + 2 || h <= r * 2 + 2)) r--;
+    pxe_ui_fill_rounded(surf, x, y, w, h, r, border_rgb, border_rgb);
+    pxe_ui_fill_rounded(surf, x + 1, y + 1, w - 2, h - 2, r - 1, fill_top, fill_bottom);
 }
 
-/* 1px soft inner line at row `y`, inset 4px on both sides (inside the arcs). */
+static void pxe_ui_round_border_fill(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                     uint32_t border_rgb, uint32_t fill_top, uint32_t fill_bottom) {
+    pxe_ui_round_border_fill_r(surf, x, y, w, h, 4, border_rgb, fill_top, fill_bottom);
+}
+
+/* 1px soft inner line at row `y`, inset `inset` px on both sides (inside the arcs). */
 static void pxe_ui_inner_top_line(const pxe_win_surface_t* surf, int x, int y, int w,
                                   uint32_t rgb, uint32_t alpha) {
-    if (w < 10) return;
-    for (int px = x + 4; px < x + w - 4; px++) {
+    int inset = (w >= 14) ? 5 : 4;
+    if (w < inset * 2 + 2) return;
+    for (int px = x + inset; px < x + w - inset; px++) {
         pxe_ui_blend_px(surf, px, y, rgb, alpha);
+    }
+}
+
+/* Subtle glossy crystal upper-half sheen for Neko Crystal buttons. */
+static void pxe_ui_crystal_gloss(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                                 uint32_t top_alpha, uint32_t mid_alpha) {
+    if (!surf || surf->format != PXE_CANVAS_RGB32 || w < 12 || h < 12) return;
+    int half_h = (h - 2) / 2;
+    if (half_h < 2) return;
+    for (int row = 0; row < half_h; row++) {
+        int py = y + 1 + row;
+        if (py < 0 || py >= surf->height) continue;
+        uint32_t a = top_alpha - ((top_alpha - mid_alpha) * (uint32_t)row) / (uint32_t)half_h;
+        int inset = (row == 0) ? 4 : (row == 1 ? 3 : 2);
+        if (w <= inset * 2) continue;
+        for (int px = x + inset; px < x + w - inset; px++) {
+            pxe_ui_blend_px(surf, px, py, 0x00FFFFFFu, a);
+        }
     }
 }
 
@@ -770,6 +857,8 @@ static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, 
                                    const char* label, uint32_t state, int enabled) {
     int pressed = (state & PXE_BTN_STATE_PRESSED) != 0u;
     int hover = (state & PXE_BTN_STATE_HOVER) != 0u;
+    int crystal = pxe_ui_is_crystal(surf);
+    int r = crystal ? 6 : 4;
 
     uint32_t fill_top, fill_bottom, border, text_rgb;
     if (!enabled) {
@@ -778,32 +867,35 @@ static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, 
         border = PXE_UI_BTN_BORDER_OFF;
         text_rgb = PXE_UI_BTN_TEXT_OFF;
     } else if (pressed) {
-        fill_top = PXE_UI_BTN_PRESSED;
-        fill_bottom = PXE_UI_BTN_PRESSED;
-        border = PXE_UI_BTN_BORDER;
+        fill_top = crystal ? 0x00D0E2F8u : PXE_UI_BTN_PRESSED;
+        fill_bottom = crystal ? 0x00E0EEFCu : PXE_UI_BTN_PRESSED;
+        border = crystal ? 0x0078A4DCu : PXE_UI_BTN_BORDER;
         text_rgb = PXE_UI_BTN_TEXT_PRESSED;
     } else if (hover) {
-        fill_top = PXE_UI_BTN_HOVER;
-        fill_bottom = PXE_UI_BTN_HOVER;
-        border = PXE_UI_BTN_BORDER;
+        fill_top = crystal ? 0x00F6FAFFu : PXE_UI_BTN_HOVER;
+        fill_bottom = crystal ? 0x00DCEBFCu : PXE_UI_BTN_HOVER;
+        border = crystal ? 0x007CA8E4u : PXE_UI_BTN_BORDER;
         text_rgb = PXE_UI_BTN_TEXT;
     } else {
-        fill_top = PXE_UI_BTN_TOP;
-        fill_bottom = PXE_UI_BTN_BOTTOM;
-        border = PXE_UI_BTN_BORDER;
+        fill_top = crystal ? 0x00FFFFFFu : PXE_UI_BTN_TOP;
+        fill_bottom = crystal ? 0x00E4ECF8u : PXE_UI_BTN_BOTTOM;
+        border = crystal ? 0x00A6B8D4u : PXE_UI_BTN_BORDER;
         text_rgb = PXE_UI_BTN_TEXT;
     }
 
-    pxe_ui_round_border_fill(surf, x, y, w, h, border, fill_top, fill_bottom);
+    pxe_ui_round_border_fill_r(surf, x, y, w, h, r, border, fill_top, fill_bottom);
 
-    /* Top 1px soft inner highlight (pressed gets a faint inner shadow). */
+    /* Top 1px soft inner highlight + Crystal upper-half gloss. */
     if (h >= 8) {
         if (!enabled) {
             pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 90u);
         } else if (pressed) {
             pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00000000u, 22u);
         } else {
-            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, hover ? 200u : 170u);
+            if (crystal) {
+                pxe_ui_crystal_gloss(surf, x, y, w, h, hover ? 165u : 135u, 24u);
+            }
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, crystal ? 220u : (hover ? 200u : 170u));
         }
     }
 
@@ -827,28 +919,147 @@ static void pxe_draw_button_modern(const pxe_win_surface_t* surf, int x, int y, 
 
 /* ---- modern bevel / panel box ----------------------------------------- */
 
-static uint32_t pxe_ui_bevel_surface(uint32_t fill_col, int sunken) {
+static uint32_t pxe_ui_bevel_surface(const pxe_win_surface_t* surf, uint32_t fill_col, int sunken) {
     if (fill_col == PXE_COL_TRANSPARENT) {
-        return sunken ? PXE_UI_BEVEL_SURFACE_SINK : PXE_UI_BEVEL_SURFACE;
+        return sunken ? 0x00FFFFFFu : (pxe_ui_is_crystal(surf) ? 0x00F6F9FEu : 0x00F7F8FAu);
     }
     uint32_t rgb = (fill_col <= 255u) ? pxe_palette_to_rgb32((uint8_t)fill_col)
                                       : (fill_col & 0x00FFFFFFu);
-    /* Soften the heavy Platinum greys into modern light surfaces; explicit
-     * RGB colours chosen by applications are preserved. */
-    if (rgb == 0x00C0C0C0u) return sunken ? PXE_UI_BEVEL_SURFACE_SINK : PXE_UI_BEVEL_SURFACE;
+    /* Soften classic Platinum greys into crisp modern light/white surfaces;
+     * explicit custom RGB colours chosen by applications are preserved. */
+    if (rgb == 0x00C0C0C0u) {
+        return sunken ? 0x00F7F8FAu : (pxe_ui_is_crystal(surf) ? 0x00F4F8FDu : 0x00F5F6F9u);
+    }
     if (rgb == 0x00808080u) return sunken ? PXE_UI_BEVEL_GROOVE_SINK : PXE_UI_BEVEL_GROOVE;
+    if (rgb == 0x000000FFu) return pxe_ui_accent_col(surf);
+    if (rgb == 0x00000080u) return pxe_ui_is_crystal(surf) ? 0x002464C8u : 0x00225DB8u;
     return rgb;
 }
 
 static void pxe_draw_bevel_box_modern(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                                       int sunken, uint32_t fill_col) {
-    uint32_t rgb = pxe_ui_bevel_surface(fill_col, sunken);
-    pxe_ui_round_border_fill(surf, x, y, w, h, PXE_UI_BEVEL_BORDER, rgb, rgb);
+    int crystal = pxe_ui_is_crystal(surf);
+    uint32_t rgb = pxe_ui_bevel_surface(surf, fill_col, sunken);
+    int r = (crystal && !sunken && w >= 20 && h >= 16) ? 6 : 4;
+    uint32_t border = crystal ? 0x00B8C6DCu : PXE_UI_BEVEL_BORDER;
+    if (!sunken && (fill_col == PXE_COL_BLUE || fill_col == PXE_COL_DARK_BLUE)) {
+        border = crystal ? 0x00205BB8u : 0x002058B0u;
+        uint32_t top_c = crystal ? 0x005096F2u : rgb;
+        uint32_t bot_c = crystal ? 0x00266CD4u : rgb;
+        pxe_ui_round_border_fill_r(surf, x, y, w, h, r, border, top_c, bot_c);
+        if (crystal) pxe_ui_crystal_gloss(surf, x, y, w, h, 100u, 15u);
+        return;
+    }
+    pxe_ui_round_border_fill_r(surf, x, y, w, h, r, border, rgb, rgb);
     if (w >= 12 && h >= 8) {
         if (sunken) {
-            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00000000u, 18u);
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00000000u, 16u);
         } else {
-            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 120u);
+            pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 130u);
+        }
+    }
+}
+
+void pxe_draw_tab(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                  const char* label, int active) {
+    if (!surf || w < 8 || h < 10) return;
+    if (!pxe_ui_modern_widgets(surf)) {
+        if (active) {
+            pxe_fill_rect(surf, x, y, w, h + 1, PXE_COL_WHITE);
+            pxe_draw_hline(surf, x, y, w, PXE_COL_BLACK);
+            pxe_draw_vline(surf, x, y, h, PXE_COL_BLACK);
+            pxe_draw_vline(surf, x + w - 1, y, h, PXE_COL_BLACK);
+        } else {
+            pxe_draw_bevel_box(surf, x, y + 2, w, h - 2, 0, PXE_COL_LIGHT_GRAY);
+        }
+        if (label && label[0]) {
+            int tw = pxe_text_width(label);
+            int tx = x + (w - tw) / 2;
+            int ty = y + (active ? 3 : 4);
+            pxe_draw_text(surf, tx, ty, label, active ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
+        }
+        return;
+    }
+    int crystal = pxe_ui_is_crystal(surf);
+    int r = crystal ? 6 : 4;
+    uint32_t border = pxe_ui_border_col(surf);
+    uint32_t accent = pxe_ui_accent_col(surf);
+    if (active) {
+        pxe_ui_fill_rounded_ex(surf, x, y, w, h + 1, r, border, border, 0);
+        pxe_ui_fill_rounded_ex(surf, x + 1, y + 1, w - 2, h, r - 1, 0x00FFFFFFu, 0x00FFFFFFu, 0);
+        /* Crisp 2px top accent bar inside rounded active tab */
+        if (w > r * 2) {
+            pxe_fill_rect(surf, x + r, y + 1, w - r * 2, 2, accent);
+        }
+    } else {
+        uint32_t top_c = crystal ? 0x00EEF3FAu : 0x00EDF0F5u;
+        uint32_t bot_c = crystal ? 0x00E2E9F4u : 0x00E6E9F0u;
+        pxe_ui_fill_rounded_ex(surf, x, y + 2, w, h - 2, r, border, border, 0);
+        pxe_ui_fill_rounded_ex(surf, x + 1, y + 3, w - 2, h - 3, r - 1, top_c, bot_c, 0);
+    }
+    if (label && label[0]) {
+        uint32_t fg = active ? accent : 0x003A3E4Au;
+        if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
+            uint32_t flags = PXE_FONT_FLAG_CLEARTYPE | (active ? PXE_FONT_FLAG_BOLD : 0u);
+            int tw = pxe_text_width_ttf(label, 13, flags);
+            int tx = x + (w - tw) / 2;
+            int ty = y + (h - 13) / 2 + (active ? 0 : 1);
+            pxe_draw_text_ttf(surf, tx, ty, label, fg, 13, flags);
+        } else {
+            int tw = pxe_text_width(label);
+            pxe_draw_text(surf, x + (w - tw) / 2, y + (active ? 3 : 4), label, fg);
+        }
+    }
+}
+
+void pxe_draw_choice_btn(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                         const char* label, int active, int small) {
+    if (!surf || w < 4 || h < 4) return;
+    if (!pxe_ui_modern_widgets(surf)) {
+        pxe_draw_bevel_box(surf, x, y, w, h, 0, active ? PXE_COL_BLUE : PXE_COL_LIGHT_GRAY);
+        if (label && label[0]) {
+            int tw = small ? pxe_text_width_small(label) : pxe_text_width(label);
+            int th = small ? 12 : 16;
+            int tx = x + (w - tw) / 2;
+            int ty = y + (h - th) / 2;
+            if (small) pxe_draw_text_small(surf, tx, ty, label, active ? PXE_COL_WHITE : PXE_COL_BLACK);
+            else pxe_draw_text(surf, tx, ty, label, active ? PXE_COL_WHITE : PXE_COL_BLACK);
+        }
+        return;
+    }
+    int crystal = pxe_ui_is_crystal(surf);
+    int r = crystal ? 6 : 4;
+    if (active) {
+        uint32_t border = crystal ? 0x001E5AB8u : 0x00225CB8u;
+        uint32_t top_c = crystal ? 0x005298F4u : 0x00347AE0u;
+        uint32_t bot_c = crystal ? 0x00266AD2u : 0x002466C8u;
+        pxe_ui_round_border_fill_r(surf, x, y, w, h, r, border, top_c, bot_c);
+        if (crystal) pxe_ui_crystal_gloss(surf, x, y, w, h, 110u, 18u);
+        pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 90u);
+    } else {
+        uint32_t border = crystal ? 0x00A6B8D4u : PXE_UI_BTN_BORDER;
+        uint32_t top_c = crystal ? 0x00FFFFFFu : PXE_UI_BTN_TOP;
+        uint32_t bot_c = crystal ? 0x00E6EEF9u : PXE_UI_BTN_BOTTOM;
+        pxe_ui_round_border_fill_r(surf, x, y, w, h, r, border, top_c, bot_c);
+        if (crystal) pxe_ui_crystal_gloss(surf, x, y, w, h, 130u, 20u);
+        pxe_ui_inner_top_line(surf, x, y + 1, w, 0x00FFFFFFu, 190u);
+    }
+    if (label && label[0]) {
+        uint32_t fg = active ? 0x00FFFFFFu : PXE_UI_BTN_TEXT;
+        if (__pxe_ttf_metrics_active && pxe_ttf_available()) {
+            int fpx = small ? 12 : 14;
+            uint32_t flags = PXE_FONT_FLAG_CLEARTYPE;
+            int tw = pxe_text_width_ttf(label, fpx, flags);
+            int tx = x + (w - tw) / 2;
+            int ty = y + (h - fpx) / 2;
+            pxe_draw_text_ttf(surf, tx, ty, label, fg, fpx, flags);
+        } else {
+            int tw = small ? pxe_text_width_small(label) : pxe_text_width(label);
+            int th = small ? 12 : 16;
+            int tx = x + (w - tw) / 2;
+            int ty = y + (h - th) / 2;
+            if (small) pxe_draw_text_small(surf, tx, ty, label, fg);
+            else pxe_draw_text(surf, tx, ty, label, fg);
         }
     }
 }

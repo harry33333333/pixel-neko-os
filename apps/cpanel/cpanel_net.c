@@ -548,7 +548,7 @@ static void net_draw_label(const pxe_win_surface_t* surf, int x, int y, int h,
 void cpanel_net_render(const cpanel_net_t* n, const pxe_win_surface_t* surf) {
     net_layout_t L;
     net_layout(surf->width, &L);
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     /* Interface selector row */
     net_draw_label(surf, L.inner_x, L.iface_y, 20, n->zh ? "接口:" : "Interface:");

@@ -424,23 +424,27 @@ static void fill_covered_row(unsigned char* buf, int pitch, int bpp,
 static void glass_corner_row(unsigned char* buf, int pitch, int bpp,
                              int x0, int x1, int y,
                              int rx0, int ry0, int rx1, int ry1,
-                             int round_flags, uint32_t tint, uint32_t alpha,
+                             int round_flags, int radius, uint32_t tint, uint32_t alpha,
                              const glass_bg_ctx_t* bg) {
-    int top_band = (y < ry0 + WM_THEME_CORNER_RADIUS);
-    int bot_band = (y >= ry1 - WM_THEME_CORNER_RADIUS);
+    int top_band = (y < ry0 + radius);
+    int bot_band = (y >= ry1 - radius);
     for (int x = x0; x < x1; x++) {
         int cx = 0, cy = 0, have_corner = 0;
-        if (top_band && (round_flags & CPU_GLASS_ROUND_TL) && x < rx0 + WM_THEME_CORNER_RADIUS) {
+        if (top_band && (round_flags & CPU_GLASS_ROUND_TL) && x < rx0 + radius) {
             cx = x - rx0; cy = y - ry0; have_corner = 1;
-        } else if (top_band && (round_flags & CPU_GLASS_ROUND_TR) && x >= rx1 - WM_THEME_CORNER_RADIUS) {
+        } else if (top_band && (round_flags & CPU_GLASS_ROUND_TR) && x >= rx1 - radius) {
             cx = rx1 - 1 - x; cy = y - ry0; have_corner = 1;
-        } else if (bot_band && (round_flags & CPU_GLASS_ROUND_BL) && x < rx0 + WM_THEME_CORNER_RADIUS) {
+        } else if (bot_band && (round_flags & CPU_GLASS_ROUND_BL) && x < rx0 + radius) {
             cx = x - rx0; cy = ry1 - 1 - y; have_corner = 1;
-        } else if (bot_band && (round_flags & CPU_GLASS_ROUND_BR) && x >= rx1 - WM_THEME_CORNER_RADIUS) {
+        } else if (bot_band && (round_flags & CPU_GLASS_ROUND_BR) && x >= rx1 - radius) {
             cx = rx1 - 1 - x; cy = ry1 - 1 - y; have_corner = 1;
         }
-        if (cx < 0 || cx >= WM_THEME_CORNER_RADIUS || cy < 0 || cy >= WM_THEME_CORNER_RADIUS) {
+        if (cx < 0 || cx >= radius || cy < 0 || cy >= radius) {
             have_corner = 0;
+        }
+        uint8_t ca = 255u, co = 0u, ch = 0u;
+        if (have_corner) {
+            wm_corner_mask_lookup(radius, cx, cy, &ca, &co, &ch);
         }
         int occ = row_point_covered(x, y);
         uint32_t dst = get_px(buf, pitch, bpp, x, y);
@@ -448,7 +452,7 @@ static void glass_corner_row(unsigned char* buf, int pitch, int bpp,
         if (occ) {
             uint32_t a2 = alpha < 179u ? 179u : alpha;
             if (have_corner) {
-                a2 = (a2 * (uint32_t)wm_corner_alpha[cy][cx]) / 255u;
+                a2 = (a2 * (uint32_t)ca) / 255u;
             }
             out = blend_tint_xrgb8888(dst, tint, a2);
         } else {
@@ -461,13 +465,11 @@ static void glass_corner_row(unsigned char* buf, int pitch, int bpp,
                 src = dst;
             }
             uint32_t a2 = alpha;
-            if (have_corner) a2 = (alpha * (uint32_t)wm_corner_alpha[cy][cx]) / 255u;
+            if (have_corner) a2 = (alpha * (uint32_t)ca) / 255u;
             /* Fully clipped corner pixels keep the original backdrop intact. */
             out = (a2 == 0u) ? dst : blend_tint_xrgb8888(src, tint, a2);
         }
         if (have_corner) {
-            uint32_t co = wm_corner_outline[cy][cx];
-            uint32_t ch = wm_corner_highlight[cy][cx];
             if (co) out = blend_tint_xrgb8888(out, 0x000000u, co);
             if (ch) out = blend_tint_xrgb8888(out, 0xFFFFFFu, ch);
         }
@@ -512,20 +514,24 @@ void cpu_glass_fill_rect(unsigned char* buf, int pitch, int bpp,
 
     uint32_t alpha = (uint32_t)base_alpha;
     uint32_t tint = tint_color & 0x00FFFFFFu;
-    int corner_radius = WM_THEME_CORNER_RADIUS;
+    int corner_radius = (g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL)
+                            ? WM_THEME_CORNER_RADIUS_CRYSTAL
+                            : WM_THEME_CORNER_RADIUS;
+    if (corner_radius * 2 > w) corner_radius = w / 2;
+    if (corner_radius * 2 > h) corner_radius = h / 2;
+    if (corner_radius < WM_THEME_CORNER_RADIUS) corner_radius = WM_THEME_CORNER_RADIUS;
     int has_round = (round_flags & 15) != 0;
-    (void)corner_radius;
 
     span_intervals_t iv;
     for (int py = y0; py < y1; py++) {
         if (((py - y0) & 31) == 0) scheduler_compositor_pointer_checkpoint();
         int top_corner_row = has_round && (round_flags & (CPU_GLASS_ROUND_TL | CPU_GLASS_ROUND_TR)) &&
-                             py < y0 + WM_THEME_CORNER_RADIUS;
+                             py < y0 + corner_radius;
         int bot_corner_row = has_round && (round_flags & (CPU_GLASS_ROUND_BL | CPU_GLASS_ROUND_BR)) &&
-                             py >= y1 - WM_THEME_CORNER_RADIUS;
+                             py >= y1 - corner_radius;
         if (top_corner_row || bot_corner_row) {
             glass_corner_row(buf, pitch, bpp, x0, x1, py,
-                             x0, y0, x1, y1, round_flags, tint, alpha, &bg);
+                             x0, y0, x1, y1, round_flags, corner_radius, tint, alpha, &bg);
             continue;
         }
         build_row_intervals(py, x0, x1, &iv);

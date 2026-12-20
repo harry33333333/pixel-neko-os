@@ -1773,7 +1773,7 @@ static void action_apply_theme(fm_t* fm, int idx) {
 }
 
 static void render_fm(const pxe_win_surface_t* surf, fm_t* fm) {
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     sync_global_clipboard(fm);
 

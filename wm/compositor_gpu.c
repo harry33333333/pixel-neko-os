@@ -505,7 +505,8 @@ static gpu_win_surf_t* gpu_find_win_surf(int win_id) {
 }
 
 static int gpu_upload_window_rect(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
-                                  int dx, int dy, int rw, int rh) {
+                                  int dx, int dy, int rw, int rh,
+                                  int round_bottom) {
     const pdv_dwm_ops_t* ops = gpu_ops();
     if (!ops || !ws || !ws->used || !w->pixels) return 0;
     if (dx < 0) { rw += dx; dx = 0; }
@@ -513,12 +514,52 @@ static int gpu_upload_window_rect(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
     if (dx + rw > ws->w) rw = ws->w - dx;
     if (dy + rh > ws->h) rh = ws->h - dy;
     if (rw <= 0 || rh <= 0) return 1;
+    int mask_bot = (round_bottom &&
+                    ws->w >= WM_THEME_CLIENT_CORNER_R * 2 &&
+                    ws->h >= WM_THEME_CLIENT_CORNER_R);
     if (w->format == PXE_CANVAS_RGB32) {
         if (w->pixels_pitch < rw * 4) return 0;
-        const uint8_t* src = w->pixels + (size_t)dy * (size_t)w->pixels_pitch +
-                             (size_t)dx * 4u;
-        if (!ops->surf_upload_rect(ws->surf, dx, dy, src, w->pixels_pitch, rw, rh)) {
-            return 0;
+        if (!mask_bot) {
+            const uint8_t* src = w->pixels + (size_t)dy * (size_t)w->pixels_pitch +
+                                 (size_t)dx * 4u;
+            if (!ops->surf_upload_rect(ws->surf, dx, dy, src, w->pixels_pitch, rw, rh)) {
+                return 0;
+            }
+            return 1;
+        }
+        if (!g_gpu.strip) return 0;
+        size_t row_bytes = (size_t)rw * 4u;
+        int rows_per = (int)(g_gpu.strip_cap / row_bytes);
+        if (rows_per < 1) return 0;
+        if (rows_per > rh) rows_per = rh;
+        if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+        for (int yy = 0; yy < rh; ) {
+            int n = gpu_min_int(rows_per, rh - yy);
+            uint32_t* out = (uint32_t*)g_gpu.strip;
+            for (int row = 0; row < n; row++) {
+                int gy = dy + yy + row;
+                const uint32_t* srow = (const uint32_t*)(w->pixels +
+                    (size_t)gy * (size_t)w->pixels_pitch + (size_t)dx * 4u);
+                uint32_t* drow = out + (size_t)row * (size_t)rw;
+                int bot_row = (gy >= ws->h - WM_THEME_CLIENT_CORNER_R);
+                int cy = ws->h - 1 - gy;
+                for (int col = 0; col < rw; col++) {
+                    uint32_t a = 0xFFu;
+                    if (bot_row) {
+                        int gx = dx + col;
+                        int cx = -1;
+                        if (gx < WM_THEME_CLIENT_CORNER_R) cx = gx;
+                        else if (gx >= ws->w - WM_THEME_CLIENT_CORNER_R) cx = ws->w - 1 - gx;
+                        if (cx >= 0) a = wm_client_corner6_alpha[cy][cx];
+                    }
+                    drow[col] = (a << 24) | (srow[col] & 0x00FFFFFFu);
+                }
+            }
+            if (!ops->surf_upload_rect(ws->surf, dx, dy + yy, g_gpu.strip,
+                                       (int)row_bytes, rw, n)) {
+                return 0;
+            }
+            yy += n;
         }
         return 1;
     }
@@ -534,10 +575,13 @@ static int gpu_upload_window_rect(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
             int n = gpu_min_int(rows_per, rh - yy);
             uint32_t* out = (uint32_t*)g_gpu.strip;
             for (int row = 0; row < n; row++) {
+                int gy = dy + yy + row;
                 const uint16_t* srow = (const uint16_t*)(w->pixels +
-                    (size_t)(dy + yy + row) * (size_t)w->pixels_pitch +
+                    (size_t)gy * (size_t)w->pixels_pitch +
                     (size_t)dx * 2u);
                 uint32_t* drow = out + (size_t)row * (size_t)rw;
+                int bot_row = (mask_bot && gy >= ws->h - WM_THEME_CLIENT_CORNER_R);
+                int cy = ws->h - 1 - gy;
                 for (int col = 0; col < rw; col++) {
                     uint16_t c = srow[col];
                     uint32_t r5 = (c >> 11) & 0x1Fu;
@@ -546,7 +590,15 @@ static int gpu_upload_window_rect(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
                     uint32_t r8 = (r5 << 3) | (r5 >> 2);
                     uint32_t g8 = (g6 << 2) | (g6 >> 4);
                     uint32_t b8 = (b5 << 3) | (b5 >> 2);
-                    drow[col] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+                    uint32_t a = 0xFFu;
+                    if (bot_row) {
+                        int gx = dx + col;
+                        int cx = -1;
+                        if (gx < WM_THEME_CLIENT_CORNER_R) cx = gx;
+                        else if (gx >= ws->w - WM_THEME_CLIENT_CORNER_R) cx = ws->w - 1 - gx;
+                        if (cx >= 0) a = wm_client_corner6_alpha[cy][cx];
+                    }
+                    drow[col] = (a << 24) | (r8 << 16) | (g8 << 8) | b8;
                 }
             }
             if (!ops->surf_upload_rect(ws->surf, dx, dy + yy, g_gpu.strip,
@@ -611,19 +663,21 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
             ws->valid = 0;
             recreate = 1;
         }
+        int round_bot = (!w->fullscreen && sc->corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL);
         if (recreate) {
             ws->w = w->client_w;
             ws->h = w->client_h;
             ws->token = w->canvas_token;
-            ws->surf = ops->surf_create(ws->w, ws->h, PDV_DWM_FMT_XRGB8888);
+            ws->surf = ops->surf_create(ws->w, ws->h,
+                                        round_bot ? PDV_DWM_FMT_ARGB8888 : PDV_DWM_FMT_XRGB8888);
             if (!ws->surf) return 0;
         }
         if (recreate || !ws->valid) {
-            if (!gpu_upload_window_rect(ws, w, 0, 0, ws->w, ws->h)) return 0;
+            if (!gpu_upload_window_rect(ws, w, 0, 0, ws->w, ws->h, round_bot)) return 0;
             ws->valid = 1;
         } else if (w->dirty_w > 0 && w->dirty_h > 0) {
             if (!gpu_upload_window_rect(ws, w, w->dirty_x, w->dirty_y,
-                                        w->dirty_w, w->dirty_h)) {
+                                        w->dirty_w, w->dirty_h, round_bot)) {
                 return 0;
             }
         }
@@ -859,19 +913,19 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
             uint32_t color = ml->hovered ? 0x00FFFFFFu :
                              (ml->enabled ? 0x001E1E28u : 0x008A8A94u);
             gpu_overlay_text(strip, sw, sw, mb_h, ml->text_x, ml->text_y, 0,
-                             ml->label, color, menu_size, mflags, 1);
+                             ml->label, color, menu_size, mflags, 0);
         }
         /* Fullscreen hint */
         if (sc->hint_text && sc->hint_text[0]) {
             gpu_overlay_text(strip, sw, sw, mb_h, sc->hint_x, sc->hint_y, 0,
-                             sc->hint_text, 0x008A8A94u, menu_size, mflags, 1);
+                             sc->hint_text, 0x008A8A94u, menu_size, mflags, 0);
         }
         /* Clock */
         if (sc->clock_text[0]) {
             gpu_overlay_text(strip, sw, sw, mb_h, sc->clock_x, sc->clock_y, 0,
-                             sc->clock_text, 0x001E1E28u, menu_size, mflags, 1);
+                             sc->clock_text, 0x001E1E28u, menu_size, mflags, 0);
         }
-        /* Tray: network globe, IME tag, volume speaker (pure integer shapes) */
+        /* Tray: network globe, IME pill, volume speaker (pure integer shapes) */
         if (sc->tray_net_w > 0) {
             int cx = sc->tray_net_x + sc->tray_net_w / 2;
             int cy = sc->tray_net_y + 7;
@@ -890,12 +944,36 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
             }
         }
         if (sc->tray_ime_w > 0) {
-            int tx = sc->tray_ime_x + 2;
-            int ty = sc->tray_ime_y + 2;
-            gpu_overlay_text(strip, sw, sw, mb_h, tx, ty, sc->tray_ime_w - 2,
-                             sc->tray_ime_active ? "中" : "EN",
-                             sc->tray_ime_active ? 0x001E1E28u : 0x00606070u,
-                             11, mflags, 0);
+            int pill_h = 16;
+            int pill_y = (mb_h - pill_h) / 2;
+            if (pill_y < 2) pill_y = 2;
+            int pill_x = sc->tray_ime_x + 2;
+            int pill_w = sc->tray_ime_w - 4;
+            if (pill_w < 24) { pill_x = sc->tray_ime_x; pill_w = sc->tray_ime_w; }
+            uint32_t fill = sc->tray_ime_active ? 0xD83474D8u : 0x70FFFFFFu;
+            uint32_t edge = sc->tray_ime_active ? 0x802054A8u : 0x38000000u;
+            for (int py = 0; py < pill_h; py++) {
+                int sy = pill_y + py;
+                if (sy < 0 || sy >= mb_h) continue;
+                for (int px = 0; px < pill_w; px++) {
+                    int sx = pill_x + px;
+                    if (sx < 0 || sx >= sw) continue;
+                    int rx = (px < 3) ? px : ((pill_w - 1 - px < 3) ? (pill_w - 1 - px) : 3);
+                    int ry = (py < 3) ? py : ((pill_h - 1 - py < 3) ? (pill_h - 1 - py) : 3);
+                    if (rx + ry < 2) continue;
+                    int is_e = (px == 0 || px == pill_w - 1 || py == 0 || py == pill_h - 1 || (rx + ry == 2));
+                    gpu_argb_blend_pixel(&strip[sy * sw + sx], is_e ? edge : fill);
+                }
+            }
+            const char* tag = sc->tray_ime_active ? "中" : "EN";
+            uint32_t iflags = mflags | (sc->tray_ime_active ? FONT_FLAG_BOLD : 0u);
+            int tw = font_measure_text_ttf(tag, 12, iflags);
+            int tx = pill_x + (pill_w - tw) / 2;
+            int ty = pill_y + (pill_h - 12) / 2 - 1;
+            if (ty < pill_y) ty = pill_y;
+            gpu_overlay_text(strip, sw, sw, mb_h, tx, ty, pill_w,
+                             tag, sc->tray_ime_active ? 0x00FFFFFFu : 0x001E1E28u,
+                             12, iflags, 0);
         }
         if (sc->tray_vol_w > 0) {
             int vx = sc->tray_vol_x + 1;
@@ -1029,7 +1107,7 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
                 uint32_t color = pop->items[it].enabled ? 0x001E1E28u : 0x008A8A94u;
                 gpu_overlay_text(strip, pop->w, pop->w, pop->h,
                                  pop->item_x - pop->x, iy, pop->w - 8,
-                                 pop->items[it].label, color, size, flags, 1);
+                                 pop->items[it].label, color, size, flags, 0);
             }
         }
         if (!ops->surf_upload_rect(g_gpu.ui_surf, pop->x, pop->y, strip,
@@ -1113,8 +1191,10 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                     sc->corner_radius, tint_argb, 8u, hl);
         }
         int bw = sc->border_w;
+        int round_bot = (sc->corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL);
         if (!w->shaded && bw > 0 && w->frame_h > tbh) {
-            int side_h = w->frame_h - tbh - bw;
+            int bot_trim = round_bot ? WM_THEME_CLIENT_CORNER_R : 0;
+            int side_h = w->frame_h - tbh - bw - bot_trim;
             if (side_h > 0) {
                 ops->draw_crystal_glass(w->frame_x, w->frame_y + tbh, bw, side_h,
                                         0, tint_argb, 8u, 0u);
@@ -1122,14 +1202,20 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                         w->frame_y + tbh, bw, side_h,
                                         0, tint_argb, 8u, 0u);
             }
-            ops->draw_crystal_glass(w->frame_x, w->frame_y + w->frame_h - bw,
-                                    w->frame_w, bw, 0, tint_argb, 8u, 0u);
+            if (round_bot && w->frame_w > bot_trim * 2) {
+                ops->draw_crystal_glass(w->frame_x + bot_trim, w->frame_y + w->frame_h - bw,
+                                        w->frame_w - bot_trim * 2, bw, 0, tint_argb, 8u, 0u);
+            } else {
+                ops->draw_crystal_glass(w->frame_x, w->frame_y + w->frame_h - bw,
+                                        w->frame_w, bw, 0, tint_argb, 8u, 0u);
+            }
         }
         if (!w->shaded && ws && ws->used && ws->valid &&
             w->client_w > 0 && w->client_h > 0) {
             ops->draw_quad_tex(ws->surf, 0, 0, w->client_w, w->client_h,
                                w->client_x, w->client_y, w->client_w,
-                               w->client_h, 0xFFFFFFFFu, 0u);
+                               w->client_h, 0xFFFFFFFFu,
+                               round_bot ? PDV_DWM_FLAG_ALPHA_BLEND : 0u);
         }
         if (w->open_veil_alpha > 0 && w->frame_w > 0 && w->frame_h > 0) {
             ops->draw_quad_solid(w->frame_x, w->frame_y, w->frame_w, w->frame_h,

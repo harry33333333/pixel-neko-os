@@ -373,7 +373,7 @@ int pxe_kern_get_basic_sysinfo(pxe_basic_sysinfo_t* out) {
     } else {
         out->boot_mode = 0;
     }
-    out->system_drive      = settings_get_system_drive();
+    out->system_drive      = settings_get_active_drive();
     out->cdrom_drive       = vfs_get_boot_cdrom_letter();
     out->desktop_pattern   = 0; /* legacy 8x8 pattern removed (ABI stub) */
     out->mouse_speed       = (uint8_t)mouse_get_speed();
@@ -634,24 +634,25 @@ int pxe_kern_sys_config(process_t* proc, int cmd, int arg0, int arg1, const char
             image_free(&img);
             if (rc != 0) return -NEKO_ENOMEM;
             settings_set_wallpaper(str_arg, mode);
-            wm_request_desktop_redraw();
+            wm_theme_sync_external_wallpaper(str_arg, 1u, (uint8_t)mode);
             return 0;
         }
         case PXE_CFG_SET_WALLPAPER_MODE: {
             wallpaper_mode_t mode = (arg0 >= 0 && arg0 <= WP_MODE_CENTER)
                 ? (wallpaper_mode_t)arg0 : WP_MODE_FILL;
             settings_set_wallpaper_mode(mode);
-            wm_request_desktop_redraw();
+            wm_theme_sync_external_wallpaper(NULL, wallpaper_is_active() ? 1u : 0u,
+                                             (uint8_t)mode);
             return 0;
         }
         case PXE_CFG_CLEAR_WALLPAPER:
             wallpaper_clear();
             settings_clear_wallpaper();
-            wm_request_desktop_redraw();
+            wm_theme_sync_external_wallpaper(NULL, 0u, 0u);
             return 0;
         case PXE_CFG_RESTORE_DEFAULT:
             settings_restore_default_wallpaper();
-            wm_request_desktop_redraw();
+            wm_theme_sync_external_wallpaper(NULL, 0u, 0u);
             return 0;
         case PXE_CFG_SET_CLOCK_OPTIONS:
             settings_set_clock_options(arg0 != 0, arg1 != 0);

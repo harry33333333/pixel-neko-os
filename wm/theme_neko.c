@@ -271,42 +271,65 @@ void wm_neko_draw_window(unsigned char* buf, const wm_neko_frame_t* f,
     /* 1. Outer 9-slice shadow behind the window. */
     wm_neko_draw_shadow(buf, wx, wy, ww, wh);
 
-    /* 2. Flat Win8 glass frame: titlebar (top corners rounded) + 2px borders. */
+    /* 2. Glass frame: titlebar (top corners rounded) + 2px borders.
+     *    In Neko Crystal (corner_radius >= 8), bottom corners are also rounded. */
     uint32_t tint = cpu_glass_tint(g_theme.glass_color, f->active);
     int alpha = cpu_glass_alpha(g_theme.glass_opacity, f->active);
+    int r = (g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL)
+                ? WM_THEME_CORNER_RADIUS_CRYSTAL
+                : WM_THEME_CORNER_RADIUS;
+    int round_bottom = (r >= WM_THEME_CORNER_RADIUS_CRYSTAL && wh >= tbh + r + 2);
     int side_h = wh - tbh - bw;
     if (side_h < 0) side_h = 0;
     cpu_glass_fill_rect(buf, pitch, bpp, wx, wy, ww, tbh, tint, alpha,
                         below, below_count, geom_generation,
                         CPU_GLASS_ROUND_TL | CPU_GLASS_ROUND_TR);
     if (side_h > 0) {
-        cpu_glass_fill_rect(buf, pitch, bpp, wx, wy + tbh, bw, side_h,
-                            tint, alpha, below, below_count, geom_generation, 0);
-        cpu_glass_fill_rect(buf, pitch, bpp, wx + ww - bw, wy + tbh, bw, side_h,
+        int draw_side_h = round_bottom ? (wh - tbh - r) : side_h;
+        if (draw_side_h > 0) {
+            cpu_glass_fill_rect(buf, pitch, bpp, wx, wy + tbh, bw, draw_side_h,
+                                tint, alpha, below, below_count, geom_generation, 0);
+            cpu_glass_fill_rect(buf, pitch, bpp, wx + ww - bw, wy + tbh, bw, draw_side_h,
+                                tint, alpha, below, below_count, geom_generation, 0);
+        }
+    }
+    if (round_bottom) {
+        /* Bottom rounded band (height r) provides anti-aliased bottom-left/right
+         * corners; the client area overlays its interior with 6px rounded corners. */
+        cpu_glass_fill_rect(buf, pitch, bpp, wx, wy + wh - r, ww, r,
+                            tint, alpha, below, below_count, geom_generation,
+                            CPU_GLASS_ROUND_BL | CPU_GLASS_ROUND_BR);
+    } else {
+        cpu_glass_fill_rect(buf, pitch, bpp, wx, wy + wh - bw, ww, bw,
                             tint, alpha, below, below_count, geom_generation, 0);
     }
-    cpu_glass_fill_rect(buf, pitch, bpp, wx, wy + wh - bw, ww, bw,
-                        tint, alpha, below, below_count, geom_generation, 0);
 
     /* 3. Outer 1px rgba(0,0,0,0.45) stroke + inner 1px rgba(255,255,255,0.50)
      *    highlight (corner blocks are already anti-aliased inside the glass
      *    corner pass via wm_corner_outline / wm_corner_highlight). */
-    int r = WM_THEME_CORNER_RADIUS;
+    int bx0 = round_bottom ? (wx + r) : wx;
+    int bx1 = round_bottom ? (wx + ww - r) : (wx + ww);
     int ix0 = wx + r, ix1 = wx + ww - r;
-    int iy0 = wy + r, iy1 = wy + wh - r;
+    int iy0 = wy + r, iy1 = round_bottom ? (wy + wh - r) : (wy + wh);
     if (ix1 > ix0) {
         cpu_blend_argb_rect(buf, pitch, bpp, ix0, wy, ix1 - ix0, 1, NEKO_STROKE_ARG);
-        cpu_blend_argb_rect(buf, pitch, bpp, ix0, wy + wh - 1, ix1 - ix0, 1, NEKO_STROKE_ARG);
+    }
+    if (bx1 > bx0) {
+        cpu_blend_argb_rect(buf, pitch, bpp, bx0, wy + wh - 1, bx1 - bx0, 1, NEKO_STROKE_ARG);
     }
     if (iy1 > iy0) {
         cpu_blend_argb_rect(buf, pitch, bpp, wx, iy0, 1, iy1 - iy0, NEKO_STROKE_ARG);
         cpu_blend_argb_rect(buf, pitch, bpp, wx + ww - 1, iy0, 1, iy1 - iy0, NEKO_STROKE_ARG);
     }
     int hx0 = wx + r, hx1 = wx + ww - r;
-    int hy0 = wy + r, hy1 = wy + wh - r;
+    int hbx0 = round_bottom ? (wx + r) : (wx + 1);
+    int hbx1 = round_bottom ? (wx + ww - r) : (wx + ww - 1);
+    int hy0 = wy + r, hy1 = round_bottom ? (wy + wh - r) : (wy + wh - 1);
     if (hx1 > hx0) {
         cpu_blend_argb_rect(buf, pitch, bpp, hx0, wy + 1, hx1 - hx0, 1, NEKO_HILITE_ARG);
-        cpu_blend_argb_rect(buf, pitch, bpp, hx0, wy + wh - 2, hx1 - hx0, 1, NEKO_HILITE_ARG);
+    }
+    if (hbx1 > hbx0) {
+        cpu_blend_argb_rect(buf, pitch, bpp, hbx0, wy + wh - 2, hbx1 - hbx0, 1, NEKO_HILITE_ARG);
     }
     if (hy1 > hy0) {
         cpu_blend_argb_rect(buf, pitch, bpp, wx + 1, hy0, 1, hy1 - hy0, NEKO_HILITE_ARG);

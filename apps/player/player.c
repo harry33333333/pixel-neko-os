@@ -2,6 +2,7 @@
 #include <pxe/sys.h>
 #include <pxe/gui.h>
 #include <pxe/gfx.h>
+#include <pxe/file_dialog.h>
 #include <pxe/fs.h>
 #include <pxe/audio.h>
 #include <pxe/mem.h>
@@ -243,10 +244,23 @@ static int ensure_backbuffer(player_t* pl, const pxe_win_surface_t* surf) {
 
     pxe_win_surface_t bg_surf = *surf;
     bg_surf.pixels = pl->bg_cache;
-    for (int y = 0; y < bg_surf.height; y++) {
-        uint8_t* row = pl->bg_cache + (size_t)y * (size_t)bg_surf.pitch;
-        for (int x = 0; x < bg_surf.width; x++) {
-            row[x] = (uint8_t)(((x + y) & 1) ? PXE_COL_LIGHT_GRAY : PXE_COL_DARK_GRAY);
+    if (pxe_ui_is_modern(&bg_surf)) {
+        pxe_fill_rect(&bg_surf, 0, 0, bg_surf.width, bg_surf.height, pxe_ui_window_bg(&bg_surf));
+    } else if (bg_surf.format == PXE_CANVAS_RGB32) {
+        uint32_t c_hi = pxe_palette_to_rgb32(PXE_COL_LIGHT_GRAY);
+        uint32_t c_lo = pxe_palette_to_rgb32(PXE_COL_DARK_GRAY);
+        for (int y = 0; y < bg_surf.height; y++) {
+            uint32_t* row = (uint32_t*)(pl->bg_cache + (size_t)y * (size_t)bg_surf.pitch);
+            for (int x = 0; x < bg_surf.width; x++) {
+                row[x] = ((x + y) & 1) ? c_hi : c_lo;
+            }
+        }
+    } else {
+        for (int y = 0; y < bg_surf.height; y++) {
+            uint8_t* row = pl->bg_cache + (size_t)y * (size_t)bg_surf.pitch;
+            for (int x = 0; x < bg_surf.width; x++) {
+                row[x] = (uint8_t)(((x + y) & 1) ? PXE_COL_LIGHT_GRAY : PXE_COL_DARK_GRAY);
+            }
         }
     }
     return 0;
@@ -388,7 +402,7 @@ static void render_player_body(const pxe_win_surface_t* surf, const player_t* pl
     }
 
     /* 4. Volume & Device info (y=134..168) */
-    pxe_fill_rect(surf, 10, 134, 38, 16, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 10, 134, 38, 16, pxe_ui_window_bg(surf));
     pxe_draw_text(surf, 10, 134, PL_TR(pl, "音量", "VOL:"), PXE_COL_BLACK);
     pxe_draw_bevel_box(surf, 50, 137, 100, 10, 1, PXE_COL_BLACK);
     int vfill = ((pl->st.muted ? 0 : pl->st.volume) * 96 + 50) / 100;
@@ -396,10 +410,10 @@ static void render_player_body(const pxe_win_surface_t* surf, const player_t* pl
     char vtxt[16];
     snprintf(vtxt, sizeof(vtxt), "%d%%%s", pl->st.volume,
              pl->st.muted ? PL_TR(pl, " [静音]", " [MUTE]") : "");
-    pxe_fill_rect(surf, 156, 135, 92, 14, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 156, 135, 92, 14, pxe_ui_window_bg(surf));
     pxe_draw_text_small(surf, 158, 139, vtxt, PXE_COL_BLACK);
 
-    pxe_fill_rect(surf, 10, 154, surf->width - 20, 18, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 10, 154, surf->width - 20, 18, pxe_ui_window_bg(surf));
     char dev_str[80], dev_clip[80];
     if (pl->st.has_hardware) {
         snprintf(dev_str, sizeof(dev_str), "%s: %s",
@@ -469,23 +483,27 @@ static void render_player_body(const pxe_win_surface_t* surf, const player_t* pl
 
 static void present_player_frame(player_t* pl, int win_id, const pxe_win_surface_t* surf,
                                  int full_redraw) {
+    size_t bpp = (surf->format == PXE_CANVAS_RGB32) ? 4u : 1u;
     if (ensure_backbuffer(pl, surf) != 0) {
-        /* Fallback direct draw if OOM */
-        for (int y = 0; y < surf->height; y++) {
-            uint8_t* row = (uint8_t*)surf->pixels + (size_t)y * (size_t)surf->pitch;
-            for (int x = 0; x < surf->width; x++) {
-                row[x] = (uint8_t)(((x + y) & 1) ? PXE_COL_LIGHT_GRAY : PXE_COL_DARK_GRAY);
-            }
-        }
+        pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
         render_player_lcd_seek(surf, pl);
         render_player_body(surf, pl);
         pxe_win_present(win_id);
         return;
     }
 
+    /* Refresh cached background when theme changes dynamically */
+    {
+        pxe_win_surface_t bg_surf = *surf;
+        bg_surf.pixels = pl->bg_cache;
+        if (pxe_ui_is_modern(&bg_surf)) {
+            pxe_fill_rect(&bg_surf, 0, 0, bg_surf.width, bg_surf.height, pxe_ui_window_bg(&bg_surf));
+        }
+    }
+
     pxe_win_surface_t off = *surf;
     off.pixels = pl->back_pixels;
-    size_t row_bytes = (size_t)surf->width;
+    size_t row_bytes = (size_t)surf->width * bpp;
     if (full_redraw || pl->open_modal) {
         size_t total = (size_t)surf->height * (size_t)surf->pitch;
         memcpy(pl->back_pixels, pl->bg_cache, total);
@@ -510,13 +528,39 @@ static void present_player_frame(player_t* pl, int win_id, const pxe_win_surface
             int rw = surf->width - 16;
             if (rw > 0) {
                 for (int y = y0; y < y0 + rh; y++) {
-                    memcpy((uint8_t*)surf->pixels + (size_t)y * (size_t)surf->pitch + x0,
-                           pl->back_pixels + (size_t)y * (size_t)surf->pitch + x0,
-                           (size_t)rw);
+                    memcpy((uint8_t*)surf->pixels + (size_t)y * (size_t)surf->pitch + (size_t)x0 * bpp,
+                           pl->back_pixels + (size_t)y * (size_t)surf->pitch + (size_t)x0 * bpp,
+                           (size_t)rw * bpp);
                 }
                 pxe_win_present_rect(win_id, x0, y0, rw, rh);
             }
         }
+    }
+}
+
+static void player_open_dialog(player_t* pl) {
+    pxe_file_dialog_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = PXE_FDLG_OPEN;
+    opts.title = PL_TR(pl, "打开音频文件", "Open Audio File");
+    opts.filter_label = PL_TR(pl, "音频 (*.wav;*.mp3;*.flac)", "Audio (*.wav;*.mp3;*.flac)");
+    opts.filter_exts = "wav;mp3;flac";
+    char init_buf[256];
+    if (pl->current_path[0]) {
+        opts.initial_path = pl->current_path;
+    } else {
+        pxe_basic_sysinfo_t info;
+        char drv = 'C';
+        if (pxe_sys_get_basic_info(&info) == 0) {
+            if (info.system_drive) drv = info.system_drive;
+            else if (info.cdrom_drive) drv = info.cdrom_drive;
+        }
+        snprintf(init_buf, sizeof(init_buf), "%c:\\system\\sounds", drv);
+        opts.initial_path = init_buf;
+    }
+    char chosen[256];
+    if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+        play_track(pl, chosen);
     }
 }
 
@@ -537,7 +581,7 @@ int main(int argc, char** argv) {
     desc.h = 292;
     desc.min_w = 342;
     desc.min_h = 212;
-    desc.format = PXE_CANVAS_PAL8;
+    desc.format = PXE_CANVAS_RGB32;
     desc.flags = PXE_WIN_RESIZABLE;
     strcpy(desc.title, PL_TR(pl, "媒体播放器", "NekoPlayer"));
 
@@ -561,8 +605,16 @@ int main(int argc, char** argv) {
         refresh_playlist_around(pl, NULL);
     }
 
-    snprintf(pl->open_input, sizeof(pl->open_input), "C:\\");
-    pl->open_len = 3;
+    {
+        pxe_basic_sysinfo_t info;
+        char drv = 'C';
+        if (pxe_sys_get_basic_info(&info) == 0) {
+            if (info.system_drive) drv = info.system_drive;
+            else if (info.cdrom_drive) drv = info.cdrom_drive;
+        }
+        snprintf(pl->open_input, sizeof(pl->open_input), "%c:\\", drv);
+        pl->open_len = 3;
+    }
 
     int dirty = 1;
     int lcd_dirty = 0;
@@ -685,7 +737,7 @@ int main(int argc, char** argv) {
                         } else if (bi == 4 && pl->st.has_hardware) {
                             play_delta_track(pl, 1);
                         } else if (bi == 5) {
-                            pl->open_modal = 1;
+                            player_open_dialog(pl);
                         } else if (bi == 6 && pl->st.has_hardware) {
                             pxe_audio_toggle_mute();
                         }

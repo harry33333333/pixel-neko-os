@@ -2393,6 +2393,33 @@ static void test_handle_hygiene(void) {
     CHECK(ops->frame_present(1) == 1);
 }
 
+static void test_gb_win7_zero_hwversion_allow_2d(void) {
+    /* Modern VMware Workstation (Win7+ guest hardware): SVGA_CAP_GBOBJECTS
+     * and SVGA_CAP_3D are set, legacy 2D BAR1 still accepts 1024x768, and
+     * legacy FIFO 3D_HWVERSION slots read 0. Driver must enter STDU + GBObjects
+     * and pass the 5-stage SVGA3D self-test. */
+    stub_cfg_t cfg = {
+        .device = 0x0405,
+        .caps = SVGA_CAP_3D | SVGA_CAP_GMR2 | SVGA_CAP_SCREEN_OBJECT_2 |
+                SVGA_CAP_GBOBJECTS | SVGA_CAP_DX | SVGA_CAP_RECT_FILL,
+        .hwversion = 0U,
+        .hwversion_revised = 0U,
+        .allow_2d = 1,
+    };
+    stub_reset(&cfg);
+    CHECK(stub_probe() == 1);
+    CHECK(g_stdu_active == 1);
+    CHECK(g_s3d_mode == SVGA3D_BACKEND_GBOBJECTS);
+    CHECK(g_s3d_hwversion == SVGA3D_HWVERSION_WS8_B1);
+    CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA 3D (GBObjects)");
+    const pdv_dwm_ops_t* ops = stub_dwm_ops();
+    CHECK(ops != NULL);
+    if (ops) {
+        CHECK((ops->get_caps() & PDV_GFX_CAP_DWM_BLUR) != 0U);
+        CHECK(ops->has_faulted() == 0);
+    }
+}
+
 int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
@@ -2403,6 +2430,7 @@ int main(void) {
     test_legacy_runtime_fence_timeout();
     test_gb_backend();
     test_gb_fusion();
+    test_gb_win7_zero_hwversion_allow_2d();
     test_gb_runtime_fault_restores_fb_scanout();
     test_mode_change_reinitialises_3d();
     test_dx9_shader_bytecode();

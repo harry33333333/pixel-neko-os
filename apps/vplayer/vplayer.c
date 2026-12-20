@@ -2,6 +2,7 @@
 #include <pxe/sys.h>
 #include <pxe/gui.h>
 #include <pxe/gfx.h>
+#include <pxe/file_dialog.h>
 #include <pxe/fs.h>
 #include <pxe/audio.h>
 #include <pxe/mem.h>
@@ -1103,7 +1104,8 @@ static void vp_draw_frame_and_ui(vplayer_t* vp, const vp_yuv_frame_t* frame) {
         /* Controls auto-hide during fullscreen playback. */
     } else {
     int bar_y = area_h;
-    pxe_fill_rect(s, 0, bar_y, area_w, VP_CTRL_BAR_H, 0xD4D0C8);
+    pxe_fill_rect(s, 0, bar_y, area_w, VP_CTRL_BAR_H,
+                  pxe_ui_is_modern(s) ? pxe_ui_panel_bg(s) : 0xD4D0C8u);
     pxe_draw_hline(s, 0, bar_y, area_w, 0xFFFFFF);
 
     /* Seek slider */
@@ -1208,6 +1210,21 @@ static void vp_setup_menu(vplayer_t* vp) {
     pxe_win_set_menu(vp->win_id, &mb);
 }
 
+static void vp_open_dialog(vplayer_t* vp) {
+    pxe_file_dialog_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = PXE_FDLG_OPEN;
+    opts.title = VP_TR(vp, "打开视频文件", "Open Video File");
+    opts.filter_label = VP_TR(vp, "视频 (*.mp4;*.mov;*.h264)", "Video (*.mp4;*.mov;*.h264)");
+    opts.filter_exts = "mp4;mov;h264;264";
+    if (vp->file_path[0]) opts.initial_path = vp->file_path;
+    char chosen[256];
+    if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+        vp_open_file(vp, chosen);
+    }
+    vp->ui_dirty = 1;
+}
+
 static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
     switch (ev->type) {
         case PXE_EV_CLOSE:
@@ -1248,10 +1265,7 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
         case PXE_EV_MENU:
             if (ev->arg0 == 0) {
                 if (ev->arg1 == 0) {
-                    vp->open_modal = 1;
-                    vp->open_input[0] = '\0';
-                    vp->open_len = 0;
-                    vp->ui_dirty = 1;
+                    vp_open_dialog(vp);
                 } else if (ev->arg1 == 1) {
                     vp_stop_pipeline(vp);
                     vp_media_index_free(&vp->index);
@@ -1333,10 +1347,7 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
             if (ev->key == ' ') {
                 vp_toggle_pause(vp);
             } else if (ev->key == 'o' || ev->key == 'O') {
-                vp->open_modal = 1;
-                vp->open_input[0] = '\0';
-                vp->open_len = 0;
-                vp->ui_dirty = 1;
+                vp_open_dialog(vp);
             } else if (ev->key == 'm' || ev->key == 'M') {
                 pxe_audio_toggle_mute();
                 vp->muted = !vp->muted;
@@ -1411,10 +1422,7 @@ static void vp_handle_event(vplayer_t* vp, const pxe_event_t* ev) {
                 vp_stop_pipeline(vp);
                 vp->ui_dirty = 1;
             } else if (pxe_point_in_rect(x, y, 130, by, 56, 22)) {
-                vp->open_modal = 1;
-                vp->open_input[0] = '\0';
-                vp->open_len = 0;
-                vp->ui_dirty = 1;
+                vp_open_dialog(vp);
             } else if (pxe_point_in_rect(x, y, 192, by, 56, 22)) {
                 pxe_audio_toggle_mute();
                 vp->muted = !vp->muted;

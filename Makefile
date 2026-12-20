@@ -6,7 +6,7 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 450
+PIXEL_NEKO_BUILD_NUMBER ?= 451
 PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
@@ -199,8 +199,8 @@ PXE_SDK_DEPS = sdk/pxe_app.mk \
                sdk/crt/pxe_pie.ld \
                sdk/libpxe/runtime_r3.c sdk/libpxe/runtime_r0.c \
                sdk/libpxe/thread.c sdk/libpxe/pthread.c sdk/libpxe/bsdsock.c \
-               sdk/libpxe/gfx.c sdk/libpxe/gfx_ttf.c sdk/libpxe/str.c \
-               sdk/libpxe/theme.c sdk/include/pxe/theme.h \
+               sdk/libpxe/gfx.c sdk/libpxe/gfx_ttf.c sdk/libpxe/file_dialog.c sdk/libpxe/str.c \
+               sdk/libpxe/theme.c sdk/include/pxe/theme.h sdk/include/pxe/file_dialog.h \
                include/font_ttf_engine.h include/font_gamma_lut.h \
                third_party/freetype/neko/ftsystem_neko.c \
                third_party/freetype/neko/ft_setjmp_x64.asm \

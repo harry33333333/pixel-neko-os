@@ -11,6 +11,8 @@
 
 #define WM_THEME_BTN_SIZE          14
 #define WM_THEME_CORNER_RADIUS     5
+#define WM_THEME_CORNER_RADIUS_CRYSTAL 8
+#define WM_THEME_CLIENT_CORNER_R   6
 #define WM_THEME_SHADOW_BASIC      6
 #define WM_THEME_SHADOW_CRYSTAL   12
 #define WM_THEME_SHADOW_MAX       12
@@ -49,6 +51,15 @@ const uint32_t* wm_theme_button_bitmap(int kind, int state, int active);
 extern uint8_t wm_corner_alpha[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
 extern uint8_t wm_corner_outline[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
 extern uint8_t wm_corner_highlight[WM_THEME_CORNER_RADIUS][WM_THEME_CORNER_RADIUS];
+
+/* 8x8 anti-aliased corner masks for Neko Crystal windows + 6x6 client inner corners. */
+extern uint8_t wm_corner8_alpha[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+extern uint8_t wm_corner8_outline[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+extern uint8_t wm_corner8_highlight[WM_THEME_CORNER_RADIUS_CRYSTAL][WM_THEME_CORNER_RADIUS_CRYSTAL];
+extern uint8_t wm_client_corner6_alpha[WM_THEME_CLIENT_CORNER_R][WM_THEME_CLIENT_CORNER_R];
+
+void wm_corner_mask_lookup(int radius, int cx, int cy,
+                           uint8_t* alpha, uint8_t* outline, uint8_t* highlight);
 
 /* 9-slice outer shadow alpha LUTs (Basic 6px, Crystal 12px). */
 extern uint8_t wm_shadow_corner_basic[WM_THEME_SHADOW_BASIC][WM_THEME_SHADOW_BASIC];

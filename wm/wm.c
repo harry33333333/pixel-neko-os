@@ -560,18 +560,18 @@ static uint32_t wm_ttf_flags(uint32_t flags) {
 static int wm_menu_text_width(const char* text) {
     if (!text) return 0;
     if (!g_theme.glass) return font_text_width(text);
-    int w = font_measure_text_ttf(text, wm_menu_font_px(), wm_ttf_flags(FONT_FLAG_GLOW));
+    int w = font_measure_text_ttf(text, wm_menu_font_px(), wm_ttf_flags(0u));
     if (w <= 0) w = font_text_width(text);
     return w;
 }
 
 /* Text in menubar/popup context: Classic keeps the exact font_draw_text path;
- * Neko draws 13px ClearType dark text (#1E1E28) with white glow. */
+ * Neko draws crisp 13px ClearType dark text (#1E1E28) without harsh glow boxes. */
 static void wm_text_pal(unsigned char* v, int x, int y, const char* text, int pal) {
     if (g_theme.glass) {
         uint32_t rgb = (pal == 8) ? 0x008A8A94u : 0x001E1E28u;
         font_draw_text_ttf(v, x, y, text, rgb, wm_menu_font_px(),
-                           wm_ttf_flags(FONT_FLAG_GLOW));
+                           wm_ttf_flags(0u));
     } else {
         font_draw_text(v, x, y, text, (unsigned char)pal);
     }
@@ -740,10 +740,51 @@ static void draw_ime_indicator(unsigned char* v) {
     int ime_x = 0, ime_w = 0;
     notification_ime_span(&ime_x, &ime_w);
     bool zh = ime_is_enabled();
+    if (g_theme.glass) {
+        int pill_h = 16;
+        int pill_y = (g_theme.menubar_h - pill_h) / 2;
+        if (pill_y < 2) pill_y = 2;
+        int pill_x = ime_x + 2;
+        int pill_w = ime_w - 4;
+        if (pill_w < 24) { pill_x = ime_x; pill_w = ime_w; }
+        /* Modern rounded pill: blue accent when Chinese IME active, subtle frosted pill for EN */
+        uint32_t fill_argb = zh ? 0xD83474D8u : 0x70FFFFFFu;
+        uint32_t border_argb = zh ? 0x802054A8u : 0x38000000u;
+        for (int py = 0; py < pill_h; py++) {
+            int sy = pill_y + py;
+            if (sy < 0 || sy >= screen_h) continue;
+            for (int px = 0; px < pill_w; px++) {
+                int sx = pill_x + px;
+                if (sx < 0 || sx >= screen_w) continue;
+                /* 3px rounded corner trim */
+                int rx = (px < 3) ? px : ((pill_w - 1 - px < 3) ? (pill_w - 1 - px) : 3);
+                int ry = (py < 3) ? py : ((pill_h - 1 - py < 3) ? (pill_h - 1 - py) : 3);
+                if (rx + ry < 2) continue;
+                int is_edge = (px == 0 || px == pill_w - 1 || py == 0 || py == pill_h - 1 || (rx + ry == 2));
+                cpu_blend_argb_pixel(v, screen_pitch, screen_bpp, sx, sy,
+                                     is_edge ? border_argb : fill_argb);
+            }
+        }
+        const char* tag = zh ? "中" : "EN";
+        int fpx = 12;
+        uint32_t flags = wm_ttf_flags(zh ? FONT_FLAG_BOLD : 0u);
+        int tw = font_measure_text_ttf(tag, fpx, flags);
+        int tx = pill_x + (pill_w - tw) / 2;
+        int ty = pill_y + (pill_h - fpx) / 2 - 1;
+        if (ty < pill_y) ty = pill_y;
+        uint32_t fg_rgb = zh ? 0x00FFFFFFu : 0x001E1E28u;
+        font_draw_text_ttf(v, tx, ty, tag, fg_rgb, fpx, flags);
+        if (!ime_has_full_lexicon()) {
+            cpu_blend_argb_rect(v, screen_pitch, screen_bpp,
+                                pill_x + pill_w - 5, pill_y + 2, 3, 3, 0xFFE89020u);
+        }
+        return;
+    }
+
     unsigned char bg = zh ? 1 : 7;
     unsigned char fg = zh ? 15 : 0;
-    int ime_y0 = g_theme.glass ? wm_tray_y0() : 2;
-    int ime_y1 = g_theme.glass ? (ime_y0 + 15) : (g_theme.menubar_h - 3);
+    int ime_y0 = 2;
+    int ime_y1 = g_theme.menubar_h - 3;
     for (int yy = ime_y0; yy <= ime_y1; yy++) {
         for (int xx = ime_x; xx < ime_x + ime_w; xx++) PUT_PIXEL(v, xx, yy, bg);
     }
@@ -1571,7 +1612,11 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
 
     if (span > 0) {
         if (dw->format == PXE_CANVAS_RGB32) {
-            if (screen_bpp == 32) {
+            int round_bot = (!fs && g_theme.glass &&
+                             g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL &&
+                             cw >= WM_THEME_CLIENT_CORNER_R * 2 &&
+                             ch >= WM_THEME_CLIENT_CORNER_R);
+            if (screen_bpp == 32 && !round_bot) {
                 size_t copy_bytes = (size_t)span * 4U;
                 for (int ry = ry0; ry < ry1; ry++) {
                     if (((ry - ry0) & 31) == 31) scheduler_compositor_pointer_checkpoint();
@@ -1590,8 +1635,31 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
                     if (sy < 0 || sy >= screen_h) continue;
                     const uint32_t* src = (const uint32_t*)(front_base +
                                                             (size_t)ry * (size_t)dw->pitch);
-                    for (int rx = rx_clip0; rx < rx_clip1; rx++) {
-                        put_rgb32_pixel(v, cx0 + rx, sy, src[rx]);
+                    int in_bot = (round_bot && ry >= ch - WM_THEME_CLIENT_CORNER_R);
+                    if (!in_bot && screen_bpp == 32) {
+                        uint8_t* dst = v + (size_t)sy * (size_t)screen_pitch +
+                                       (size_t)(cx0 + rx_clip0) * 4U;
+                        memcpy(dst, src + rx_clip0, (size_t)span * 4U);
+                    } else {
+                        int cy_c = ch - 1 - ry;
+                        for (int rx = rx_clip0; rx < rx_clip1; rx++) {
+                            uint32_t rgb = src[rx] & 0x00FFFFFFu;
+                            if (in_bot) {
+                                int cx_c = -1;
+                                if (rx < WM_THEME_CLIENT_CORNER_R) cx_c = rx;
+                                else if (rx >= cw - WM_THEME_CLIENT_CORNER_R) cx_c = cw - 1 - rx;
+                                if (cx_c >= 0) {
+                                    uint8_t ca = wm_client_corner6_alpha[cy_c][cx_c];
+                                    if (ca == 0u) continue;
+                                    if (ca < 255u) {
+                                        cpu_blend_weighted_pixel(v, screen_pitch, screen_bpp,
+                                                                 cx0 + rx, sy, rgb, (int)ca);
+                                        continue;
+                                    }
+                                }
+                            }
+                            put_rgb32_pixel(v, cx0 + rx, sy, rgb);
+                        }
                     }
                 }
             }
@@ -1643,7 +1711,7 @@ static void blit_dyn_client_rect(unsigned char* v, const wm_dyn_win_t* dw,
         }
     }
 
-    if (is_rs) {
+    if (is_rs && !(g_theme.glass && g_theme.corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL)) {
         int c = 10;
         int grip_rx0 = dw->client_w + 1 - c;
         int grip_ry0 = dw->client_h + 1 - c;

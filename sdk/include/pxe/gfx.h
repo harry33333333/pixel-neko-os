@@ -71,6 +71,18 @@ void pxe_draw_scrollbar_ex(const pxe_win_surface_t* surf, int x, int y, int w, i
 uint32_t pxe_ui_theme_active(void);
 void     pxe_ui_theme_invalidate(void);
 
+/* Theme-synchronized surface colors and modern controls (Neko Basic / Crystal). */
+int      pxe_ui_is_modern(const pxe_win_surface_t* surf);
+int      pxe_ui_is_crystal(const pxe_win_surface_t* surf);
+uint32_t pxe_ui_window_bg(const pxe_win_surface_t* surf);
+uint32_t pxe_ui_panel_bg(const pxe_win_surface_t* surf);
+uint32_t pxe_ui_border_col(const pxe_win_surface_t* surf);
+uint32_t pxe_ui_accent_col(const pxe_win_surface_t* surf);
+void     pxe_draw_tab(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                      const char* label, int active);
+void     pxe_draw_choice_btn(const pxe_win_surface_t* surf, int x, int y, int w, int h,
+                             const char* label, int active, int small);
+
 static inline int pxe_point_in_rect(int px, int py, int rx, int ry, int rw, int rh) {
     return px >= rx && px < rx + rw && py >= ry && py < ry + rh;
 }

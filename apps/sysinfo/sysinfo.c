@@ -2,6 +2,7 @@
 #include <pxe/sys.h>
 #include <pxe/gui.h>
 #include <pxe/gfx.h>
+#include <pxe/file_dialog.h>
 #include <pxe/fs.h>
 #include <pxe/mem.h>
 #include <pxe/str.h>
@@ -477,7 +478,7 @@ static void render_table(const pxe_win_surface_t* surf, const sysinfo_app_t* s) 
     get_list_geom(surf, s->tab, &lx, &ly, &lw, &lh, &vis);
 
     /* Column Header */
-    pxe_fill_rect(surf, lx, ly - 18, lw + SB_W, 18, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, lx, ly - 18, lw + SB_W, 18, pxe_ui_panel_bg(surf));
     pxe_draw_rect(surf, lx, ly - 18, lw + SB_W, 18, PXE_COL_DARK_GRAY);
     if (s->tab == TAB_PCI) {
         pxe_draw_text_small(surf, lx + 6, ly - 13,
@@ -581,31 +582,41 @@ static void render_table(const pxe_win_surface_t* surf, const sysinfo_app_t* s) 
 }
 
 static void render_sysinfo(const pxe_win_surface_t* surf, const sysinfo_app_t* s) {
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
+    if (pxe_ui_is_modern(surf)) {
+        pxe_fill_rect(surf, 0, 0, surf->width, 30, pxe_ui_panel_bg(surf));
+        pxe_draw_hline(surf, 0, 30, surf->width, pxe_ui_border_col(surf));
+    }
 
     /* Tab strip + Refresh button */
     for (int t = 0; t < TAB_COUNT; t++) {
         int active = (s->tab == t);
-        int ty = active ? 6 : 8;
-        int th = active ? 25 : 22;
-        uint8_t bg = active ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY;
-        pxe_fill_rect(surf, k_tab_x[t], ty, k_tab_w[t], th, bg);
-        pxe_draw_hline(surf, k_tab_x[t], ty, k_tab_w[t], PXE_COL_WHITE);
-        pxe_draw_vline(surf, k_tab_x[t], ty, th, PXE_COL_WHITE);
-        pxe_draw_vline(surf, k_tab_x[t] + k_tab_w[t] - 1, ty, th, PXE_COL_DARK_GRAY);
-        if (!active) {
-            pxe_draw_hline(surf, k_tab_x[t], ty + th - 1, k_tab_w[t], PXE_COL_DARK_GRAY);
-        }
         const char* tlbl = s->zh ? k_tab_names_zh[t] : k_tab_names[t];
-        int tw = pxe_text_width_small(tlbl);
-        pxe_draw_text_small(surf, k_tab_x[t] + (k_tab_w[t] - tw) / 2, ty + 5,
-                            tlbl, active ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
+        if (pxe_ui_is_modern(surf)) {
+            pxe_draw_tab(surf, k_tab_x[t], 6, k_tab_w[t], 24, tlbl, active);
+        } else {
+            int ty = active ? 6 : 8;
+            int th = active ? 25 : 22;
+            uint8_t bg = active ? PXE_COL_WHITE : PXE_COL_LIGHT_GRAY;
+            pxe_fill_rect(surf, k_tab_x[t], ty, k_tab_w[t], th, bg);
+            pxe_draw_hline(surf, k_tab_x[t], ty, k_tab_w[t], PXE_COL_WHITE);
+            pxe_draw_vline(surf, k_tab_x[t], ty, th, PXE_COL_WHITE);
+            pxe_draw_vline(surf, k_tab_x[t] + k_tab_w[t] - 1, ty, th, PXE_COL_DARK_GRAY);
+            if (!active) {
+                pxe_draw_hline(surf, k_tab_x[t], ty + th - 1, k_tab_w[t], PXE_COL_DARK_GRAY);
+            }
+            int tw = pxe_text_width_small(tlbl);
+            pxe_draw_text_small(surf, k_tab_x[t] + (k_tab_w[t] - tw) / 2, ty + 5,
+                                tlbl, active ? PXE_COL_DARK_BLUE : PXE_COL_BLACK);
+        }
     }
     pxe_draw_button(surf, surf->width - 74, 6, 66, 22, s->zh ? "刷新" : "Refresh", 0, 1);
 
     /* Main frame */
     int fx = 6, fy = 30, fw = surf->width - 12, fh = surf->height - 56;
-    pxe_draw_bevel_box(surf, fx, fy, fw, fh, 0, PXE_COL_LIGHT_GRAY);
+    if (!pxe_ui_is_modern(surf)) {
+        pxe_draw_bevel_box(surf, fx, fy, fw, fh, 0, PXE_COL_LIGHT_GRAY);
+    }
     if (s->tab == TAB_OVERVIEW) {
         render_overview(surf, s);
     } else {
@@ -614,7 +625,10 @@ static void render_sysinfo(const pxe_win_surface_t* surf, const sysinfo_app_t* s
 
     /* Status line */
     int sy = surf->height - 22;
-    pxe_draw_hline(surf, 0, sy, surf->width, PXE_COL_DARK_GRAY);
+    if (pxe_ui_is_modern(surf)) {
+        pxe_fill_rect(surf, 0, sy, surf->width, 22, pxe_ui_panel_bg(surf));
+    }
+    pxe_draw_hline(surf, 0, sy, surf->width, pxe_ui_border_col(surf));
     char status[112];
     status[0] = '\0';
     uint8_t scol = PXE_COL_BLACK;
@@ -852,7 +866,20 @@ int main(int argc, char** argv) {
                             break;
                         }
                         if (pxe_point_in_rect(mx, my, 152, by, 104, 22)) {
-                            s->load_modal = 1;
+                            pxe_file_dialog_opts_t opts;
+                            memset(&opts, 0, sizeof(opts));
+                            opts.mode = PXE_FDLG_OPEN;
+                            opts.title = s->zh ? "加载 .pdv 驱动" : "Load .pdv Driver";
+                            opts.filter_label = s->zh ? "驱动文件 (*.pdv)" : "Drivers (*.pdv)";
+                            opts.filter_exts = "pdv";
+                            opts.initial_path = s->load_path;
+                            char chosen[256];
+                            if (pxe_file_dialog_run(&opts, chosen, sizeof(chosen)) == 1 && chosen[0]) {
+                                strncpy(s->load_path, chosen, sizeof(s->load_path) - 1);
+                                s->load_path[sizeof(s->load_path) - 1] = '\0';
+                                s->load_len = (int)strlen(s->load_path);
+                                submit_load_pdv(s);
+                            }
                             dirty = 1;
                             break;
                         }

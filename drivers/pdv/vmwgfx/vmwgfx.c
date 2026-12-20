@@ -95,7 +95,9 @@ static const pdv_kernel_api_t* g_kapi;
 #define SVGA_FIFO_CAPABILITIES  4
 #define SVGA_FIFO_FLAGS         5
 #define SVGA_FIFO_FENCE         6
+#define SVGA_FIFO_GUEST_3D_HWVERSION 288
 #define SVGA_FIFO_BUSY          290
+#define SVGA_GUEST_3D_HWVERSION_WS8_B1 0x00020001U
 
 #define SVGA_FIFO_CAP_FENCE           (1U << 0)
 #define SVGA_FIFO_CAP_GMR2            (1U << 8)
@@ -382,6 +384,11 @@ static int svga_init_fifo(void) {
     svga_fifo_write(SVGA_FIFO_NEXT_CMD, g_fifo_min);
     svga_fifo_write(SVGA_FIFO_STOP, g_fifo_min);
     svga_fifo_write(SVGA_FIFO_FLAGS, 0);
+    if ((g_capabilities & SVGA_CAP_3D) &&
+        g_fifo_min >= (SVGA_FIFO_GUEST_3D_HWVERSION + 1U) * 4U) {
+        svga_fifo_write(SVGA_FIFO_GUEST_3D_HWVERSION,
+                        SVGA_GUEST_3D_HWVERSION_WS8_B1);
+    }
     if (g_fifo_min >= (SVGA_FIFO_BUSY + 1U) * 4U) {
         svga_fifo_write(SVGA_FIFO_BUSY, 0U);
     }
@@ -1411,6 +1418,17 @@ static int vmware_svga_set_mode_core(int width, int height, int bpp) {
     unsigned int pitch = 0;
     unsigned int framebuffer = 0;
     unsigned int fb_offset = 0;
+
+    /*
+     * On VMware Workstation / Fusion with SVGA_CAP_GBOBJECTS + SVGA_CAP_3D,
+     * prefer STDU + OTables at 16/32bpp so Guest-Backed 3D (SVGA3D GBObjects)
+     * can activate even when the requested resolution also fits in legacy BAR1.
+     * If STDU bring-up fails for any reason, fall back cleanly to 2D BAR1 mode.
+     */
+    if (bpp >= 16 && svga_has_stdu() &&
+        svga_set_mode_stdu(width, height, bpp, try_hw, try_cnt)) {
+        return 1;
+    }
 
     /*
      * Try 2D BAR1 register mode whenever the framebuffer fits within BAR1

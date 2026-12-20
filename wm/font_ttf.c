@@ -251,7 +251,7 @@ const void* font_ttf_get_shm_ptr(void) {
 /* Soft white Vista Aero title glow halo behind text bounding box (32bpp/24bpp) */
 static void draw_glow_halo_fb(unsigned char* vga, int x, int y, int w, int h) {
     if (!vga || w <= 0 || h <= 0 || screen_bpp < 24) return;
-    int pad = 6;
+    int pad = 4;
     int x0 = x - pad;
     int y0 = y - pad;
     int x1 = x + w + pad;
@@ -269,10 +269,11 @@ static void draw_glow_halo_fb(unsigned char* vga, int x, int y, int w, int h) {
             int dx = 0;
             if (px < x) dx = x - px;
             else if (px >= x + w) dx = px - (x + w - 1);
-            int dist = dx + dy;
-            if (dist >= pad * 2) continue;
-            uint32_t alpha = (uint32_t)((pad * 2 - dist) * 160 / (pad * 2));
-            if (alpha > 180u) alpha = 180u;
+            int dist2 = dx * dx + dy * dy;
+            int max2 = pad * pad;
+            if (dist2 >= max2) continue;
+            uint32_t alpha = (uint32_t)((max2 - dist2) * 88 / max2);
+            if (alpha > 88u) alpha = 88u;
             if (screen_bpp == 32) {
                 uint32_t* p = (uint32_t*)(vga + (size_t)py * (size_t)screen_pitch + (size_t)px * 4u);
                 *p = ttf_blend_gray_rgb32(*p, 0x00FFFFFFu, (uint8_t)alpha);

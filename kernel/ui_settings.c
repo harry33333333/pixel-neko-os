@@ -107,6 +107,33 @@ static char g_system_drive = 0;
 char settings_get_system_drive(void) {
     return g_system_drive;
 }
+
+char settings_get_active_drive(void) {
+    if (g_boot_mode == SETTINGS_BOOT_LOCAL && g_system_drive) {
+        return g_system_drive;
+    }
+    char cd = vfs_get_boot_cdrom_letter();
+    if (cd) {
+        vfs_drive_t* drv = vfs_get_drive(cd);
+        if (drv && drv->present && drv->mounted) {
+            return cd;
+        }
+    }
+    if (g_system_drive) return g_system_drive;
+    for (char d = 'C'; d <= 'Z'; d++) {
+        vfs_drive_t* drv = vfs_get_drive(d);
+        if (!drv || !drv->present || !drv->mounted || !drv->is_supported) continue;
+        char probe[40];
+        probe[0] = d;
+        probe[1] = ':';
+        strcpy(probe + 2, "\\system\\fonts\\fonts.ini");
+        vfs_dirent_t ent;
+        if (vfs_find_file(probe, &ent) == VFS_OK && !ent.is_dir) {
+            return d;
+        }
+    }
+    return 0;
+}
 static char g_config_path[2][40];
 static int g_active_slot = -1;
 static uint32_t g_sequence = 0;
@@ -880,12 +907,17 @@ bool settings_load(void) {
         pxe_theme_desc_t desc;
         char path[256];
         path[0] = '\0';
-        char drive = (char)wm_theme_find_system_drive();
+        char drive = settings_get_active_drive();
         if (!drive) drive = 'C';
+        /* In Live mode, stay strictly on the Live CD partition — never import
+         * stale PIXEL.pse files from unrelated local hard disks.  Only a
+         * write-protected local install reads an existing local PIXEL.pse. */
         pse_config_t rec;
         uint16_t srcver = 0;
         char recdrive = 0;
-        int found = settings_find_readonly_theme_config(&rec, &srcver, &recdrive);
+        int found = (g_boot_mode == SETTINGS_BOOT_LOCAL)
+                        ? settings_find_readonly_theme_config(&rec, &srcver, &recdrive)
+                        : 0;
         if (found) {
             char sysdrv = recdrive ? recdrive : drive;
             if (srcver <= PSE_VERSION_V2) {

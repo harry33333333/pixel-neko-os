@@ -45,6 +45,7 @@
 /* SVGA_FIFO_CAP_3D_HWVERSION_REVISED shares its bit with SVGA_FIFO_CAP_GMR2. */
 #define SVGA3D_FIFO_CAP_HWVERSION_REVISED SVGA_FIFO_CAP_GMR2
 #define SVGA3D_HWVERSION_WS65_B1          0x00020000U
+#define SVGA3D_HWVERSION_WS8_B1           0x00020001U
 
 /* FIFO command ids (3D command set). */
 #define SVGA3D_CMD_SURFACE_DEFINE         1040U
@@ -2098,15 +2099,26 @@ static void svga3d_before_mode_change(void) {
 }
 
 static uint32_t svga3d_read_hwversion(void) {
-    uint32_t ver = 0U;
-    if (g_fifo && (svga_fifo_read(SVGA_FIFO_CAPABILITIES) & SVGA3D_FIFO_CAP_HWVERSION_REVISED)) {
-        ver = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION_REVISED);
-        if (ver == 0xFFFFFFFFU) ver = 0U;
+    uint32_t fifo_caps = g_fifo ? svga_fifo_read(SVGA_FIFO_CAPABILITIES) : 0U;
+    uint32_t rev = 0U;
+    uint32_t leg = 0U;
+    if (g_fifo) {
+        if (fifo_caps & SVGA3D_FIFO_CAP_HWVERSION_REVISED) {
+            rev = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION_REVISED);
+            if (rev == 0xFFFFFFFFU) rev = 0U;
+        }
+        leg = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION);
+        if (leg == 0xFFFFFFFFU) leg = 0U;
     }
-    if (ver == 0U) {
-        ver = svga_fifo_read(SVGA3D_FIFO_3D_HWVERSION);
-        if (ver == 0xFFFFFFFFU) ver = 0U;
+    uint32_t ver = (rev != 0U) ? rev : leg;
+    if (ver == 0U && (g_capabilities & SVGA_CAP_GBOBJECTS) != 0U) {
+        /* Modern VMware Workstation / Fusion with SVGA_CAP_GBOBJECTS (Win7+
+         * virtual hardware) leaves legacy FIFO 3D_HWVERSION cleared to 0;
+         * GBObjects itself guarantees >= SVGA3D_HWVERSION_WS8_B1. */
+        ver = SVGA3D_HWVERSION_WS8_B1;
     }
+    klog_info("[SVGA3D] probe hwver=0x%x (rev=0x%x leg=0x%x fifo_caps=0x%x caps=0x%x stdu=%d)",
+              ver, rev, leg, fifo_caps, g_capabilities, g_stdu_active);
     return ver;
 }
 

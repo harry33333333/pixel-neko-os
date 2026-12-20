@@ -236,8 +236,8 @@ static void tab_rects(int zh, int x[4], int w[4]) {
 }
 
 void cpanel_draw_tab_bar(const pxe_win_surface_t* surf, int zh, int active_tab) {
-    pxe_fill_rect(surf, 0, 0, surf->width, CPANEL_TAB_BAR_H, PXE_COL_LIGHT_GRAY);
-    pxe_draw_hline(surf, 0, CPANEL_TAB_BAR_H - 1, surf->width, PXE_COL_DARK_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, CPANEL_TAB_BAR_H, pxe_ui_panel_bg(surf));
+    pxe_draw_hline(surf, 0, CPANEL_TAB_BAR_H - 1, surf->width, pxe_ui_border_col(surf));
 
     int tx[4], tw[4];
     tab_rects(zh, tx, tw);
@@ -248,18 +248,8 @@ void cpanel_draw_tab_bar(const pxe_win_surface_t* surf, int zh, int active_tab) 
     labels[3] = zh ? "个性化" : "Personalize";
 
     for (int i = 0; i < CPANEL_TAB_COUNT; i++) {
-        if (i == active_tab) {
-            pxe_fill_rect(surf, tx[i], 3, tw[i], CPANEL_TAB_BAR_H - 3, PXE_COL_WHITE);
-            pxe_draw_hline(surf, tx[i], 3, tw[i], PXE_COL_BLACK);
-            pxe_draw_vline(surf, tx[i], 3, CPANEL_TAB_BAR_H - 3, PXE_COL_BLACK);
-            pxe_draw_vline(surf, tx[i] + tw[i] - 1, 3,
-                           CPANEL_TAB_BAR_H - 3, PXE_COL_BLACK);
-            pxe_draw_text(surf, tx[i] + 12, 6, labels[i], PXE_COL_DARK_BLUE);
-        } else {
-            pxe_draw_bevel_box(surf, tx[i], 5, tw[i], CPANEL_TAB_BAR_H - 6, 0,
-                               PXE_COL_LIGHT_GRAY);
-            pxe_draw_text(surf, tx[i] + 12, 7, labels[i], PXE_COL_BLACK);
-        }
+        pxe_draw_tab(surf, tx[i], 3, tw[i], CPANEL_TAB_BAR_H - 4,
+                     labels[i], i == active_tab);
     }
 }
 
@@ -279,17 +269,7 @@ int cpanel_tab_hit(int x, int y, int width, int zh) {
 void cpanel_draw_toggle(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                         const char* label, int active) {
     if (w < 4 || h < 4) return;
-    if (active) {
-        pxe_draw_bevel_box(surf, x, y, w, h, 0, PXE_COL_BLUE);
-        int tw = pxe_text_width_small(label);
-        pxe_draw_text_small(surf, x + (w - tw) / 2, cpanel_text_y(y, h, label, 1),
-                            label, PXE_COL_WHITE);
-    } else {
-        pxe_draw_bevel_box(surf, x, y, w, h, 0, PXE_COL_LIGHT_GRAY);
-        int tw = pxe_text_width_small(label);
-        pxe_draw_text_small(surf, x + (w - tw) / 2, cpanel_text_y(y, h, label, 1),
-                            label, PXE_COL_BLACK);
-    }
+    pxe_draw_choice_btn(surf, x, y, w, h, label, active, 1);
 }
 
 void cpanel_draw_field(const pxe_win_surface_t* surf, int x, int y, int w, int h,
@@ -528,7 +508,7 @@ static void app_render(cpanel_app_t* app) {
     }
     if (!app_ensure_fb(app, w, content_h)) return;
 
-    pxe_fill_rect(&app->fbs, 0, 0, w, content_h, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(&app->fbs, 0, 0, w, content_h, pxe_ui_window_bg(&app->fbs));
 
     size_t bpp = (app->fbs.format == PXE_CANVAS_RGB32) ? 4u : 1u;
     if (app->active_tab == CPANEL_TAB_GENERAL) {

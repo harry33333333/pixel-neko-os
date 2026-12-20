@@ -139,6 +139,8 @@ int  wm_theme_session_apply(uint32_t owner_pid, const pxe_theme_desc_t* desc,
 void wm_theme_session_on_process_exit(uint32_t pid);
 void wm_theme_session_get_current(pxe_theme_desc_t* out_desc, char* out_path,
                                   uint32_t out_path_cap);
+void wm_theme_sync_external_wallpaper(const char* path, uint8_t active,
+                                      uint8_t mode);
 
 /* Font AA preference (PXE_FONT_AA_*) and serialization helper for migration. */
 void wm_theme_set_font_aa(uint8_t font_aa);

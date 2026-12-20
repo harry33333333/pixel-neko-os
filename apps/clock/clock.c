@@ -8,7 +8,7 @@ static void render_clock(const pxe_win_surface_t* surf,
                          const pxe_rtc_time_t* rtc,
                          int show_date) {
     char buf[32];
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
     pxe_draw_bevel_box(surf, 8, 8, surf->width - 16, surf->height - 16, 1, PXE_COL_WHITE);
 
     snprintf(buf, sizeof(buf), "%02u:%02u:%02u",

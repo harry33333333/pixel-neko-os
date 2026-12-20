@@ -504,7 +504,7 @@ void cpanel_wifi_render(cpanel_wifi_t* w, const pxe_win_surface_t* surf) {
     wifi_clamp_scroll_row(w, &L);
     w->visible_rows = L.rows;
 
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     /* Top controls: Wi-Fi toggle + Scan button */
     pxe_draw_text_small(surf, 10, cpanel_text_y(WIFI_TOP_Y, 20, "Wi-Fi", 1),

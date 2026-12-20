@@ -165,7 +165,7 @@ static void render_about_page(const pxe_win_surface_t* surf,
                               const pxe_basic_sysinfo_t* info,
                               const about_state_t* st) {
     int zh = (info->ui_lang != PXE_LANG_EN);
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     draw_emblem(surf);
 
@@ -215,7 +215,7 @@ static void render_credits_page(const pxe_win_surface_t* surf,
     int total = zh ? (int)(sizeof(k_credits_zh) / sizeof(k_credits_zh[0]))
                    : (int)(sizeof(k_credits_en) / sizeof(k_credits_en[0]));
 
-    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, PXE_COL_LIGHT_GRAY);
+    pxe_fill_rect(surf, 0, 0, surf->width, surf->height, pxe_ui_window_bg(surf));
 
     pxe_draw_text(surf, 10, 8,
                   zh ? "致谢与鸣谢" : "Credits & Acknowledgements",
