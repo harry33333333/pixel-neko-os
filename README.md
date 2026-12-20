@@ -123,7 +123,16 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A410d.iso
 
 ---
 
-## 📜 许可证
+## 📜 许可证与作者
 
-- **内核与用户态核心**：[MIT License](LICENSE)
+- **作者**：Virtual_Desktop
+- **许可证**：[MIT License](LICENSE)（Copyright (c) 2026 Virtual_Desktop）
+- **鸣谢与贡献者**：详情参阅 [CREDITS.md](docs/CREDITS.md)（也可在系统内通过「关于本机 → 鸣谢…」查看）
 - **第三方开源组件、词库与驱动清单**：详情参阅 [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)（置于 `docs/` 并使用 `NOTICES` 命名，避免 GitHub 将其误判为第二个项目许可证）
+
+---
+
+## Contributors
+
+- Virtual_Desktop — 作者（内核、桌面环境、SDK 与 PXE 工具链）
+- [TairitsuTeK](https://github.com/TairitsuTeK) — 内置游戏及早期网络栈部分初始代码
