@@ -1,14 +1,16 @@
-# Pixel Neko OS 显卡与声卡 `*.pdv` 硬件驱动开发指南（PDV v1.0 / `v26A270a`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A452d`）
 
-在当前 `main` 主干（基准版本 **`v26A270a`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A452d`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
 2. **声卡 `*.pdv` 规范**：`PDV_CLASS_AUDIO` / `pdv_audio_driver_t` 接口契约、`64 KB` 双半区 DMA 环形缓冲、PCI IRQ 中断续传（`pci_register_irq` + `audio_handle_dma_half_irq`）、暂停/恢复时序同步与无卡顿轮询约束。
+3. **GPU DWM 合成后端（v26A450a+）**：`pdv_display_driver_t.get_dwm_ops` 返回的 `pdv_dwm_ops_t`（表面管理、四边形绘制、实时 Crystal 玻璃/模糊、帧呈现）——Neko Crystal Tier 2 GPU 合成器的驱动侧契约，详见 §2.4；
+4. **网络（`PDV_CLASS_NETWORK`，v26A452a+）**：`pdv_netif_t` / `pdv_wifi_dev_t` 注册契约，详见 §5.5。
 
 ---
 
-## 一、 核心架构与规范（`v26A270a`）
+## 一、 核心架构与规范（`v26A452d`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -31,6 +33,8 @@
   - **时序与定时器**：`sleep_ms`、`delay_ms`、`timer_get_ticks`、`boot_screen_tick`
   - **帧缓冲与子系统注册**：`fb_get_surface`、`fb_set_surface`、`fb_get_desktop_mode`、`fb_get_lfb`、`fb_flush`、`display_get_mode_count`、`display_get_mode`、`display_get_mode_timing`、`display_has_edid`、`display_get_mode_source`、`register_display_driver`、`register_audio_driver`、`audio_set_probe_status`、`audio_handle_dma_half_irq`、`block_register`、`block_unregister`、`block_set_capacity`、`register_driver_descriptor`
   - 注：`fb_apply_ati_cap` 仅作历史 ABI 兼容保留（内核现为空实现），显卡显存容量与分辨率裁决已完全交由显卡驱动本身负责。
+  - **追加的能力接口**（均在 `pdv_kernel_api_t` 表尾，只增不重排）：`display_get_mode_timing_ex`、`monotonic_ns`；网络 `register_netif`、`unregister_netif`、`net_receive`、`wifi_register_device`、`wifi_unregister_device`、`wifi_receive`（见 §5.5）。
+  - DDK 版本常量仍为 `PDV_DDK_VERSION_1_0 (0x0100)`；判断新成员是否存在请以**同一仓库当前 `ddk.h`**为准（成员只在尾部追加）。
 
 ### 1.3 显示模式、色深、显存与回退强制规范
 
@@ -72,9 +76,14 @@ typedef struct {
     uint16_t height;
     uint8_t  bpp_mask;   /* PDV_BPP_MASK_* 的按位或，限定该分辨率允许的色深 */
     uint8_t  preferred;  /* 1 表示当前硬件/引导原生或首选模式 */
-    uint16_t reserved;
+    uint16_t refresh_hz; /* 0 = legacy default 60 Hz */
 } pdv_display_mode_t;
 ```
+
+高刷新率模式还需要完整时序：`pdv_display_timing_t { h_display, h_total, h_sync_start, h_sync_end,
+v_display, v_total, v_sync_start, v_sync_end, pixel_clock_khz, refresh_hz, h_sync_positive,
+v_sync_positive, flags, reserved[3] }`。引导固件的模式目录可通过 `kapi->display_get_mode_count()`
+/ `display_get_mode()` / `display_get_mode_timing()` / `display_get_mode_timing_ex()` 查询（详见 `ddk.h`）。
 
 ### 2.2 `pdv_display_driver_t` 回调表
 
@@ -106,8 +115,22 @@ typedef struct {
     int            (*get_mode)(int index, pdv_display_mode_t* out_mode); /* 成功返回 1，越界返回 0 */
     int            (*get_max_width)(void);
     int            (*get_max_height)(void);
+    /* —— 以下为尾部追加的可选扩展（NULL = 不支持）—— */
+    int            (*can_set_mode_ex)(int w, int h, int bpp, int refresh_hz);
+    int            (*set_mode_ex)(int w, int h, int bpp, int refresh_hz,
+                                  const pdv_display_timing_t* timing);
+    int            (*get_current_refresh_hz)(void);
+    void           (*wait_vblank)(void);              /* 等待下一场消隐 */
+    int            (*enable_vblank_irq)(void (*cb)(void));
+    int            (*flip_scanout)(uint64_t fb_offset_bytes); /* 显存偏移页翻转 */
+    const pdv_dwm_ops_t* (*get_dwm_ops)(void);         /* GPU DWM 合成模块，见 §2.4 */
 } pdv_display_driver_t;
 ```
+
+`pdv_display_mode_t.refresh_hz`（0 = 默认 60Hz）、`_ex` 模式设置、`get_current_refresh_hz`、
+`wait_vblank`/`enable_vblank_irq`/`flip_scanout` 以及 `get_dwm_ops` 都是**尾部追加**字段：
+旧驱动把它们留 0 即可，内核会按能力自动回退（不支持高刷/翻转时使用普通 `set_mode` + LFB；
+`get_dwm_ops == NULL` 时不参与 Neko Crystal GPU 合成）。
 
 ### 2.3 内核侧协调流程（`gfx_accel.c`）
 
@@ -116,6 +139,84 @@ typedef struct {
 3. 当驱动提供 `get_mode_count()` 与 `get_mode()` 时，内核采集驱动上报的模式表，过滤掉 `< 640x480` 或无合法 `8/16/24/32` 掩码的项，同时叠加系统物理内存预算检查（`ui_can_allocate_resolution(w, h, bpp)`）。
 4. 应用层（如控制面板 `cpanel.pxe`、系统信息 `sysinfo.pxe`）通过系统调用 `NEKO_SYSCALL_GET_DISP_CAPS` / `pxe_display_get_caps()` 获取**与当前驱动实时一致**的分辨率列表、每模式允许的 `bpp_mask`、VRAM 容量、最大分辨率上限与驱动激活状态。
 5. 在 `8-bit`（256 色）模式下，内核已统一 `6x6x6 + 16` 色系统调色板映射；若显卡具备硬件 CLUT/DAC（如 VMware `SVGA_PALETTE_BASE`），驱动需在 `set_mode(..., 8)` 时写入调色板；若仅工作在引导帧缓冲上（如 `boot_framebuffer` 软件转译路径），内核负责将系统 8-bit 索引缓冲精确 blit 至目标像素格式。
+
+---
+
+### 2.4 GPU DWM 合成后端（`pdv_dwm_ops_t`，v26A450a / Neko Crystal Tier 2）
+
+现代显卡驱动可以在 `pdv_display_driver_t.get_dwm_ops` 返回一张 `pdv_dwm_ops_t` 函数表，
+把窗口合成从 CPU 交给 GPU（Neko Crystal 的实时模糊玻璃由这条路径完成）。
+**不支持 GPU 合成的驱动只需让 `get_dwm_ops == NULL`**，内核会自动使用 CPU 合成器
+（Neko Basic / Classic），不影响显示器驱动本身。
+
+```c
+typedef uint32_t pdv_gpu_surf_t;      /* 0 = invalid handle */
+typedef struct {
+    uint32_t       (*get_caps)(void);
+    pdv_gpu_surf_t (*surf_create)(int w, int h, uint32_t format);
+    void           (*surf_destroy)(pdv_gpu_surf_t surf);
+    int            (*surf_upload_rect)(pdv_gpu_surf_t surf, int dx, int dy,
+                                       const void* src_pixels, int src_pitch,
+                                       int w, int h);
+    int            (*frame_begin)(void);
+    void           (*draw_quad_solid)(int x, int y, int w, int h, uint32_t argb);
+    void           (*draw_quad_tex)(pdv_gpu_surf_t src, int sx, int sy, int sw, int sh,
+                                    int dx, int dy, int dw, int dh,
+                                    uint32_t tint_argb, uint32_t flags);
+    void           (*draw_crystal_glass)(int x, int y, int w, int h,
+                                         int corner_radius, uint32_t tint_argb,
+                                         uint8_t blur_radius, uint8_t highlight_alpha);
+    int            (*frame_present)(int wait_vblank);
+    int            (*has_faulted)(void);
+} pdv_dwm_ops_t;
+
+#define PDV_GFX_CAP_DWM_COMPOSITE  (1u << 0)
+#define PDV_GFX_CAP_DWM_BLUR       (1u << 1)  /* Neko Crystal 必须同时具备 COMPOSITE|BLUR */
+#define PDV_GFX_CAP_DWM_PAGEFLIP   (1u << 2)
+#define PDV_DWM_FMT_XRGB8888       0u
+#define PDV_DWM_FMT_ARGB8888       1u
+#define PDV_DWM_FLAG_ALPHA_BLEND   (1u << 0)
+#define PDV_DWM_FLAG_BILINEAR      (1u << 1)
+```
+
+**契约要点**
+
+1. **能力自检**：`get_caps()` 只有在驱动完成硬件初始化、GPU 管线自检**全部通过**之后才返回
+   `PDV_GFX_CAP_DWM_COMPOSITE|BLUR|PAGEFLIP`；自检失败必须返回 0 并调用 `has_faulted()` 置位
+   粘滞故障（粘滞故障后内核会热退到 Neko Basic，不再尝试 Tier 2）。不要只因为“硬件支持”
+   就上报 BLUR。Neko Crystal 要求界面为 32bpp 且 caps 同时含 `COMPOSITE` 与 `BLUR`。
+2. **表面**：`surf_create(w, h, format)` / `surf_destroy()`，`format` 只有 `XRGB8888`、`ARGB8888`
+   两种（32-bit，内存布局 0xAARRGGBB 小端）。按 WM 的约定，**模式尺寸的第一次 `surf_create`
+   应返回驱动内部的 Back RT / 主扫描表面句柄**（NV43 和 SVGA3D 都如此）；之后的小表面为
+   离屏渲染目标 / 纹理。窗口、模糊 A/B、atlas、UI 覆盖层、光标等都由 WM 通过这些句柄管理；
+   句柄容量（SVGA3D 为 64 个）含所有窗口表面。
+3. **上传**：`surf_upload_rect(surf, dx, dy, pixels, src_pitch_bytes, w, h)` 从 CPU 内存
+   上传 32bpp 像素到表面子矩形；`src_pitch` 单位是字节。成功后调用 `frame_begin()` 再绘制。
+4. **坐标系**：`draw_quad_solid(x, y, w, h, argb)` 与 `draw_quad_tex(...)` 的 `dx,dy,dw,dh`
+   都是**屏幕像素坐标**（左上原点，右/下开区间）。源 `sx,sy,sw,sh` 是纹理像素矩形。
+   **SVGA3D/D3D9 使用整数像素中心**；NV43 的 GPU 管线也必须与之对齐（本项目在
+   v26A452a 修正了 SVGA3D 的半像素偏移、v26A452b 修正了 NV43 的 scissor 裁剪）。
+   `tint_argb` 与源像素逐通道相乘；`flags & PDV_DWM_FLAG_ALPHA_BLEND` 时启用
+   SRC_ALPHA/INV_SRC_ALPHA 混合，`BILINEAR` 允许双线性采样（否则最近邻）。
+5. **`draw_crystal_glass(x,y,w,h,corner_radius,tint_argb,blur_radius,highlight_alpha)`**：
+   实时 4-pass 玻璃：对当前 RT 的该矩形区域做**半分辨率模糊**、按 `corner_radius`
+   做圆角遮罩（0 = 直角，边缘像素用 64×64 atlas），与 `tint_argb` 混合，并加
+   `highlight_alpha` 的顶部高光。必须把矩形裁剪到当前 RT；半透明面板与顶栏都依赖它。
+   没有此能力时不要声明 `PDV_GFX_CAP_DWM_BLUR`。
+6. **帧循环**：`frame_begin()` 开始一帧（绑定本轮渲染目标、清状态）；
+   全部 draw 完成后 `frame_present(wait_vblank)` 提交并呈现到扫描输出（**该调用返回后
+   屏幕必须显示本帧的 Back RT**；SVGA3D 用 STDU/GB screen target，NV43 用 Back RT 扫描外
+   加 flip）。`has_faulted()` 是粘滞位：任何超时/FIFO/PGRAPH 错误都应置位并立即停止合成
+   （内核收到后会 `wm_gpu_compositor_is_ready()==0` 并热降级，销毁所有 surface 并回 CPU 合成）。
+7. **光标**：Tier 2 的软件光标（12×17 ARGB 表面）由 WM 自己在最后一层 `draw_quad_tex`，
+   DWM 后端**不需要**实现硬件光标（显示驱动自身的 `has_hw_cursor/set_cursor` 仍然照旧有效）。
+8. **资源生命周期**：`wm_gpu_compositor_service()`/热降级会调用 `surf_destroy` 释放全部句柄，
+   重新启用时会重新 `surf_create`；驱动必须能在任意时刻销毁并重建（mode change 也会重置）。
+9. **线程**：DWM 回调只在 Ring 0 的 WM 上下文里同步调用，驱动内部不要阻塞等待长超时
+   （一帧内自旋的等待应当有界，失败设置 `has_faulted()` 而不是死循环）。
+
+参考实现：[`drivers/pdv/vmwgfx/svga3d.inc`](../drivers/pdv/vmwgfx/svga3d.inc)（SVGA3D，GBObjects +
+STDU）与 [`drivers/pdv/nvg7x/nv43_3d.inc`](../drivers/pdv/nvg7x/nv43_3d.inc)（NV40_3D FP30/PS2.0）。
 
 ---
 

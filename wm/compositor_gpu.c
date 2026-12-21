@@ -96,6 +96,8 @@ typedef struct {
     int prev_notice_x, prev_notice_y, prev_notice_w, prev_notice_h;
     int prev_vol_valid;
     int prev_vol_x, prev_vol_y, prev_vol_w, prev_vol_h;
+    int prev_dragbox_valid;
+    int prev_dragbox_x, prev_dragbox_y, prev_dragbox_w, prev_dragbox_h;
     /* Software cursor rendered by the GPU pipeline (the SVGA3D scanout is no
      * longer the CPU backbuffer once Crystal is active). */
     pdv_gpu_surf_t cursor_surf;
@@ -330,6 +332,7 @@ static void gpu_destroy_fixed(void) {
     g_gpu.prev_popup_count = 0;
     g_gpu.prev_notice_valid = 0;
     g_gpu.prev_vol_valid = 0;
+    g_gpu.prev_dragbox_valid = 0;
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
         g_gpu.prev_title[i].valid = 0;
         g_gpu.prev_shadow[i].valid = 0;
@@ -838,6 +841,20 @@ static void gpu_clear_prev_overlays(void) {
                             g_gpu.prev_vol_w, g_gpu.prev_vol_h);
         g_gpu.prev_vol_valid = 0;
     }
+    if (g_gpu.prev_dragbox_valid) {
+        int dx = g_gpu.prev_dragbox_x, dy = g_gpu.prev_dragbox_y;
+        int dw = g_gpu.prev_dragbox_w, dh = g_gpu.prev_dragbox_h;
+        if (dw > 0 && dh > 0) {
+            (void)gpu_zero_rect(g_gpu.ui_surf, dx, dy, dw, 1);
+            if (dh > 1) (void)gpu_zero_rect(g_gpu.ui_surf, dx, dy + dh - 1, dw, 1);
+            if (dh > 2) {
+                (void)gpu_zero_rect(g_gpu.ui_surf, dx, dy + 1, 1, dh - 2);
+                if (dw > 1)
+                    (void)gpu_zero_rect(g_gpu.ui_surf, dx + dw - 1, dy + 1, 1, dh - 2);
+            }
+        }
+        g_gpu.prev_dragbox_valid = 0;
+    }
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
         g_gpu.prev_title[i].valid = 0;
         if (g_gpu.prev_shadow[i].valid) {
@@ -1165,6 +1182,60 @@ static int gpu_build_volume_overlay(const wm_gpu_scene_t* sc) {
     return 1;
 }
 
+/* "Outline only" window drag / resize rubber band.  The CPU path XOR-inverts
+ * every other perimeter pixel of the backbuffer; with Tier 2 that buffer is
+ * not scanned out, so the outline moved into the ui_surf overlay: an opaque
+ * black/white marching-ants pattern (same (x+y)&1 cadence, always visible on
+ * both bright and dark wallpapers).  Built per full frame because the wm
+ * requests a full GPU frame whenever the box changes. */
+static int gpu_build_dragbox_overlay(const wm_gpu_scene_t* sc) {
+    if (!sc->dragbox_on) return 1;
+    int bx = sc->dragbox_x, by = sc->dragbox_y;
+    int bw = sc->dragbox_w, bh = sc->dragbox_h;
+    if (bw <= 0 || bh <= 0) return 1;
+    if (bx < 0 || by < 0 || bx + bw > g_gpu.surf_w || by + bh > g_gpu.surf_h)
+        return 1;
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !g_gpu.strip) return 0;
+    if ((size_t)bw * 4u > g_gpu.strip_cap) return 0;
+    uint32_t* strip = (uint32_t*)g_gpu.strip;
+    for (int i = 0; i < bw; i++) {
+        strip[i] = (((bx + i + by) & 1) == 0) ? 0xFF000000u : 0xFFFFFFFFu;
+    }
+    if (!ops->surf_upload_rect(g_gpu.ui_surf, bx, by, strip, bw * 4, bw, 1))
+        return 0;
+    if (bh > 1) {
+        int y2 = by + bh - 1;
+        for (int i = 0; i < bw; i++) {
+            strip[i] = (((bx + i + y2) & 1) == 0) ? 0xFF000000u : 0xFFFFFFFFu;
+        }
+        if (!ops->surf_upload_rect(g_gpu.ui_surf, bx, y2, strip, bw * 4, bw, 1))
+            return 0;
+    }
+    if (bh > 2) {
+        int n = bh - 2;
+        for (int i = 0; i < n; i++) {
+            strip[i] = (((bx + by + 1 + i) & 1) == 0) ? 0xFF000000u : 0xFFFFFFFFu;
+        }
+        if (!ops->surf_upload_rect(g_gpu.ui_surf, bx, by + 1, strip, 4, 1, n))
+            return 0;
+        if (bw > 1) {
+            int x2 = bx + bw - 1;
+            for (int i = 0; i < n; i++) {
+                strip[i] = (((x2 + by + 1 + i) & 1) == 0) ? 0xFF000000u : 0xFFFFFFFFu;
+            }
+            if (!ops->surf_upload_rect(g_gpu.ui_surf, x2, by + 1, strip, 4, 1, n))
+                return 0;
+        }
+    }
+    g_gpu.prev_dragbox_valid = 1;
+    g_gpu.prev_dragbox_x = bx;
+    g_gpu.prev_dragbox_y = by;
+    g_gpu.prev_dragbox_w = bw;
+    g_gpu.prev_dragbox_h = bh;
+    return 1;
+}
+
 static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
     const pdv_dwm_ops_t* ops = gpu_ops();
     if (!ops || !g_gpu.strip) return 0;
@@ -1398,6 +1469,7 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
         g_gpu.prev_popup_h[p] = pop->h;
     }
     g_gpu.prev_popup_count = sc->popup_count;
+    if (!gpu_build_dragbox_overlay(sc)) return 0;
     return 1;
 }
 

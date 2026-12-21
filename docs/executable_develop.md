@@ -1,6 +1,26 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE v1.0 / `v26A415b`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A452d`）
 
-在当前 **`v26A415b`** 中，Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，通过统一的 `sdk/` 工具链与头文件构建，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询及特权系统管理。
+本指南对应当前 **`v26A452d`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+
+> ⚠️ **先读：应用二进制兼容性（v26A452d）**
+>
+> **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
+> / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
+> 旧应用需要由开发者**用当前仓库的 `sdk/` 重新编译**后才能启动。
+>
+> 升级旧应用的步骤：
+>
+> 1. 用当前仓库的 `sdk/` 目录整体替换旧 SDK（**不要**只拷头文件，也不要混用旧
+>    `libpxe` / `crt0` 对象）；删除旧的 `build/` 与 `sdk/lib/obj_*` 中间产物后 `make clean && make`；
+> 2. 重新编译你的源码（容器由 `sdk/tools/mkpxe.py` 重新打包）——不要复用旧的 `.pxe`；
+> 3. 若你的代码直接调用 `NEKO_SYSCALL_*` 或使用硬编码的结构体偏移/尺寸，改为使用
+>    `<pxe/*.h>` 的 libpxe 包装函数，并对所有 ABI 结构体先 `memset(&x, 0, sizeof x)`；
+> 4. 参考下文 §3.6 的“v26A415b → v26A452d 新增能力速查”把旧应用真正更新到新能力。
+>
+> `PXE_ABI_VERSION_1_0 (0x0100)` 是 `*.pxe` 容器格式版本，**不等于**应用/内核的完整兼容
+> 承诺。结构体只允许在尾部追加字段（旧字段偏移保持不变），因此必须用 `sizeof()` 并
+> 零初始化结构体，切勿写死大小。以后每次内核版本更新，请用**同一版本仓库内的 sdk**
+> 重新构建应用。
 
 ---
 
@@ -9,7 +29,7 @@
 ### 1.1 文件格式与存储布局
 
 - **`*.pxe` 容器（`PXE\x01`）**：由 [sdk/tools/mkpxe.py](../sdk/tools/mkpxe.py) 将声明式清单（`*.pxi`）与位置无关 ELF64 可执行体（`PIE`）打包而成，结构定义见 [sdk/include/pxe/format.h](../sdk/include/pxe/format.h)：
-  - **128 字节 `pxe_header_t`**：魔数 `0x01455850u`（`"PXE\x01"`）、`abi_version = 0x0100u`、`arch = 0x8664u`（x86_64）、`exec_ring`（`3` 或 `0`）、`subsystem`、`flags`、`stack_size`、`heap_init_size`、`def_win_w/h`、`min_win_w/h`、全文件 IEEE 802.3 CRC32 校验、`app_name` 与 `app_version`。
+  - **128 字节 `pxe_header_t`**：魔数 `0x01455850u`（`"PXE\x01"`）、`abi_version = 0x0100u`、`arch = 0x8664u`（x86_64）、`exec_ring`（`3` 或 `0`）、`subsystem`、`flags`、`stack_size`、`heap_init_size`、`def_win_w/h`、`min_win_w/h`、全文件 IEEE 802.3 CRC32 校验、`app_name` 与 `app_version`，以及 **`heap_max_size`（0x78 处，追加字段）**：`sbrk` 堆上限；`0` 表示旧镜像默认值 **1 GiB**（`PXE_HEAP_MAX_DEFAULT`），最大 **4 GiB**（`PXE_HEAP_MAX_LIMIT`）。`.pxi` 可用 `heap_max_size` 设置。
   - **384 字节 `pxe_resource_t`**：内嵌 `16x16` 8-bit 索引色图标（`255` 为透明）、窗口标题 `title`、作者 `author`、文件扩展名关联 `ext_assoc`（如 `"txt,log,md"`）。
   - **4096 字节对齐的 ELF64 PIE 载荷**：单文件大小上限 **`256 MiB`**（`PXE_MAX_FILE_BYTES`，由 `mkpxe.py` 与内核同步校验）。内核通过 `vfs_stream_open` / `vfs_stream_seek` / `vfs_stream_read` 配合临时 `64 KiB`（16 页 PMM，加载完即释放）流式分段完成 CRC32 校验、`PT_LOAD` 分段装填与 `SHT_RELA` 批量重定位（按页分块拷贝），无需整文件 `kmalloc`；Ring 0 槽位仍保持 `16 MiB` 安全隔离上限。
 - **磁盘部署路径**：
@@ -31,6 +51,23 @@
 > 注意：`SHM` 共享窗口画布槽步长在 `v26A220a` 中已扩展为 **`NEKO_SHM_STRIDE = 0x04000000ULL`（64 MB）**，足以支持 `4K+` 超高分辨率真彩色可调大小窗口表面映射。
 
 > Ring 0 移植示例：[`apps/cpuz`](../apps/cpuz) 将 libcpuid 的 x86 识别内核裁剪后静态链接进 `*.pxe`。该端口只保留 Intel/AMD/Centaur 数据库与 CPUID 逻辑，通过 `compat/` 映射 PXE 的字符串和堆接口；不加载 MSR 驱动、不读取本地 CPUID 转储文件，并在没有线程亲和 ABI 时按当前执行核心识别缓存与拓扑。libcpuid 的 BSD-2-Clause 原文保存在 [`apps/cpuz/libcpuid/COPYING`](../apps/cpuz/libcpuid/COPYING)。诊断报告通过 `Save Report As...` 对话框选择完整目标路径（必须是带盘符的绝对 `*.TXT` 路径），并支持键盘输入和 `Ctrl+V` 粘贴。
+
+### 1.3 SDK 构建模式（`sdk/pxe_app.mk`，SDK v1.1）
+
+`sdk/pxe_app.mk` 支持两种运行时（默认 classic，未知旧项目无需任何改动）：
+
+| 变量 | 取值 | 说明 |
+| :--- | :--- | :--- |
+| `PXE_RING` | `3`（默认）/ `0` | Ring 3 用户态 / Ring 0 特权态 |
+| `PXE_RUNTIME` | `classic`（默认） | freestanding：`crt0_r3.asm` + `libpxe_r3.a`，与旧式 C 应用一致，可配 `PXE_RING=0` |
+| `PXE_RUNTIME` | `posix` | **仅 `PXE_RING=3`**：`crt0_r3_posix.asm` + picolibc + libc++/libc++abi + `libpxec.a`（pthread、BSD socket、stdio、mimalloc 等） |
+| `PXE_ALLOC` | `default` / `mimalloc` | 仅 `PXE_RUNTIME=posix` 可设 `mimalloc`（链接 `libmimalloc_pxe.a`，头文件 `<pxe/mimalloc.h>`） |
+| `PXE_CXX_STD` | 默认 `gnu++20` | posix C++ 应用 |
+| `PXE_RTTI` | `1`（默认）/ `0` | posix C++：`-frtti` / `-fno-rtti` |
+
+POSIX 模式的头文件只在该模式下加入：`sdk/posix/include`（`<pxe/posix_*.h>` 胶水）、`sdk/libc/include`（picolibc）、
+`sdk/libcxx/include`；classic 模式保留应用自己的 `compat/` 头文件。可参考完整示例
+[`sdk/examples/posix_smoke`](../sdk/examples/posix_smoke) 与 [`sdk/libc/README.md`](../sdk/libc/README.md)。
 
 ---
 
@@ -90,6 +127,8 @@ row15 = ................
   - `void pxe_exit(int status)`、`int pxe_getpid(void)`、`void pxe_yield(void)`、`void pxe_sleep_ms(uint32_t ms)`、`uint64_t pxe_get_ticks(void)`、`void pxe_debug_log(const char* msg)`
   - `int pxe_spawn(const char* path, int argc, const char* const* argv)`、`int pxe_waitpid(int pid, int* out_status)`
   - `int pxe_get_rtc_time(pxe_rtc_time_t* out)`、`int pxe_sys_get_basic_info(pxe_basic_sysinfo_t* out)`（含 `ui_lang` 字段，取值为 `PXE_LANG_ZH` = `1` 或 `PXE_LANG_EN` = `0`）
+  - `pxe_basic_sysinfo_t` 在 v26A450a 之后**尾部追加**了主题/背景字段：`desktop_color`（0x00RRGGBB 纯色桌面）、`ui_theme_pref`（偏好主题 0 Classic / 1 Neko Basic / 2 Neko Crystal）、`ui_theme_active`（当前生效主题）、`theme_pad[0]` 位掩码 **`PXE_THEME_PAD_DRAG_FULL_WIN`（0x01，拖动窗口时显示内容；否则仅显示边框）**、**`PXE_THEME_PAD_RESIZE_FULL_WIN`（0x02，缩放窗口时显示内容；否则仅显示边框）**。结构体以 `sizeof` 为准并请先零初始化。
+  - v26A452d 起还有 `pxe_sleep_us(uint64_t us)`、`pxe_get_time_ns()`、`pxe_getrandom()`、`pxe_sys_query_meminfo()`、`pxe_get_unix_time_ms()` 与时间时区 API（见 `<pxe/sys.h>`）。
   - **多语言控制（`v26A280a` 新增）**：`int pxe_is_zh(void)`（判断当前系统是否处于简体中文模式）、`int pxe_set_language(int lang)`（需 `SYS_SETTINGS` 或 Ring 0，写入 `SYSTEM.PSE` 并广播全桌面窗口重绘）
 - **显示能力探测与分辨率/色深控制（`v26A220a` 新增）**：
   - **`int pxe_display_get_caps(pxe_display_caps_t* out)`**：从当前激活的显卡驱动动态读取显示能力，核心字段如下：
@@ -99,10 +138,16 @@ row15 = ................
     - `current_w` / `current_h` / `current_bpp`：当前屏幕实际分辨率与色深
     - `vram_bytes`：显卡驱动精确探测到的显存字节数（如 ATI 2MB/4MB 或 VMware 实际分配显存）
     - `bpp_mask`：全局支持的色深掩码（`PXE_DISP_BPP_8` | `16` | `24` | `32`；无有效驱动回退时仅有 `8 | 16`）
-    - `mode_count` 与 `modes[0..PXE_DISP_MAX_MODES-1]`：每个条目 `pxe_display_mode_t` 包含 `{ width, height, bpp_mask, preferred }`
-    - `driver_name[48]`、`driver_status[48]`、`fallback_reason[64]`
-  - `int pxe_display_set_mode(int width, int height, int bpp)` / `int pxe_display_apply_mode(int width, int height, int bpp)`：动态设置（并可选持久化保存）分辨率与色深（需要 `.pxi` 携带 `SYS_SETTINGS` 标志或以 Ring 0 运行）。固定 LFB 模式仅登记待切换目标，应用应先请求用户确认，再调用 `pxe_display_set_mode()` 与 `pxe_system_reboot()`。
+    - `mode_count` 与 `modes[0..PXE_DISP_MAX_MODES-1]`：每个条目 `pxe_display_mode_t` 包含 `{ width, height, bpp_mask, preferred, refresh_hz }`（`refresh_hz=0` 表示旧式默认 60Hz）
+    - `current_refresh_hz`：当前刷新率；`driver_name[48]`、`driver_status[48]`（**没有**旧文档中的 `fallback_reason` 字段）
+  - `int pxe_display_set_mode(int width, int height, int bpp)` / `int pxe_display_apply_mode(int width, int height, int bpp)` 及 **`_ex(width, height, bpp, refresh_hz)`**：动态设置（并可选持久化保存）分辨率、色深与刷新率（需要 `.pxi` 携带 `SYS_SETTINGS` 标志或以 Ring 0 运行）。固定 LFB 模式仅登记待切换目标，应用应先请求用户确认，再调用 `pxe_display_set_mode()` 与 `pxe_system_reboot()`。
   - `int pxe_system_reboot(void)`：在用户明确确认后重启系统（需要 `SYS_SETTINGS` 权限）。
+  - `int pxe_system_shutdown(void)`：关机；`pxe_settings_save()`：把当前会话设置写入 `SYSTEM.PSE`；`pxe_mouse_set_speed(1..5)`、`pxe_clock_set_options(show_date, show_seconds)`、`pxe_set_language(lang)`。
+- **桌面、窗口外观与会话设置（`<pxe/sys.h>`，v26A451a+）**：
+  - `pxe_desktop_set_color(rgb)`（`pxe_desktop_set_pattern()` 仅保留为返回 0 的兼容桩；8×8 pattern 已移除）、`pxe_desktop_set_wallpaper(path, mode)`、`pxe_desktop_set_wallpaper_mode(mode)`、`pxe_desktop_clear_wallpaper()`、`pxe_desktop_restore_default_wallpaper()`。
+  - `pxe_set_drag_full_window(1/0)`：拖动窗口时显示完整内容（1）或仅显示虚线边框（0）。
+  - **`pxe_set_resize_full_window(1/0)`（v26A452d 新增，`PXE_CFG_SET_RESIZE_FULL_WIN = 22`）**：缩放窗口时显示完整内容（实时预览，1）或仅显示虚线边框（0）；默认值 1。两项设置由内核持久化到 `SYSTEM.PSE`，状态同时反映在 `pxe_basic_sysinfo_t.theme_pad[0]` 的 `PXE_THEME_PAD_*` 位。
+  - 系统设置类调用需要 `.pxi` 的 `SYS_SETTINGS` 标志或 Ring 0 权限；调用成功返回 0。
 
 ### 3.2 窗口合成与图形界面（`<pxe/gui.h>`, `<pxe/gfx.h>`）
 
@@ -114,12 +159,21 @@ row15 = ................
   - `int pxe_win_get_surface(int win_id, pxe_win_surface_t* out_surface)`（收到 `PXE_EV_RESIZE` 后**务必调用**以刷新 `width`/`height`/`stride`）
   - `int pxe_win_present(int win_id)` / `int pxe_win_present_rect(int win_id, int x, int y, int w, int h)`
   - `int pxe_win_poll_event(int win_id, pxe_event_t* out_ev)` / `int pxe_win_wait_event(int win_id, pxe_event_t* out_ev)`
-  - **键盘与中文输入法事件**：普通按键返回 `PXE_EV_KEY_DOWN` 并在 `ev.key` 中携带 ASCII 或 `PXE_KEY_*` 控制键；当内置拼音输入法上屏中文/标点时，窗口收到 `ev.type == PXE_EV_KEY_DOWN`、`ev.key == PXE_KEY_UTF8`（`0x1020`），上屏的 UTF-8 多字节文本位于 `ev.text[32]`。
+  - **键盘与中文输入法事件**：普通按键返回 `PXE_EV_KEY_DOWN` 并在 `ev.key` 中携带 ASCII 或 `PXE_KEY_*` 控制键；当内置拼音输入法上屏中文/标点时，窗口收到 `ev.type == PXE_EV_KEY_DOWN`、`ev.key == PXE_KEY_UTF8`（`0x1020`），上屏的 UTF-8 多字节文本位于 `ev.text[256]`（`pxe_event_t.text` 为 256 字节；`ev.modifiers` 为 `PXE_MOD_CTRL/SHIFT/ALT`）。
   - **鼠标滚轮事件**：`PXE_EV_MOUSE_WHEEL`（`10`）仅在鼠标位于窗口客户区时发送；`ev.x`/`ev.y` 为客户区坐标，`ev.arg0` 为有符号滚轮增量，正值向上、负值向下。复用既有字段以保持 `pxe_event_t` ABI 大小不变。
   - `int pxe_clipboard_get(char* buf, size_t max_len)` / `int pxe_clipboard_set(const char* text)`、`void pxe_notify_banner(const char* message)`、`void pxe_beep(void)`
 - **基础与控件绘图（同时兼容 `PXE_CANVAS_PAL8` 与 `PXE_CANVAS_RGB32`）**：
   - 像素与几何：`pxe_palette_to_rgb32`、`pxe_put_pixel`、`pxe_put_rgb32`、`pxe_fill_rect`、`pxe_draw_rect`、`pxe_draw_hline`、`pxe_draw_vline`
   - 字体与经典 UI 控件：`pxe_draw_char`、`pxe_draw_text`、`pxe_draw_text_small`、`pxe_text_width`、`pxe_text_width_small`、`pxe_draw_bevel_box`、`pxe_draw_button`、`pxe_draw_scrollbar`、`pxe_point_in_rect`
+
+- **窗口状态、全屏与多缓冲（v26A451b+）**：
+  - `int pxe_win_set_state(int win_id, int state)` / `int pxe_win_get_state(int win_id)`：状态 `PXE_WIN_STATE_NORMAL` (0) / `PXE_WIN_STATE_MAXIMIZED` (1) / `PXE_WIN_STATE_FULLSCREEN` (2)，`PXE_WIN_STATE_QUERY` (0xFF) 用于查询。状态变化会先产生 `PXE_EV_STATE_CHANGE` (11)（`ev.arg0` = 新状态，`ev.w/h` = 新客户区尺寸），随后 `PXE_EV_RESIZE` + `PXE_EV_REDRAW`。
+  - 窗口创建 flags（`pxe_win_desc_t.flags` / `*.pxi`）：`PXE_WIN_RESIZABLE`、`PXE_WIN_NO_CLOSE`、`PXE_WIN_CENTERED`、`PXE_WIN_TRIPLE_BUF`（三缓冲 SHM）、`PXE_WIN_NO_MAXIMIZE`、`PXE_WIN_ALLOW_FULLSCREEN`。
+  - `int pxe_win_swap_buffer(int win_id, pxe_win_surface_t* out_surface)`：三缓冲时轮换到下一块 SHM 画布并返回新表面；普通绘制仍用 `pxe_win_present()` / `pxe_win_present_rect()`。
+  - 画布格式还包括 **`PXE_CANVAS_RGB565`**（原生 16bpp RGB565）与 `PXE_CANVAS_PAL8`、`PXE_CANVAS_RGB32`；`desc.format = PXE_CANVAS_RGB32` 的窗口才会启用 ClearType TTF。
+  - 程序退出前 `pxe_win_destroy(win_id)`；`pxe_win_get_surface()` 在收到 `PXE_EV_RESIZE` / `PXE_EV_STATE_CHANGE` 后重新获取表面。
+- **ClearType TrueType（`<pxe/gfx.h>`，v26A420a）**：`int pxe_ttf_available(void)`、`void pxe_draw_text_ttf(const pxe_win_surface_t*, int x, int y, const char* text, uint32_t rgb32_fg, int size_px, uint32_t flags)`、`int pxe_text_width_ttf(const char* text, int size_px, uint32_t flags)`。`flags` 为 `PXE_FONT_FLAG_NONE / BOLD / MONO / CLEARTYPE / GLOW / GRAYSCALE / BGR`；不支持的显示器/无字体 SHM 时请回退到 `pxe_draw_text()`。
+- **现代主题感知控件（`<pxe/gfx.h>`，v26A450a）**：`uint32_t pxe_ui_theme_active(void)`（返回 `PXE_THEME_TIER_*`，约 100ms 缓存）、`void pxe_ui_theme_invalidate(void)`、`int pxe_ui_is_modern(const pxe_win_surface_t*)`、`int pxe_ui_is_crystal(...)`、`pxe_ui_window_bg / pxe_ui_panel_bg / pxe_ui_border_col / pxe_ui_accent_col`、`pxe_draw_tab(...)`、`pxe_draw_choice_btn(...)`、`pxe_draw_button_ex(...)` / `pxe_draw_scrollbar_ex(...)`（`PXE_BTN_STATE_NORMAL / HOVER / PRESSED`）。经典的 `pxe_draw_button` / `pxe_draw_bevel_box` / `pxe_draw_scrollbar` 在现代主题 + RGB32 下会自动画出 Neko Basic/Crystal 外观。
 
 ### 3.3 内存、字符串、文件系统与音频
 
@@ -142,6 +196,25 @@ row15 = ................
 - 存储与电源控制：`pxe_r0_enum_disks_and_parts`、`pxe_r0_format_partition`、`pxe_r0_raw_disk_rw`、`pxe_r0_vfs_remount_all`、`pxe_r0_sync_filesystems`、`pxe_r0_init_uninit_disk`、`pxe_r0_power_control`
 
 ---
+
+### 3.5 主题文件（`<pxe/theme.h>`）与文件对话框（`<pxe/file_dialog.h>`）
+
+- **主题描述符 `pxe_theme_desc_t`**（`<pxe/abi.h>`）：`tier`（`PXE_THEME_TIER_CLASSIC=0` / `PXE_THEME_TIER_NEKO_BASIC=1` / `PXE_THEME_TIER_NEKO_CRYSTAL=2`）、`font_aa`、`glass_opacity`（0..100）、`desktop_mode`（0 纯色 / 1 壁纸）、`glass_color`、`desktop_color`、`wallpaper_mode`（0 Fill .. 4 Center）、`sound_scheme`（0 WAV / 1 Beeper / 2 Silent）、`sound_volume`、`wallpaper_path[256]`、`startup_wav[256]`、`shutdown_wav[256]`、`theme_name[160]`。
+- **内核主题会话（需要 `SYS_SETTINGS` 或 Ring 0）**：`int pxe_theme_ctl(uint32_t op, const pxe_theme_desc_t* desc, const char* theme_path)`，`op` 为 `PXE_THEME_PREVIEW_BEGIN (0)` / `PXE_THEME_PREVIEW_SET (1)` / `PXE_THEME_COMMIT (2)` / `PXE_THEME_REVERT (3)` / `PXE_THEME_APPLY (4)` / `PXE_THEME_GET_CURRENT (5)`；返回 `PXE_THEME_RC_OK (0)`、`PXE_THEME_RC_CRYSTAL_UNAVAILABLE (1)`、`PXE_THEME_RC_READONLY_FALLBACK (2)` 或负错误码（`PXE_THEME_RC_ERR_*`）。`pxe_theme_get_current(pxe_theme_desc_t* out_desc, char* out_path, uint32_t out_path_cap)` 读取当前生效主题。
+- **用户态 .pth 库（classic / posix R3 均可链接）**：`.pth` 是 UTF-8 INI 文件（≤16 KiB，单行 ≤320 字节，最多 64 个扫描条目）。`pxe_theme_parse_file / pxe_theme_parse_buf / pxe_theme_serialize / pxe_theme_desc_validate / pxe_theme_desc_default / pxe_theme_builtin_desc / pxe_theme_builtin_name / pxe_theme_scan / pxe_theme_save_file / pxe_theme_delete_file / pxe_theme_dir / pxe_theme_path_for_name / pxe_theme_path_expand / pxe_theme_name_validate` 等；错误详情用 `pxe_theme_error_t`，扫描条目为 `pxe_theme_entry_t`（`kind` 为 `PXE_THEME_ITEM_BUILTIN / USER / BROKEN`）。
+- **文件对话框**：`int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts, char* out_path, size_t out_cap)`（`opts.mode` = `PXE_FDLG_OPEN (0)` / `PXE_FDLG_SAVE (1)`，可选 `title / initial_path / default_name / filter_label / filter_exts`（`;` 分隔、不带点，如 `"bmp;png;jpg"`）与 `zh`）。返回 1 = 已选择（`out_path` 写入完整路径）、0 = 取消、<0 = 错误。该调用会打开独立的模态 Windows 风格文件管理窗口，期间应用窗口事件循环阻塞直到对话框关闭。
+
+### 3.6 v26A415b → v26A452d 变更速查（升级旧应用必读）
+
+| 版本 | 新增 / 变化 | 头文件 |
+| :--- | :--- | :--- |
+| v26A420a | ClearType TTF：`pxe_ttf_available`、`pxe_draw_text_ttf`、`pxe_text_width_ttf`、`PXE_FONT_FLAG_*`；Ring 0 的 `get_ttf_shm / draw_text_ttf / measure_text_ttf` 钩子 | `gfx.h`、`ring0.h` |
+| v26A450a | Neko 主题体系与三档 tier；`ui_theme_pref/active`、`desktop_color`、`theme_pad[0]`（`PXE_THEME_PAD_*`）；`pxe_desktop_set_color`、`pxe_set_drag_full_window`（`PXE_CFG_SET_DESKTOP_COLOR=20`、`PXE_CFG_SET_DRAG_FULL_WIN=21`，`SYS_THEME_CTL=103`）；`pxe/theme.h` 整套 .pth 库；现代控件 API（`pxe_ui_*`、`pxe_draw_*_ex`、`pxe_draw_tab`、`pxe_draw_choice_btn`）；`pxe_desktop_set_pattern()` 变成返回 0 的兼容桩 | `abi.h`、`sys.h`、`theme.h`、`gfx.h` |
+| v26A451a/b | 文件对话框 `pxe_file_dialog_run()`（`file_dialog.h`）；窗口状态/全屏 `pxe_win_set_state/get_state`、`PXE_EV_STATE_CHANGE`、`PXE_WIN_NO_MAXIMIZE`、`PXE_WIN_ALLOW_FULLSCREEN`、`pxe_win_swap_buffer`；`PXE_CANVAS_RGB565` | `file_dialog.h`、`gui.h`、`abi.h` |
+| v26A452d | `pxe_set_resize_full_window(1/0)`（`PXE_CFG_SET_RESIZE_FULL_WIN=22`）与 `PXE_THEME_PAD_RESIZE_FULL_WIN`；窗口缩放实时预览 | `sys.h`、`abi.h` |
+
+> 注：v26A410a 起，`NEKO_SYSCALL_*` 编号只允许在尾部追加（102 `FONT_GET_SHM`、103 `THEME_CTL` 等）。**不要直接写 syscall 编号**，请统一调用 libpxe 的 `pxe_*` 包装。
+> 自 v26A410a（Neko Browse v3 / POSIX runtime）之后，旧的 `*.pxe` 二进制不再保证能在当前内核启动；**请用当前 `sdk/` 重新编译**（详见本文开头的兼容性说明）。
 
 ## 四、 开发示例：创建并集成一个 GUI 应用
 
@@ -175,7 +248,7 @@ static void render(const pxe_win_surface_t* surf, const pxe_display_caps_t* caps
 int main(void) {
     pxe_win_desc_t desc;
     memset(&desc, 0, sizeof(desc));
-    desc.title = "Display Caps Demo";
+    strcpy(desc.title, "Display Caps Demo");
     desc.w = 380;
     desc.h = 160;
     desc.min_w = 280;
@@ -188,6 +261,8 @@ int main(void) {
     if (win < 0) return 1;
 
     pxe_display_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.struct_size = sizeof(caps);
     pxe_display_get_caps(&caps);
 
     render(&surf, &caps);
@@ -196,7 +271,7 @@ int main(void) {
     pxe_event_t ev;
     while (pxe_win_wait_event(win, &ev) >= 0) {
         if (ev.type == PXE_EV_CLOSE) break;
-        if (ev.type == PXE_EV_RESIZE) {
+        if (ev.type == PXE_EV_RESIZE || ev.type == PXE_EV_STATE_CHANGE) {
             pxe_win_get_surface(win, &surf);
             pxe_display_get_caps(&caps);
             render(&surf, &caps);

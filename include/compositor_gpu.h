@@ -127,6 +127,9 @@ typedef struct {
     int vol_x, vol_y, vol_w, vol_h;
     int vol_level, vol_muted, vol_drag;
     const char* vol_mute_label;
+    /* Rubber-band outline for "outline only" window drag / resize. */
+    int dragbox_on;
+    int dragbox_x, dragbox_y, dragbox_w, dragbox_h;
     int close_anim_count;
     wm_gpu_close_anim_t close_anims[WM_GPU_MAX_CLOSE_ANIMS];
     int window_count;

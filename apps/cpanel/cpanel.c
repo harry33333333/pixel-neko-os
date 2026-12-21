@@ -607,7 +607,7 @@ int main(int argc, char** argv) {
     desc.x = -1;
     desc.y = -1;
     desc.w = 480;
-    desc.h = 480;
+    desc.h = 504; /* room for the Window Resize Mode row (min_h stays 430) */
     desc.min_w = 480;
     desc.min_h = 430;
     desc.format = PXE_CANVAS_RGB32;

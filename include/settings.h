@@ -44,6 +44,8 @@ void settings_set_language_zh(bool zh);
 bool settings_is_language_zh(void);
 void settings_set_drag_full_window(bool enabled);
 bool settings_get_drag_full_window(void);
+void settings_set_resize_full_window(bool enabled);
+bool settings_get_resize_full_window(void);
 void settings_restore_default_wallpaper(void);
 void settings_set_wallpaper(const char* path, wallpaper_mode_t mode);
 void settings_set_wallpaper_mode(wallpaper_mode_t mode);

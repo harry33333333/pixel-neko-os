@@ -73,6 +73,12 @@ static char g_gpu_banner[96] = "";
 static int g_gpu_banner_timer = 0;
 /* Pending client-content update collected while the GPU compositor is active. */
 static volatile int g_gpu_client_dirty = 0;
+/* Last rubber-band drag/resize outline handed to the Tier 2 GPU compositor
+ * (the legacy path XOR-draws it into the CPU backbuffer, which is not
+ * scanned out while the GPU compositor owns the STDU surface). */
+static int g_gpu_dragbox_on = 0;
+static int g_gpu_dragbox_x = 0, g_gpu_dragbox_y = 0;
+static int g_gpu_dragbox_w = 0, g_gpu_dragbox_h = 0;
 
 static void show_opened(const char* name)
 {
@@ -3805,6 +3811,16 @@ static int wm_gpu_build_scene(wm_gpu_scene_t* sc, int full_redraw) {
         sc->vol_drag = volume_drag_active ? 1 : 0;
         sc->vol_mute_label = WM_TR("静音", "Mute");
     }
+    {
+        int dbx = 0, dby = 0, dbw = 0, dbh = 0;
+        if (wm_get_drag_box(&dbx, &dby, &dbw, &dbh)) {
+            sc->dragbox_on = 1;
+            sc->dragbox_x = dbx;
+            sc->dragbox_y = dby;
+            sc->dragbox_w = dbw;
+            sc->dragbox_h = dbh;
+        }
+    }
     return 1;
 }
 
@@ -3849,6 +3865,19 @@ static void wm_draw_close_anims_cpu(unsigned char* v) {
 void wm_draw(unsigned char* v){
     wm_gpu_compositor_service();
     if (v && wm_gpu_compositor_is_active()) {
+        int dbx = 0, dby = 0, dbw = 0, dbh = 0;
+        int db_on = wm_get_drag_box(&dbx, &dby, &dbw, &dbh) ? 1 : 0;
+        if (db_on != g_gpu_dragbox_on ||
+            (db_on && (dbx != g_gpu_dragbox_x || dby != g_gpu_dragbox_y ||
+                       dbw != g_gpu_dragbox_w || dbh != g_gpu_dragbox_h))) {
+            g_gpu_dragbox_on = db_on;
+            g_gpu_dragbox_x = dbx;
+            g_gpu_dragbox_y = dby;
+            g_gpu_dragbox_w = dbw;
+            g_gpu_dragbox_h = dbh;
+            /* Full pass so the ui_surf overlay is rebuilt with the new box. */
+            redraw = 1;
+        }
         int full = redraw ? 1 : 0;
         if (full || g_gpu_client_dirty) {
             if (!wm_gpu_cpu_overlay_required() &&
@@ -5703,12 +5732,17 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         }
     }
 
-    // Handle active window resize (fast outline box)
+    // Handle active window resize (live preview or fast outline box)
     if (resizing) {
+        wm_dyn_win_t* rdw = NULL;
+        if (rs_win_id >= WM_DYN_BASE && rs_win_id < WM_DYN_BASE + WM_DYN_MAX) {
+            wm_dyn_win_t* cand = &g_dyn_wins[rs_win_id - WM_DYN_BASE];
+            if (cand->used) rdw = cand;
+        }
         if (mb & 1) {
             int nw = 0, nh = 0, rx = 0, ry = 0;
-            if (rs_win_id >= WM_DYN_BASE && rs_win_id < WM_DYN_BASE + WM_DYN_MAX) {
-                wm_dyn_win_t* dw = &g_dyn_wins[rs_win_id - WM_DYN_BASE];
+            if (rdw) {
+                wm_dyn_win_t* dw = rdw;
                 rx = dw->x;
                 ry = dw->y;
                 nw = mx - rx;
@@ -5725,7 +5759,31 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
             if (ry + nh > screen_h) nh = screen_h - ry;
 
             rs_bx = rx; rs_by = ry; rs_bw = nw; rs_bh = nh;
-            rs_active = 1;
+            if (settings_get_resize_full_window() && rdw) {
+                /* Live resize preview (same switch idea as drag-full-window):
+                 * apply the client size immediately instead of drawing a
+                 * rubber band.  Repeated sizes are no-ops. */
+                int ncw = nw - 2 * g_theme.border_w;
+                int nch = nh - g_theme.titlebar_h - g_theme.border_w;
+                if (ncw < rdw->min_w) ncw = rdw->min_w;
+                if (nch < rdw->min_h) nch = rdw->min_h;
+                if (ncw > rdw->alloc_stride) ncw = rdw->alloc_stride;
+                if (nch > rdw->alloc_h) nch = rdw->alloc_h;
+                rs_active = 0;
+                if (ncw != rdw->client_w || nch != rdw->client_h) {
+                    rdw->client_w = ncw;
+                    rdw->client_h = nch;
+                    if (rdw->win_state != PXE_WIN_STATE_NORMAL)
+                        rdw->win_state = PXE_WIN_STATE_NORMAL;
+                    wm_dyn_push_simple(rdw, PXE_EV_RESIZE);
+                    wm_dyn_push_simple(rdw, PXE_EV_REDRAW);
+                    wm_bump_geom_generation();
+                    redraw = 1;
+                    need_mr = 1;
+                }
+            } else {
+                rs_active = 1;
+            }
         } else {
             if (rs_active) {
                 if (rs_win_id >= WM_DYN_BASE && rs_win_id < WM_DYN_BASE + WM_DYN_MAX) {

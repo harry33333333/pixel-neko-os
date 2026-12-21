@@ -51,6 +51,7 @@ int      pxe_desktop_restore_default_wallpaper(void);
 int      pxe_clock_set_options(int show_date, int show_seconds);
 int      pxe_mouse_set_speed(int speed);
 int      pxe_set_drag_full_window(int enabled);
+int      pxe_set_resize_full_window(int enabled);
 int      pxe_set_language(int lang);
 int      pxe_is_zh(void);
 int      pxe_settings_save(void);

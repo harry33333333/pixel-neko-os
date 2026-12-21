@@ -228,10 +228,11 @@ typedef struct {
     uint32_t desktop_color;      /* solid desktop colour 0x00RRGGBB */
     uint8_t  ui_theme_pref;      /* preferred theme tier (0 classic, 1 basic, 2 crystal) */
     uint8_t  ui_theme_active;    /* effective theme tier currently driving the WM */
-    uint8_t  theme_pad[2];       /* theme_pad[0] bit 0: show window contents while dragging */
+    uint8_t  theme_pad[2];       /* theme_pad[0] bits: PXE_THEME_PAD_* (drag/resize previews) */
 } pxe_basic_sysinfo_t;
 
 #define PXE_THEME_PAD_DRAG_FULL_WIN 0x01u
+#define PXE_THEME_PAD_RESIZE_FULL_WIN 0x02u
 
 /* Display mode & capability query ABI */
 #define PXE_DISP_BPP_8              (1u << 0)
@@ -294,6 +295,7 @@ typedef struct {
 #define PXE_CFG_IME_STATUS         19
 #define PXE_CFG_SET_DESKTOP_COLOR  20
 #define PXE_CFG_SET_DRAG_FULL_WIN  21
+#define PXE_CFG_SET_RESIZE_FULL_WIN 22
 
 /* Theme descriptor ABI (Neko Crystal plan §5.4) */
 #define PXE_THEME_DESC_VERSION     1u

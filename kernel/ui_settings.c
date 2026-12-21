@@ -24,6 +24,7 @@
 #define PSE_VOLUME_MUTED        0x08u
 #define PSE_FLAG_LANG_EN        0x10u
 #define PSE_FLAG_DRAG_OUTLINE   0x20u
+#define PSE_FLAG_RESIZE_OUTLINE 0x40u
 #define PSE_BOOT_CONFIG_MAX     32768
 
 /* v3 layout (current): v2 prefix + solid desktop colour + theme path +
@@ -150,6 +151,7 @@ static bool g_clock_show_date = true;
 static bool g_clock_show_seconds = true;
 static bool g_lang_zh = true;
 static bool g_drag_full_window = true;
+static bool g_resize_full_window = true;
 
 static unsigned int copy_text(char* target, unsigned int capacity,
                               const char* source) {
@@ -676,6 +678,7 @@ void settings_init(void) {
     g_clock_show_seconds = true;
     g_lang_zh = true;
     g_drag_full_window = true;
+    g_resize_full_window = true;
     time_set_timezone_ex(480, "Asia/Shanghai");
 
     if (g_boot_mode != SETTINGS_BOOT_LOCAL) {
@@ -704,6 +707,7 @@ void settings_init(void) {
     if (sel >= 0) {
         g_lang_zh = (records[sel].reserved[0] & PSE_FLAG_LANG_EN) == 0;
         g_drag_full_window = (records[sel].reserved[0] & PSE_FLAG_DRAG_OUTLINE) == 0;
+        g_resize_full_window = (records[sel].reserved[0] & PSE_FLAG_RESIZE_OUTLINE) == 0;
         if (records[sel].tz_valid) {
             time_set_timezone_ex(records[sel].tz_offset_min, records[sel].tz_name);
         }
@@ -1002,6 +1006,8 @@ bool settings_load(void) {
         (records[selected].reserved[0] & PSE_FLAG_LANG_EN) == 0;
     g_drag_full_window =
         (records[selected].reserved[0] & PSE_FLAG_DRAG_OUTLINE) == 0;
+    g_resize_full_window =
+        (records[selected].reserved[0] & PSE_FLAG_RESIZE_OUTLINE) == 0;
     if (records[selected].tz_valid) {
         time_set_timezone_ex(records[selected].tz_offset_min,
                              records[selected].tz_name);
@@ -1147,6 +1153,14 @@ bool settings_get_drag_full_window(void) {
     return g_drag_full_window;
 }
 
+void settings_set_resize_full_window(bool enabled) {
+    g_resize_full_window = enabled;
+}
+
+bool settings_get_resize_full_window(void) {
+    return g_resize_full_window;
+}
+
 void settings_restore_default_wallpaper(void) {
     wallpaper_clear();
     g_wallpaper_path[0] = '\0';
@@ -1200,7 +1214,8 @@ bool settings_save(void) {
         PSE_VOLUME_VALID |
         (audio_is_muted() ? PSE_VOLUME_MUTED : 0u) |
         (g_lang_zh ? 0u : PSE_FLAG_LANG_EN) |
-        (g_drag_full_window ? 0u : PSE_FLAG_DRAG_OUTLINE));
+        (g_drag_full_window ? 0u : PSE_FLAG_DRAG_OUTLINE) |
+        (g_resize_full_window ? 0u : PSE_FLAG_RESIZE_OUTLINE));
     config.reserved[1] = (uint8_t)audio_get_master_volume();
     config.reserved[2] = (uint8_t)((g_saved_refresh_hz >= 24 && g_saved_refresh_hz <= 255)
                                        ? g_saved_refresh_hz : 60);

@@ -286,6 +286,11 @@ int pxe_set_drag_full_window(int enabled) {
                               enabled ? 1 : 0, 0, 0);
 }
 
+int pxe_set_resize_full_window(int enabled) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_SYS_CONFIG, PXE_CFG_SET_RESIZE_FULL_WIN,
+                              enabled ? 1 : 0, 0, 0);
+}
+
 int pxe_set_language(int lang) {
     return (int)_pxe_syscall4(NEKO_SYSCALL_SYS_CONFIG, PXE_CFG_SET_LANG,
                               lang ? 1 : 0, 0, 0);
