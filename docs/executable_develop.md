@@ -1,8 +1,8 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A452d`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A452e`）
 
-本指南对应当前 **`v26A452d`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+本指南对应当前 **`v26A452e`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
 
-> ⚠️ **先读：应用二进制兼容性（v26A452d）**
+> ⚠️ **先读：应用二进制兼容性（v26A452e）**
 >
 > **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
 > / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
@@ -15,7 +15,7 @@
 > 2. 重新编译你的源码（容器由 `sdk/tools/mkpxe.py` 重新打包）——不要复用旧的 `.pxe`；
 > 3. 若你的代码直接调用 `NEKO_SYSCALL_*` 或使用硬编码的结构体偏移/尺寸，改为使用
 >    `<pxe/*.h>` 的 libpxe 包装函数，并对所有 ABI 结构体先 `memset(&x, 0, sizeof x)`；
-> 4. 参考下文 §3.6 的“v26A415b → v26A452d 新增能力速查”把旧应用真正更新到新能力。
+> 4. 参考下文 §3.6 的“v26A415b → v26A452e 新增能力速查”把旧应用真正更新到新能力。
 >
 > `PXE_ABI_VERSION_1_0 (0x0100)` 是 `*.pxe` 容器格式版本，**不等于**应用/内核的完整兼容
 > 承诺。结构体只允许在尾部追加字段（旧字段偏移保持不变），因此必须用 `sizeof()` 并
@@ -204,7 +204,7 @@ row15 = ................
 - **用户态 .pth 库（classic / posix R3 均可链接）**：`.pth` 是 UTF-8 INI 文件（≤16 KiB，单行 ≤320 字节，最多 64 个扫描条目）。`pxe_theme_parse_file / pxe_theme_parse_buf / pxe_theme_serialize / pxe_theme_desc_validate / pxe_theme_desc_default / pxe_theme_builtin_desc / pxe_theme_builtin_name / pxe_theme_scan / pxe_theme_save_file / pxe_theme_delete_file / pxe_theme_dir / pxe_theme_path_for_name / pxe_theme_path_expand / pxe_theme_name_validate` 等；错误详情用 `pxe_theme_error_t`，扫描条目为 `pxe_theme_entry_t`（`kind` 为 `PXE_THEME_ITEM_BUILTIN / USER / BROKEN`）。
 - **文件对话框**：`int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts, char* out_path, size_t out_cap)`（`opts.mode` = `PXE_FDLG_OPEN (0)` / `PXE_FDLG_SAVE (1)`，可选 `title / initial_path / default_name / filter_label / filter_exts`（`;` 分隔、不带点，如 `"bmp;png;jpg"`）与 `zh`）。返回 1 = 已选择（`out_path` 写入完整路径）、0 = 取消、<0 = 错误。该调用会打开独立的模态 Windows 风格文件管理窗口，期间应用窗口事件循环阻塞直到对话框关闭。
 
-### 3.6 v26A415b → v26A452d 变更速查（升级旧应用必读）
+### 3.6 v26A415b → v26A452e 变更速查（升级旧应用必读）
 
 | 版本 | 新增 / 变化 | 头文件 |
 | :--- | :--- | :--- |
@@ -212,9 +212,15 @@ row15 = ................
 | v26A450a | Neko 主题体系与三档 tier；`ui_theme_pref/active`、`desktop_color`、`theme_pad[0]`（`PXE_THEME_PAD_*`）；`pxe_desktop_set_color`、`pxe_set_drag_full_window`（`PXE_CFG_SET_DESKTOP_COLOR=20`、`PXE_CFG_SET_DRAG_FULL_WIN=21`，`SYS_THEME_CTL=103`）；`pxe/theme.h` 整套 .pth 库；现代控件 API（`pxe_ui_*`、`pxe_draw_*_ex`、`pxe_draw_tab`、`pxe_draw_choice_btn`）；`pxe_desktop_set_pattern()` 变成返回 0 的兼容桩 | `abi.h`、`sys.h`、`theme.h`、`gfx.h` |
 | v26A451a/b | 文件对话框 `pxe_file_dialog_run()`（`file_dialog.h`）；窗口状态/全屏 `pxe_win_set_state/get_state`、`PXE_EV_STATE_CHANGE`、`PXE_WIN_NO_MAXIMIZE`、`PXE_WIN_ALLOW_FULLSCREEN`、`pxe_win_swap_buffer`；`PXE_CANVAS_RGB565` | `file_dialog.h`、`gui.h`、`abi.h` |
 | v26A452d | `pxe_set_resize_full_window(1/0)`（`PXE_CFG_SET_RESIZE_FULL_WIN=22`）与 `PXE_THEME_PAD_RESIZE_FULL_WIN`；窗口缩放实时预览 | `sys.h`、`abi.h` |
+| v26A452e | 主题描述符 `glass_opacity` 仍为**不透明度**（alpha：0 透明 → 100 不透明）；控制面板个性化页的“透明度”改为反向显示（`透明度 = 100 − glass_opacity`，100% = 完全透明）。API/ABI 无变化。网络方面 RTL8168H PCI 支持修复；Neko Crystal 窗口 8px 圆角修复 | `cpanel_theme.c`、驱动 |
 
 > 注：v26A410a 起，`NEKO_SYSCALL_*` 编号只允许在尾部追加（102 `FONT_GET_SHM`、103 `THEME_CTL` 等）。**不要直接写 syscall 编号**，请统一调用 libpxe 的 `pxe_*` 包装。
 > 自 v26A410a（Neko Browse v3 / POSIX runtime）之后，旧的 `*.pxe` 二进制不再保证能在当前内核启动；**请用当前 `sdk/` 重新编译**（详见本文开头的兼容性说明）。
+
+> **主题透明度语义（v26A452e）**：`pxe_theme_desc_t.glass_opacity` 是 **不透明度**（alpha，
+> 0 = 完全透明、100 = 完全不透明）。控制面板「个性化 → 视觉效果」页显示的「透明度」是
+> `100 − glass_opacity`：滑块拉到 100% 时玻璃完全透明，拉到 0% 时完全不透明。
+> 自己实现主题编辑器时请保持该字段的含义不变（`.pth` 文件里的 `glass_opacity` 仍按 alpha 存）。
 
 ## 四、 开发示例：创建并集成一个 GUI 应用
 

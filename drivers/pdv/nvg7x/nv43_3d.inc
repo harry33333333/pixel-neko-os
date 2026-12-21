@@ -216,7 +216,7 @@
 #define NV43_GLASS_TEX_SIDE   64
 #define NV43_GLASS_TEX_PITCH  (NV43_GLASS_TEX_SIDE * 4)
 #define NV43_GLASS_CAP        8    /* corner cap block in atlas texels */
-#define NV43_GLASS_CORNER_R   5    /* rounded radius in atlas texels (= 5 px) */
+#define NV43_GLASS_CORNER_R   8    /* Neko Crystal corner radius in px (== atlas texels) */
 #define NV43_GLASS_SOLID_X    16   /* flat "solid + highlight" block */
 #define NV43_GLASS_SOLID_W    32
 #define NV43_GLASS_SOLID_Y    16
@@ -621,7 +621,7 @@ static const struct { uint32_t off, ctrl; } g_nv43_fp_tbl[4] = {
 /* Crystal glass mask + vertical highlight atlas (64x64, pure integer)        */
 /* ------------------------------------------------------------------------- */
 /* R channel = crystal highlight intensity, A channel = corner coverage mask.
- *   TL cap block  [0,8) x [0,8)   : 5 px quarter-disc coverage, AA 4x4
+ *   TL cap block  [0,8) x [0,8)   : 8 px quarter-disc coverage, AA 4x4
  *   TR cap block  [56,64) x [0,8) : mirrored top-right corner
  *   solid block   [16,48) x [16,64): mask = 255, vertical highlight gradient
  * The highlight phase of the cap rows matches the top rows of the solid
@@ -637,7 +637,7 @@ static uint32_t nv43_glass_atlas_pixel(int x, int y) {
             lx = NV43_GLASS_TEX_SIDE - 1 - x;
     }
     if (lx >= 0) {
-        /* 4x4 sub-sample coverage of the 5 px quarter disc centred at (5,5). */
+        /* 4x4 sub-sample coverage of the 8 px quarter disc centred at (8,8). */
         int cov = 0;
         const int centre = NV43_GLASS_CORNER_R * 8;
         for (int sy = 0; sy < 4; ++sy) {
@@ -1214,7 +1214,7 @@ static int nv43_3d_glass_impl(int x, int y, int w, int h, int corner_radius,
                                 col0, col1))
             return 0;
     } else {
-        /* Rounded top corners (5 px, bottom corners stay square, matching the
+        /* Rounded top corners (8 px, bottom corners stay square, matching the
          * theme_neko window chrome):
          *   TL cap 8x8 + TR cap 8x8 sampled 1:1 from the atlas corner blocks,
          *   a top strip between them and the body below the caps.  Corners
@@ -1429,7 +1429,7 @@ static void nv43_3d_draw_quad_tex(pdv_gpu_surf_t src, int sx, int sy, int sw, in
  * render target is left pointing at the surface it was called on, so ordinary
  * 2D-in-3D draws can continue right after it.
  *   corner_radius == 0 : rectangular glass (top bar / menus).
- *   corner_radius  > 0 : 5 px rounded top corners. */
+ *   corner_radius  > 0 : 8 px rounded top corners (Neko Crystal radius). */
 static void nv43_3d_draw_crystal_glass(int x, int y, int w, int h,
                                        int corner_radius, uint32_t tint_argb,
                                        uint8_t blur_radius, uint8_t highlight_alpha) {

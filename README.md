@@ -2,15 +2,16 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A452d - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A452e - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A452d**：Neko Crystal GPU 合成器完善（光标 / 顶栏 / 音量面板 / 关机提示 / 虚线边框）、
-窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化（RTL8168 + 双频 AR9280）、PXE/PDV 开发文档更新。
-网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452d.md)。
+**最新版本 v26A452e**：Realtek RTL8168H / 8111H 千兆网卡修复（XID 0x541 / ERI MAC 读取）、Neko Crystal
+窗口四角圆角恢复（8px 遮罩半径）、控制面板「透明度」方向修正（100% = 完全透明）；另含此前的
+Neko Crystal GPU 合成器完善、窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化、PXE/PDV 开发文档更新。
+网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452e.md)。
 
-### 🆕 v26A452a → v26A452d 更新速览
+### 🆕 v26A452a → v26A452e 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -24,6 +25,12 @@
 - **v26A452d**：Neko Crystal 下“仅显示边框”的窗口拖动 / 缩放（及桌面图标拖动）虚线框改由 GPU
   覆盖层绘制；新增**窗口缩放预览开关**（控制面板 → 常规页，与“窗口拖动”开关并列：显示窗口内容 /
   仅显示边框）；PXE SDK 与 PDV 驱动开发文档同步到当前实现（含旧版二进制不再兼容的说明与迁移指南）。
+- **v26A452e**：修复 **RTL8168H / 8111H**（PCI `10EC:8168`，SUBSYS `0123:10EC`，REV `2B`，XID `0x541`）
+  无法识别网卡的问题——改用 `(TXConfig >> 20) & 0xFCF` 掩码式 XID 识别表并补全 8168B–8168H/8117
+  的变体；RTL8168E-VL 及更新芯片从 **ERI 0xE0 / 0xE4** 读取 MAC 地址，并使用 `TXCFG_AUTO_FIFO` /
+  `RX_EARLY_OFF` 配置。修复 **Neko Crystal 窗口四角圆角缺失**：SVGA3D 玻璃遮罩的圆角半径由 8 改为
+  16 texel（对应屏幕 8px）、NV43 由 5px 改为 8px，与 Neko Basic/Crystal 的 CPU 圆角一致；控制面板
+  「透明度」滑块改为真正的透明度语义（100% = 完全透明，0% = 完全不透明；此前显示的是不透明度）。
 
 ---
 
@@ -122,18 +129,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452d.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452e.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A452d.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A452e.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452d.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452e.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -142,8 +149,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452d.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452d：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A452d）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452e：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A452e）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
@@ -152,7 +159,7 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452d.iso
 - [P6 离线安装器与独立引导](docs/P6_INSTALLER.md)
 - [持久化桌面、快捷方式与 Live 只读规则](docs/DESKTOP.md)
 - [ACPI S5 软关机说明](docs/ACPI_S5.md)
-- 发布说明：[v26A452d](docs/release-v26A452d.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
+- 发布说明：[v26A452d](docs/release-v26A452e.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
 - [鸣谢与贡献者（Credits）](docs/CREDITS.md)
 - [第三方开源许可证与版权记录（Third-Party Notices）](docs/THIRD_PARTY_NOTICES.md)
 

@@ -225,7 +225,12 @@
 #define SVGA3D_MASK_SQTOP      3
 #define SVGA3D_MASK_BODY       4
 #define SVGA3D_MASK_REGION_CNT 5
-#define SVGA3D_MASK_CORNER_R   8
+/* Radius in ATLAS TEXELS.  The 16x16 TL/TR tile is mapped onto a
+ * corner_radius x corner_radius (8x8) screen-pixel quad, so the texel radius
+ * must be 2 * corner_radius (16) for the visible 8px Neko Crystal corner to
+ * match the CPU wm_corner8_alpha table.  With the old value 8 the mask was
+ * downscaled 2:1 and the corner only looked ~4px rounded. */
+#define SVGA3D_MASK_CORNER_R   16
 
 /* Blur kernel constants: 9-tap gaussian folded into 5 bilinear taps.
  *   offsets (in blur-surface texels): 18/13 and 42/13, scaled by radius/12

@@ -871,6 +871,13 @@ static void test_3d_shader_microcode(void) {
         for (int x = 0; x < NV43_GLASS_CAP; ++x)
             assert((nv43_glass_atlas_pixel(x, y) >> 24) ==
                    (nv43_glass_atlas_pixel(y, x) >> 24));
+    /* v26A452e: Neko Crystal passes corner_radius 8, so the 8x8 cap block
+     * must contain an 8 px quarter-disc (the old 5 px radius left the
+     * Crystal windows looking almost square). */
+    assert(NV43_GLASS_CORNER_R == 8);
+    assert((nv43_glass_atlas_pixel(1, 1) >> 24) == 0U);   /* old 5px: 159 */
+    assert((nv43_glass_atlas_pixel(0, 2) >> 24) == 0U);   /* old 5px: 79 */
+    assert((nv43_glass_atlas_pixel(0, 7) >> 24) == 255U);
 }
 
 /* ------------------------------------------------------------------------- */

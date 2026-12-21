@@ -1354,10 +1354,13 @@ void cpanel_theme_render(cpanel_theme_t* t, const pxe_win_surface_t* surf) {
         th_draw_swatch(surf, sx, y + 3, 16, 16, k_glass_presets[i],
                        t->desc.glass_color == k_glass_presets[i]);
     }
-    pxe_draw_text_small(surf, 272, y + 5, CPTH_TR(t, "透明度", "Opacity"), PXE_COL_BLACK);
-    th_draw_slider(surf, 326, y + 7, 86, (int)t->desc.glass_opacity, t->drag_glass);
+    /* UI shows transparency: 0% = fully opaque glass, 100% = fully clear.
+     * The theme descriptor stores glass_opacity (alpha), so invert here. */
+    int transparency = 100 - (int)t->desc.glass_opacity;
+    pxe_draw_text_small(surf, 272, y + 5, CPTH_TR(t, "透明度", "Transparency"), PXE_COL_BLACK);
+    th_draw_slider(surf, 326, y + 7, 86, transparency, t->drag_glass);
     char obuf[8];
-    snprintf(obuf, sizeof(obuf), "%u%%", (unsigned)t->desc.glass_opacity);
+    snprintf(obuf, sizeof(obuf), "%u%%", (unsigned)transparency);
     pxe_draw_text_small(surf, 420, y + 5, obuf, PXE_COL_BLACK);
     y += 26;
     pxe_draw_text_small(surf, TH_LABEL_X, y + 5, CPTH_TR(t, "字体平滑", "Font AA"), PXE_COL_BLACK);
@@ -1851,8 +1854,9 @@ int cpanel_theme_event(cpanel_theme_t* t, const pxe_event_t* ev,
     if (ev->type == PXE_EV_MOUSE_MOVE && (ev->buttons & PXE_BTN_LEFT)) {
         if (t->drag_glass) {
             int v = th_slider_value(cx, 326, 86, 1);
-            if (v != (int)t->desc.glass_opacity) {
-                t->desc.glass_opacity = (uint8_t)v;
+            int opacity = 100 - v;
+            if (opacity != (int)t->desc.glass_opacity) {
+                t->desc.glass_opacity = (uint8_t)opacity;
                 th_mark_changed(t);
             }
             return 1;
@@ -2050,8 +2054,9 @@ int cpanel_theme_event(cpanel_theme_t* t, const pxe_event_t* ev,
         if (pxe_point_in_rect(cx, cy, 320, vis_y + 45, 96, 20)) {
             t->drag_glass = 1;
             int v = th_slider_value(cx, 326, 86, 1);
-            if (v != (int)t->desc.glass_opacity) {
-                t->desc.glass_opacity = (uint8_t)v;
+            int opacity = 100 - v;
+            if (opacity != (int)t->desc.glass_opacity) {
+                t->desc.glass_opacity = (uint8_t)opacity;
                 th_mark_changed(t);
             }
             return 1;

@@ -1,4 +1,4 @@
-# 网络（v26A452d）
+# 网络（v26A452e）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -11,6 +11,11 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
 - `e1000.pdv`：Intel 82540EM（`8086:100E`）/ 82545EM（`8086:100F`）等 e1000 千兆有线；
 - `rtl8139.pdv`：Realtek RTL8139（`10EC:8139`）百兆有线；
 - `rtl8168.pdv`：Realtek RTL8168 / 8111 PCIe 千兆有线（16 字节 TX/RX 描述符，轮询收发）；
+  支持 RTL8168B/C/D/E–VL/F/G/H/EP 与 RTL8411/8117（XID 掩码表，v26A452e 补齐 XID `0x541` 的
+  **RTL8168H / 8111H**——如 PCI `10EC:8168`、SUBSYS `0123:10EC`、REV `2B` 的板卡）。RTL8168E-VL
+  及更新芯片从 **ERI 寄存器 0xE0 / 0xE4** 读取 MAC 地址（`MAC0..5` 在这些芯片上无效），并使用
+  `TXCFG_AUTO_FIFO` / `RX_EARLY_OFF` 配置；RTL8168G/H/EP 的 PHY 自协商走 **GPHY_OCP (0xB8)**
+  （OCP 地址 `0xA400 + reg×2`）；旧芯片继续走 `MAC0..5` 与 PHYAR；
 - `ar9280.pdv`：Qualcomm Atheros AR9280（`168C:002A`）PCIe **双频（2.4 GHz + 5 GHz）802.11n SoftMAC**。
   当前完成 PCIe 枚举、复位、MAC 读取、信道计划与 `wifi_dev` 注册（控制面）；ath9k 级 RF/PHY 校准表与
   完整 TX/RX 数据面尚未实现，**属于实验性 Wi-Fi 支持**。

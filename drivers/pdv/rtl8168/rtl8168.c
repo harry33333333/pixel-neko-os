@@ -43,6 +43,13 @@ static const pdv_kernel_api_t* g_kapi;
 #define RTL_REG_CFG9346          0x50
 #define RTL_REG_PHYAR            0x60
 #define RTL_REG_PHYSTATUS        0x6C
+#define RTL_REG_ERIDR            0x70   /* ERI data (RTL8168E-VL and later) */
+#define RTL_REG_ERIAR            0x74   /* ERI address/command */
+#define RTL_ERIAR_FLAG           0x80000000u
+#define RTL_ERIAR_MASK_1111      (0xFu << 12)
+#define RTL_REG_GPHY_OCP         0xB8   /* OCP GPHY access (RTL8168G and later) */
+#define RTL_GPHY_OCP_FLAG        0x80000000u
+#define RTL_OCP_STD_PHY_BASE     0xA400u
 #define RTL_REG_CPLUS_CMD        0xE0
 #define RTL_REG_INT_MODERATE     0xE2
 #define RTL_REG_RX_DESC_LO       0xE4
@@ -57,6 +64,7 @@ static const pdv_kernel_api_t* g_kapi;
 
 #define RTL_TXCFG_DMA_UNLIMITED  (7u << 8)
 #define RTL_TXCFG_IFG            (3u << 24)
+#define RTL_TXCFG_AUTO_FIFO      (1u << 7)  /* 8111E-VL and later */
 
 #define RTL_RXCFG_ACCEPT_ALL     0x1u
 #define RTL_RXCFG_ACCEPT_PHYS    0x2u
@@ -67,6 +75,7 @@ static const pdv_kernel_api_t* g_kapi;
 #define RTL_RXCFG_FIFO_THRESH    (7u << 13)
 #define RTL_RXCFG_MULTI_EN       (1u << 14)
 #define RTL_RXCFG_128_INT_EN     (1u << 15)
+#define RTL_RXCFG_EARLY_OFF      (1u << 11) /* RTL8168G/H and later */
 
 #define RTL_CFG9346_UNLOCK       0xC0
 
@@ -112,6 +121,7 @@ static uint32_t g_tx_next;
 static uint32_t g_rx_next;
 static int g_ready;
 static int g_phy_legacy;
+static int g_eri_mac;
 
 static inline uint8_t rtl_r8(uint32_t reg) {
     return pdv_mmio_read8(g_mmio + reg);
@@ -165,24 +175,105 @@ static void rtl8168_phy_write(uint8_t addr, uint16_t value) {
     }
 }
 
-static const char* rtl8168_xid_name(uint32_t xid) {
-    switch (xid) {
-    case 0x380: return "RTL8168B/8111B";
-    case 0x3C0: return "RTL8168C/8111C";
-    case 0x3C8: return "RTL8168CP/8111CP";
-    case 0x280: return "RTL8168D/8111D";
-    case 0x2C0: return "RTL8168E/8111E";
-    case 0x2C8: return "RTL8168E-VL/8111E-VL";
-    case 0x480: return "RTL8168F/8111F";
-    case 0x488: return "RTL8411";
-    case 0x4C0: return "RTL8168G/8111G";
-    case 0x500: return "RTL8168EP/8111EP";
-    case 0x508: return "RTL8168GU/8111GU";
-    case 0x5C8: return "RTL8411B";
-    case 0x540: return "RTL8168H/8111H";
-    case 0x548: return "RTL8168FP/8117";
-    default:    return NULL;
+/* Extended Register Interface read (RTL8168E-VL and later).  The command
+ * writes ERIAR (0x74) with the mask 0xF000 | address and polls bit 31 until
+ * the data is ready in ERIDR (0x70).  The MAC address of these chips is
+ * stored in ERI 0xE0 (bytes 0..3) and 0xE4 (bytes 4..5); the legacy
+ * MAC0..MAC5 registers at 0x00 do not hold it. */
+static uint32_t rtl8168_eri_read(uint32_t addr) {
+    rtl_w32(RTL_REG_ERIAR, RTL_ERIAR_MASK_1111 | (addr & 0xFFFu));
+    for (unsigned int i = 0; i < 200000u; i++) {
+        if (rtl_r32(RTL_REG_ERIAR) & RTL_ERIAR_FLAG) return rtl_r32(RTL_REG_ERIDR);
+        __asm__ __volatile__("pause");
     }
+    return 0xFFFFFFFFu;
+}
+
+/* OCP GPHY access used by RTL8168G / H and later (GPHY_OCP 0xB8).  PHY
+ * register `reg` lives at OCP address OCP_STD_PHY_BASE + reg * 2. */
+static uint32_t rtl8168_phy_ocp_read(uint32_t reg) {
+    rtl_w32(RTL_REG_GPHY_OCP, reg << 15);
+    for (unsigned int i = 0; i < 100000u; i++) {
+        uint32_t v = rtl_r32(RTL_REG_GPHY_OCP);
+        if (v & RTL_GPHY_OCP_FLAG) return v & 0xFFFFu;
+        __asm__ __volatile__("pause");
+    }
+    return 0xFFFFFFFFu;
+}
+
+static void rtl8168_phy_ocp_write(uint32_t reg, uint16_t value) {
+    rtl_w32(RTL_REG_GPHY_OCP, RTL_GPHY_OCP_FLAG | (reg << 15) | value);
+    for (unsigned int i = 0; i < 100000u; i++) {
+        if ((rtl_r32(RTL_REG_GPHY_OCP) & RTL_GPHY_OCP_FLAG) == 0u) return;
+        __asm__ __volatile__("pause");
+    }
+}
+
+/* XID identification table (TXConfig >> 20 & 0xfcf), following the public
+ * r8169 mac_info mask/value table.  Different silicon revisions can differ
+ * in the low bits of the XID, so matching is done with a mask instead of an
+ * exact value.  Required for "Realtek PCIe GbE Family Controller" boards
+ * with DEV_8168 and a recent revision (e.g. REV_2B -> XID 0x541).
+ *
+ * phy_legacy: legacy PHYAR register works (up to RTL8168F/8411).
+ * eri_mac:    the MAC address lives in ERI registers 0xE0/0xE4 instead of
+ *             the MAC0..MAC5 MMIO registers (RTL8168E-VL and later). */
+typedef struct {
+    uint16_t mask;
+    uint16_t value;
+    const char* name;
+    uint8_t phy_legacy;
+    uint8_t eri_mac;
+} rtl8168_chip_t;
+
+static const rtl8168_chip_t g_rtl8168_chips[] = {
+    /* RTL8168B */
+    { 0x7C8, 0x380, "RTL8168B/8111B", 1, 0 },
+    { 0x7C8, 0x300, "RTL8168B/8111B", 1, 0 },
+    /* RTL8168C */
+    { 0x7CF, 0x3C9, "RTL8168C/8111C", 1, 0 },
+    { 0x7CF, 0x3C8, "RTL8168C/8111C", 1, 0 },
+    { 0x7C8, 0x3C8, "RTL8168CP/8111CP", 1, 0 },
+    { 0x7CF, 0x3C0, "RTL8168C/8111C", 1, 0 },
+    { 0x7CF, 0x3C2, "RTL8168C/8111C", 1, 0 },
+    { 0x7CF, 0x3C3, "RTL8168C/8111C", 1, 0 },
+    { 0x7C8, 0x3C0, "RTL8168CP/8111CP", 1, 0 },
+    /* RTL8168D / DP */
+    { 0x7CF, 0x281, "RTL8168D/8111D", 1, 0 },
+    { 0x7C8, 0x280, "RTL8168D/8111D", 1, 0 },
+    { 0x7CF, 0x28A, "RTL8168DP/8111DP", 1, 0 },
+    { 0x7CF, 0x28B, "RTL8168DP/8111DP", 1, 0 },
+    /* RTL8168E / E-VL */
+    { 0x7C8, 0x2C8, "RTL8168E-VL/8111E-VL", 1, 1 },
+    { 0x7CF, 0x2C1, "RTL8168E/8111E", 1, 0 },
+    { 0x7C8, 0x2C0, "RTL8168E/8111E", 1, 0 },
+    /* RTL8168F / RTL8411 */
+    { 0x7C8, 0x488, "RTL8411", 1, 1 },
+    { 0x7CF, 0x481, "RTL8168F/8111F", 1, 1 },
+    { 0x7CF, 0x480, "RTL8168F/8111F", 1, 1 },
+    /* RTL8168G / RTL8411B */
+    { 0x7CF, 0x5C8, "RTL8411B", 0, 1 },
+    { 0x7CF, 0x509, "RTL8168G/8111G", 0, 1 },
+    { 0x7CF, 0x4C0, "RTL8168G/8111G", 0, 1 },
+    /* RTL8168H (XID 0x541 / 0x540) */
+    { 0x7CF, 0x541, "RTL8168H/8111H", 0, 1 },
+    { 0x7CF, 0x540, "RTL8168H/8111H", 0, 1 },
+    /* RTL8168EP */
+    { 0x7CF, 0x502, "RTL8168EP/8111EP", 0, 1 },
+    { 0x7CF, 0x500, "RTL8168EP/8111EP", 0, 1 },
+    /* RTL8117 / RTL8168FP / 8168GU */
+    { 0x7CF, 0x54B, "RTL8117", 0, 1 },
+    { 0x7CF, 0x54A, "RTL8117", 0, 1 },
+    { 0x7CF, 0x548, "RTL8168FP/8117", 0, 1 },
+    { 0x7CF, 0x508, "RTL8168GU/8111GU", 0, 1 },
+};
+
+static const rtl8168_chip_t* rtl8168_chip_lookup(uint16_t xid) {
+    for (unsigned i = 0; i < sizeof(g_rtl8168_chips) / sizeof(g_rtl8168_chips[0]); i++) {
+        const rtl8168_chip_t* c = &g_rtl8168_chips[i];
+        if ((xid & c->mask) == c->value) return c;
+    }
+    return NULL;
 }
 
 static int rtl8168_mac_valid(const uint8_t mac[6]) {
@@ -192,6 +283,21 @@ static int rtl8168_mac_valid(const uint8_t mac[6]) {
         if (mac[i] != 0xFF) ff = 0;
     }
     return !(zero || ff || (mac[0] & 1));
+}
+
+static void rtl8168_read_mac(uint8_t mac[6]) {
+    if (g_eri_mac) {
+        uint32_t lo = rtl8168_eri_read(0xE0u);
+        uint32_t hi = rtl8168_eri_read(0xE4u);
+        mac[0] = (uint8_t)(lo & 0xFFu);
+        mac[1] = (uint8_t)((lo >> 8) & 0xFFu);
+        mac[2] = (uint8_t)((lo >> 16) & 0xFFu);
+        mac[3] = (uint8_t)((lo >> 24) & 0xFFu);
+        mac[4] = (uint8_t)(hi & 0xFFu);
+        mac[5] = (uint8_t)((hi >> 8) & 0xFFu);
+        if (rtl8168_mac_valid(mac)) return;
+    }
+    for (int i = 0; i < 6; i++) mac[i] = rtl_r8(RTL_REG_MAC0 + (uint32_t)i);
 }
 
 static void rtl8168_reset(void) {
@@ -219,9 +325,16 @@ static void rtl8168_start_rx(void) {
 
     rtl_w64(RTL_REG_RX_DESC_LO, g_rx_ring.dma_addr);
     rtl_w16(RTL_REG_RX_MAX_SIZE, (uint16_t)RTL_RX_BUF_SIZE);
-    rtl_w32(RTL_REG_RX_CONFIG, RTL_RXCFG_ACCEPT_PHYS | RTL_RXCFG_ACCEPT_MULTI |
-                               RTL_RXCFG_ACCEPT_BCAST | RTL_RXCFG_DMA_UNLIMITED |
-                               RTL_RXCFG_FIFO_THRESH | RTL_RXCFG_128_INT_EN);
+    uint32_t rxcfg = RTL_RXCFG_ACCEPT_PHYS | RTL_RXCFG_ACCEPT_MULTI |
+                     RTL_RXCFG_ACCEPT_BCAST | RTL_RXCFG_DMA_UNLIMITED;
+    if (g_eri_mac) {
+        /* RTL8168E-VL and later (Linux rtl_init_rxcfg VER_40..53):
+         * RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST | RX_EARLY_OFF. */
+        rxcfg |= RTL_RXCFG_128_INT_EN | RTL_RXCFG_MULTI_EN | RTL_RXCFG_EARLY_OFF;
+    } else {
+        rxcfg |= RTL_RXCFG_FIFO_THRESH | RTL_RXCFG_128_INT_EN;
+    }
+    rtl_w32(RTL_REG_RX_CONFIG, rxcfg);
 }
 
 static void rtl8168_start_tx(void) {
@@ -240,11 +353,40 @@ static void rtl8168_start_tx(void) {
     g_tx_next = 0;
 
     rtl_w64(RTL_REG_TX_DESC_LO, g_tx_ring.dma_addr);
-    rtl_w32(RTL_REG_TX_CONFIG, RTL_TXCFG_DMA_UNLIMITED | RTL_TXCFG_IFG);
+    uint32_t txcfg = RTL_TXCFG_DMA_UNLIMITED | RTL_TXCFG_IFG;
+    if (g_eri_mac) txcfg |= RTL_TXCFG_AUTO_FIFO; /* 8111E-VL and later */
+    rtl_w32(RTL_REG_TX_CONFIG, txcfg);
     rtl_w8(RTL_REG_MAX_TX_PKT_SIZE, 0x3Fu); /* 8064 bytes */
 }
 
 static void rtl8168_setup_phy(void) {
+    if (g_eri_mac) {
+        /* RTL8168G/H/EP: PHY is accessed through OCP (GPHY_OCP 0xB8). */
+        uint32_t bmcr = rtl8168_phy_ocp_read(RTL_OCP_STD_PHY_BASE +
+                                             2u * RTL_PHY_BMCR);
+        if (bmcr == 0xFFFFFFFFu) return; /* OCP not answering: keep PHY defaults */
+        rtl8168_phy_ocp_write(RTL_OCP_STD_PHY_BASE + 2u * RTL_PHY_BMCR,
+                              (uint16_t)(bmcr | RTL_PHY_BMCR_RESET));
+        for (unsigned int i = 0; i < 1000u; i++) {
+            uint32_t v = rtl8168_phy_ocp_read(RTL_OCP_STD_PHY_BASE +
+                                              2u * RTL_PHY_BMCR);
+            if (v == 0xFFFFFFFFu || (v & RTL_PHY_BMCR_RESET) == 0u) break;
+            rtl8168_delay_ms(1);
+        }
+        uint32_t anar = rtl8168_phy_ocp_read(RTL_OCP_STD_PHY_BASE +
+                                             2u * RTL_PHY_ANAR);
+        anar |= 0x0020u | 0x0040u | 0x0080u | 0x0100u | 0x0400u | 0x0800u;
+        rtl8168_phy_ocp_write(RTL_OCP_STD_PHY_BASE + 2u * RTL_PHY_ANAR,
+                              (uint16_t)anar);
+        uint32_t gbcr = rtl8168_phy_ocp_read(RTL_OCP_STD_PHY_BASE +
+                                             2u * RTL_PHY_GBCR);
+        gbcr |= 0x0100u | 0x0200u;
+        rtl8168_phy_ocp_write(RTL_OCP_STD_PHY_BASE + 2u * RTL_PHY_GBCR,
+                              (uint16_t)gbcr);
+        rtl8168_phy_ocp_write(RTL_OCP_STD_PHY_BASE + 2u * RTL_PHY_BMCR,
+                              (uint16_t)(RTL_PHY_BMCR_ANEG | RTL_PHY_BMCR_RESTART));
+        return;
+    }
     if (!g_phy_legacy) return;
     uint16_t bmcr = rtl8168_phy_read(RTL_PHY_BMCR);
     rtl8168_phy_write(RTL_PHY_BMCR, (uint16_t)(bmcr | RTL_PHY_BMCR_RESET));
@@ -353,19 +495,19 @@ static int rtl8168_init(void) {
         klog("rtl8168: PCI read failed");
         return -1;
     }
-    /* XID: TXConfig bits 23, 26..30 -> the chip-version table below. */
-    g_xid = (txcfg & 0x7C800000u) >> 20;
-    const char* chip = rtl8168_xid_name(g_xid);
+    /* XID = (TXConfig >> 20) & 0xfcf (the r8169 mac_info convention: the low
+     * numeric bits identify variants such as 0x541 / 0x540 RTL8168H). */
+    g_xid = (txcfg >> 20) & 0xFCFu;
+    const rtl8168_chip_t* chip = rtl8168_chip_lookup((uint16_t)g_xid);
     if (!chip) {
         klog("rtl8168: unsupported chip XID 0x%03x", g_xid);
         return -1;
     }
-    g_phy_legacy = (g_xid == 0x380u || g_xid == 0x3C0u || g_xid == 0x3C8u ||
-                    g_xid == 0x280u || g_xid == 0x2C0u || g_xid == 0x2C8u ||
-                    g_xid == 0x480u || g_xid == 0x488u);
+    g_phy_legacy = chip->phy_legacy;
+    g_eri_mac = chip->eri_mac;
 
     memset(&g_netif, 0, sizeof(g_netif));
-    for (int i = 0; i < 6; i++) g_netif.mac[i] = rtl_r8(RTL_REG_MAC0 + (uint32_t)i);
+    rtl8168_read_mac(g_netif.mac);
     if (!rtl8168_mac_valid(g_netif.mac)) {
         klog("rtl8168: invalid MAC address");
         return -1;
@@ -380,8 +522,11 @@ static int rtl8168_init(void) {
     rtl8168_reset();
     rtl_w8(RTL_REG_CFG9346, RTL_CFG9346_UNLOCK);
 
-    /* Program our MAC address into the ID registers (RAR0). */
-    for (int i = 0; i < 6; i++) rtl_w8(RTL_REG_MAC0 + (uint32_t)i, g_netif.mac[i]);
+    /* Legacy chips: program our MAC address into ID registers (RAR0).
+     * RTL8168E-VL+ keeps its MAC in ERI 0xE0/0xE4 (already programmed). */
+    if (!g_eri_mac) {
+        for (int i = 0; i < 6; i++) rtl_w8(RTL_REG_MAC0 + (uint32_t)i, g_netif.mac[i]);
+    }
 
     if (g_kapi->dma_alloc((size_t)RTL_RX_DESC_COUNT * sizeof(rtl8168_desc_t),
                           PDV_DMA_BIT_MASK(64), PDV_PAGE_SIZE, &g_rx_ring) != 0 ||
@@ -431,8 +576,8 @@ static int rtl8168_init(void) {
         goto free_dma;
     }
 
-    klog("rtl8168 up: %s (%s) %02x:%02x:%02x:%02x:%02x:%02x link=%s",
-         chip, g_phy_legacy ? "PHYAR" : "OCP-basic",
+    klog("rtl8168 up: %s XID=0x%03x (%s) %02x:%02x:%02x:%02x:%02x:%02x link=%s",
+         chip->name, g_xid, g_phy_legacy ? "PHYAR" : "OCP-basic",
          g_netif.mac[0], g_netif.mac[1], g_netif.mac[2],
          g_netif.mac[3], g_netif.mac[4], g_netif.mac[5],
          g_netif.link_up ? "up" : "down");

@@ -2893,6 +2893,25 @@ static void test_gb_delayed_fence_sync_wakeup(void) {
     CHECK((ops->get_caps() & PDV_GFX_CAP_DWM_BLUR) != 0U);
 }
 
+/* v26A452e: the 16x16 TL/TR mask tiles are drawn into an 8x8 px corner quad
+ * (draw_crystal_glass corner_radius == 8).  The quarter-disc radius in the
+ * atlas must be 16 TEXELS so it maps to the same visible 8 px corner as the
+ * CPU wm_corner8_alpha table.  With the old radius 8 the mask was downscaled
+ * 2:1 and the Crystal windows only looked ~4 px rounded. */
+static void test_crystal_mask_radius(void) {
+    CHECK(SVGA3D_MASK_CORNER_R == 16);
+    CHECK((svga3d_mask_pixel(0, 0) >> 24) == 0U);
+    /* Just inside the old 8-texel arc: transparent only with radius 16. */
+    CHECK((svga3d_mask_pixel(8, 0) >> 24) == 0U);
+    CHECK((svga3d_mask_pixel(0, 8) >> 24) == 0U);
+    CHECK((svga3d_mask_pixel(7, 7) >> 24) == 255U);
+    /* Partial anti-aliased coverage on the arc itself. */
+    CHECK((svga3d_mask_pixel(15, 0) >> 24) > 0U);
+    CHECK((svga3d_mask_pixel(15, 0) >> 24) < 255U);
+    /* Mid-top strip is still square/full alpha. */
+    CHECK((svga3d_mask_pixel(40, 0) >> 24) == 255U);
+}
+
 int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
@@ -2916,6 +2935,7 @@ int main(void) {
     test_pixel_exact_transform();
     test_gb_vb_ring_wrap();
     test_gb_delayed_fence_sync_wakeup();
+    test_crystal_mask_radius();
 
     if (g_failures) {
         printf("test_svga3d: %d failure(s), %d checks\n", g_failures, g_checks);
