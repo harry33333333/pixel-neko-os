@@ -761,13 +761,22 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
             net_config_set_wifi_enabled(req->wifi_enabled ? 1 : 0);
             wifi_set_enabled(req->wifi_enabled ? 1 : 0);
             return 0;
-        case NEKO_NET_CTRL_WIFI_SCAN:
-            return wifi_scan_start();
+        case NEKO_NET_CTRL_WIFI_SCAN: {
+            int rc = wifi_scan_start();
+            if (rc >= 0) {
+                wifi_status_t ws;
+                memset(&ws, 0, sizeof(ws));
+                (void)wifi_get_status(&ws);
+                req->count = (uint32_t)ws.scan_count;
+                req->result = (uint32_t)(ws.scanning ? 1 : 0);
+            }
+            return rc;
+        }
         case NEKO_NET_CTRL_WIFI_SCAN_GET: {
             wifi_status_t ws;
             memset(&ws, 0, sizeof(ws));
             (void)wifi_get_status(&ws);
-            req->count = (uint32_t)wifi_scan_count();
+            req->count = (uint32_t)ws.scan_count;
             req->result = (uint32_t)(ws.scanning ? 1 : 0);
             uint8_t sec = 0;
             int32_t rssi = 0;
@@ -789,6 +798,7 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
             memset(&ws, 0, sizeof(ws));
             (void)wifi_get_status(&ws);
             req->wifi_enabled = ws.enabled ? 1 : 0;
+            req->count = (uint32_t)ws.scan_count;
             req->result = ws.connected ? 1 : 0;
             req->ssid[0] = 0;
             cfg_copy(req->ssid, sizeof(req->ssid), ws.ssid);

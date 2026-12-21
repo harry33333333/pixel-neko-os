@@ -241,6 +241,8 @@ typedef struct {
     int scanning;
     uint32_t scan_total;
     uint32_t scan_index;
+    uint64_t scan_started_ns;
+    uint64_t scan_last_poll_ns;
     cpanel_wifi_ap_t aps[CPANEL_WIFI_MAX_AP];
     int ap_count;
     int scroll_row;

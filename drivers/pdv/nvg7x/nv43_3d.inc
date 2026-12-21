@@ -55,18 +55,31 @@ _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_DMA_NOTIFY          0x0180U
 #define NV43_3D_M_DMA_TEXTURE0        0x0184U
 #define NV43_3D_M_DMA_TEXTURE1        0x0188U
+#define NV43_3D_M_DMA_COLOR1          0x018CU
 #define NV43_3D_M_DMA_COLOR0          0x0194U
 #define NV43_3D_M_DMA_ZETA            0x0198U
 #define NV43_3D_M_DMA_VTXBUF0         0x019CU
+#define NV43_3D_M_DMA_VTXBUF1         0x01A0U
+#define NV43_3D_M_DMA_FENCE           0x01A4U
+#define NV43_3D_M_DMA_QUERY           0x01A8U
+#define NV43_3D_M_DMA_COLOR2          0x01B4U
+#define NV43_3D_M_DMA_COLOR3          0x01B8U
 #define NV43_3D_M_RT_HORIZ            0x0200U
 #define NV43_3D_M_RT_VERT             0x0204U
 #define NV43_3D_M_RT_FORMAT           0x0208U
 #define NV43_3D_M_COLOR0_PITCH        0x020CU
 #define NV43_3D_M_COLOR0_OFFSET       0x0210U
 #define NV43_3D_M_ZETA_OFFSET         0x0214U
+#define NV43_3D_M_COLOR1_OFFSET       0x0218U
+#define NV43_3D_M_COLOR1_PITCH        0x021CU
 #define NV43_3D_M_RT_ENABLE           0x0220U
 #define NV43_3D_M_ZETA_PITCH          0x022CU
+#define NV43_3D_M_COLOR2_PITCH        0x0280U
+#define NV43_3D_M_COLOR3_PITCH        0x0284U
+#define NV43_3D_M_COLOR2_OFFSET       0x0288U
+#define NV43_3D_M_COLOR3_OFFSET       0x028CU
 #define NV43_3D_M_VIEWPORT_TX_ORIGIN  0x02B8U
+#define NV43_3D_M_VIEWPORT_CLIP_MODE  0x02BCU
 #define NV43_3D_M_VIEWPORT_CLIP_HORIZ 0x02C0U
 #define NV43_3D_M_DITHER_ENABLE       0x0300U
 #define NV43_3D_M_ALPHA_FUNC_ENABLE   0x0304U
@@ -84,6 +97,7 @@ _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_MRT_BLEND_ENABLE    0x036CU
 #define NV43_3D_M_MRT_COLOR_MASK      0x0370U
 #define NV43_3D_M_COLOR_LOGIC_OP_EN   0x0374U
+#define NV43_3D_M_DEPTH_BOUNDS_EN     0x0380U
 #define NV43_3D_M_DEPTH_RANGE_NEAR    0x0394U
 #define NV43_3D_M_LINE_SMOOTH_ENABLE  0x03BCU
 #define NV43_3D_M_SCISSOR_HORIZ       0x08C0U
@@ -105,6 +119,7 @@ _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_VTXBUF0             0x1680U
 #define NV43_3D_M_VTX_CACHE_INVALIDATE 0x1714U
 #define NV43_3D_M_VTXFMT0             0x1740U
+#define NV43_3D_M_QUERY_ENABLE        0x17CCU
 #define NV43_3D_M_VERTEX_BEGIN_END    0x1808U
 #define NV43_3D_M_VB_VERTEX_BATCH     0x1814U
 #define NV43_3D_M_POLYGON_MODE_FRONT  0x1828U
@@ -123,13 +138,19 @@ _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_TEX_NPOT_SIZE0      0x1A18U
 #define NV43_3D_M_FP_CONTROL          0x1D60U
 #define NV43_3D_M_DEPTH_CONTROL       0x1D78U
+#define NV43_3D_M_MULTISAMPLE_CTL     0x1D7CU
+#define NV43_3D_M_ZCULL_ENABLE        0x1D84U
 #define NV43_3D_M_COORD_CONVENTIONS   0x1D88U
 #define NV43_3D_M_PRIM_RESTART_EN     0x1DACU
 #define NV43_3D_M_LINE_STIPPLE_EN     0x1DB4U
 #define NV43_3D_M_ENGINE              0x1E94U
+#define NV43_3D_M_RENDER_ENABLE       0x1E98U
 #define NV43_3D_M_VP_UPLOAD_FROM_ID   0x1E9CU
 #define NV43_3D_M_VP_START_FROM_ID    0x1EA0U
+#define NV43_3D_M_POINT_SPRITE        0x1EE8U
+#define NV43_3D_M_TRANSFORM_TIMEOUT   0x1EF8U
 #define NV43_3D_M_TEX_CACHE_CTL       0x1FD8U
+#define NV43_3D_M_FP_PACKER           0x1FECU
 #define NV43_3D_M_VP_ATTRIB_EN        0x1FF0U
 #define NV43_3D_M_VP_RESULT_EN        0x1FF4U
 
@@ -187,10 +208,10 @@ _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 /* FP_ACTIVE_PROGRAM DMA selector bit and mode. */
 #define NV43_3D_FP_DMA0                 0x00000001U
 #define NV43_3D_ENGINE_FP_VP            0x00000103U
-/* VP_RESULT_EN: COL0 -> bit0, COL1 -> bit2, TEXn (o[7+n]) -> bit(14+n).
- * HPOS (o[0]) is always written. */
+/* VP_RESULT_EN: COL0 (o[1]) -> bit0, COL1 (o[2]) -> bit1,
+ * TEXn (o[7+n]) -> bit(14+n).  HPOS (o[0]) is always written. */
 #define NV43_3D_VP_RESULT_COL0          0x00000001U
-#define NV43_3D_VP_RESULT_COL1          0x00000004U
+#define NV43_3D_VP_RESULT_COL1          0x00000002U
 #define NV43_3D_VP_RESULT_TEX(n)        (0x00004000U << (n))
 #define NV43_3D_VP_RESULT_ALL \
     (NV43_3D_VP_RESULT_COL0 | NV43_3D_VP_RESULT_COL1 | \
@@ -485,6 +506,8 @@ static void nv43_3d_fault(const char* reason) {
     if (g_nv43_3d.faulted) return;
     uint32_t pf_intr = g_regs ? nv43_read(NV43_PFIFO_INTR) : 0U;
     uint32_t pf_cache = g_regs ? nv43_read(NV43_PFIFO_CACHE_STATUS) : 0U;
+    uint32_t pf_get = g_nv43.user ? pdv_mmio_read32(g_nv43.user + NV43_USER_GET) : 0U;
+    uint32_t pf_put = g_nv43.put * 4U;
     uint32_t pg_intr = g_regs ? nv43_read(NV43_PGRAPH_INTR) : 0U;
     uint32_t pg_nstatus = g_regs ? nv43_read(0x400104U) : 0U;
     uint32_t pg_nsource = g_regs ? nv43_read(0x400108U) : 0U;
@@ -511,11 +534,10 @@ static void nv43_3d_fault(const char* reason) {
     nv43_recover_2d_engine();
     nv43_3d_restore_scanout();
     nv43_3d_status_text();
-    klog_info("[NV43] 3D DWM disabled (%s); PFIFO intr=%08x cache=%08x "
-              "PGRAPH intr=%08x nstatus=%08x nsource=%08x class=%04x "
-              "subc=%u mthd=%04x data=%08x; 2D/scanout/cursor preserved",
-              reason, pf_intr, pf_cache, pg_intr, pg_nstatus, pg_nsource,
-              pg_class, pg_subc, pg_mthd, pg_data);
+    klog_info("[NV43] 3D DWM disabled (%s); PFIFO intr=%08x cache=%08x GET=%08x PUT=%08x",
+              reason, pf_intr, pf_cache, pf_get, pf_put);
+    klog_info("[NV43] 3D PGRAPH intr=%08x nstatus=%08x nsource=%08x class=%04x subc=%u mthd=%04x data=%08x",
+              pg_intr, pg_nstatus, pg_nsource, pg_class, pg_subc, pg_mthd, pg_data);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -604,7 +626,7 @@ static void nv43_3d_heap_free(uint32_t off) {
 /* Pass-through vertex program (NV40 VP, 4 dwords per instruction)            */
 /* ------------------------------------------------------------------------- */
 /* One MOV per incoming vertex attribute:
- *   a0 -> o0  (HPOS)   a1 -> o1  (COL0)   a2 -> o3  (COL1)
+ *   a0 -> o0  (HPOS)   a1 -> o1  (COL0)   a2 -> o2  (COL1)
  *   a3 -> o7  (TEX0)   a4 -> o8  (TEX1)   a5 -> o9  (TEX2)
  *   a6 -> o10 (TEX3)   a7 -> o11 (TEX4)
  * The last instruction carries the VP "last instruction" bit (bit 0 of w3). */
@@ -615,7 +637,7 @@ static void nv43_3d_heap_free(uint32_t off) {
 #define NV43_VP_MOV_LAST      0x00000001U
 #define NV43_3D_VP_OUT_HPOS   0U
 #define NV43_3D_VP_OUT_COL0   1U
-#define NV43_3D_VP_OUT_COL1   3U
+#define NV43_3D_VP_OUT_COL1   2U
 #define NV43_3D_VP_OUT_TEX(n) (7U + (uint32_t)(n))
 
 #define NV43_VP_INSTR(attr, dst) \
@@ -753,18 +775,19 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_RT_HORIZ, 3U), w << 16, h << 16, rt_format,
             NV43_3D_P(NV43_3D_M_VIEWPORT_HORIZ, 2U), w << 16, h << 16,
-            NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 1U), 0U,
+            NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 2U), 0U, 0U,
             NV43_3D_P(NV43_3D_M_VIEWPORT_CLIP_HORIZ, 2U),
             (w - 1U) << 16, (h - 1U) << 16,
             /* NV40 3D has no scissor-enable bit: SCISSOR_HORIZ/VERT always
-             * clip the rasteriser.  The object is created without nouveau's
-             * grctx defaults, so both registers reset to 0 (zero-width
-             * scissor = every primitive clipped) until we program the full
-             * render target here.  This was the reason the NV43 DWM
-             * self-test produced an empty readback on real 6600LE silicon. */
+             * clip the rasteriser.  Program the full render target here. */
             NV43_3D_P(NV43_3D_M_SCISSOR_HORIZ, 2U), w << 16, h << 16,
+            /* NV40 PGRAPH validates ALL four MRT surface pitches (>= 64B,
+             * 64B aligned) even when RT_ENABLE selects COLOR0 only; leaving
+             * COLOR1_PITCH at its post-reset 0 triggers PGRAPH INVALID_STATE
+             * with NSOURCE=0x00040000 (DMA_WIDTH_B) on real NV43 silicon. */
             NV43_3D_P(NV43_3D_M_ZETA_PITCH, 1U), pitch,
-            NV43_3D_P(NV43_3D_M_COLOR0_PITCH, 3U), pitch, off, off,
+            NV43_3D_P(NV43_3D_M_COLOR0_PITCH, 5U), pitch, off, off, off, 64U,
+            NV43_3D_P(NV43_3D_M_COLOR2_PITCH, 4U), 64U, 64U, off, off,
             NV43_3D_P(NV43_3D_M_RT_ENABLE, 1U), NV43_3D_RT_ENABLE_COLOR0,
             NV43_3D_P(NV43_3D_M_COORD_CONVENTIONS, 1U), h))
         return 0;
@@ -800,7 +823,7 @@ static int nv43_3d_bind_blend(int on) {
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_BLEND_FUNC_ENABLE, 3U), (uint32_t)on, src, dst,
             NV43_3D_P(NV43_3D_M_BLEND_EQUATION, 1U), eqn,
-            NV43_3D_P(NV43_3D_M_MRT_BLEND_ENABLE, 2U), on ? 0x0EU : 0U, 0xFFF0U))
+            NV43_3D_P(NV43_3D_M_MRT_BLEND_ENABLE, 2U), 0U, 0U))
         return 0;
     g_nv43_3d.cur_blend = (uint32_t)on;
     return 1;
@@ -817,13 +840,14 @@ static int nv43_3d_bind_tex(int unit, uint32_t off, uint32_t w, uint32_t h,
         g_nv43_3d.tex_pitch[unit] == pitch && g_nv43_3d.tex_npot[unit] == npot &&
         g_nv43_3d.tex_filter[unit] == filter)
         return 1;
-    uint32_t lw = (uint32_t)nv43_f32_msb32(w), lh = (uint32_t)nv43_f32_msb32(h);
+    /* NV40_3D TEX_FORMAT uses TEX_NPOT_SIZE (0x1A18) for dimensions and
+     * TEX_SIZE1 (0x1840) for linear pitch; do not write NV30-only log2 size
+     * bits [31:20] into TEX_FORMAT or NV30-only RECT_PITCH into TEX_SWIZZLE. */
     uint32_t fmt = NV43_3D_TEXFMT_FORMAT_A8R8G8B8 | NV43_3D_TEXFMT_LINEAR |
                    NV43_3D_TEXFMT_RECT | NV43_3D_TEXFMT_NO_BORDER |
                    NV43_3D_TEXFMT_DIMS_2D | NV43_3D_TEXFMT_DMA0 |
-                   NV43_3D_TEXFMT_UNK15 | NV43_3D_TEXFMT_MIP_COUNT_1 |
-                   (lw << 20) | (lh << 24);
-    uint32_t swz = (pitch << 16) | NV43_3D_TEXSWZ_IDENTITY;
+                   NV43_3D_TEXFMT_MIP_COUNT_1;
+    uint32_t swz = NV43_3D_TEXSWZ_IDENTITY;
     uint32_t base = NV43_3D_M_TEX_OFFSET0 + (uint32_t)unit * NV43_3D_M_TEX_UNIT_STRIDE;
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(base, 8U), off, fmt,
@@ -859,13 +883,18 @@ static int nv43_3d_emit_static(void) {
         return 0;
 
     /* Select the NV40_3D object on subchannel 7 and bind every DMA slot via
-     * its RAMHT handle (methods 0x0180..0x01FC are translated by PFIFO). */
+     * its RAMHT handle (methods 0x0180..0x01FC are translated by PFIFO).
+     * Binding COLOR1..COLOR3, VTXBUF1, FENCE and QUERY avoids uninitialized
+     * zero DMA slots in PGRAPH after reset without a preloaded grctx. */
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(0x0000U, 1U), NV43_HANDLE_3D,
-            NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 3U), NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 4U), NV43_HANDLE_3D_DMA,
+            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 6U), NV43_HANDLE_3D_DMA,
+            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
-            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 3U), NV43_HANDLE_3D_DMA,
-            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA))
+            NV43_3D_P(NV43_3D_M_DMA_COLOR2, 2U), NV43_HANDLE_3D_DMA,
+            NV43_HANDLE_3D_DMA))
         return 0;
 
     uint32_t f0 = nv43_f32_from_i32(0);
@@ -875,6 +904,8 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_DEPTH_FUNC,         NV43_3D_FUNC_ALWAYS},
         {NV43_3D_M_DEPTH_WRITE_ENABLE, 0U},
         {NV43_3D_M_DEPTH_TEST_ENABLE,  0U},
+        {NV43_3D_M_DEPTH_BOUNDS_EN,    0U},
+        {NV43_3D_M_ZCULL_ENABLE,       0U},
         {NV43_3D_M_STENCIL_ENABLE0,    0U},
         {NV43_3D_M_STENCIL_MASK0,      0xFFU},
         {NV43_3D_M_STENCIL_ENABLE1,    0U},
@@ -896,24 +927,42 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_COLOR_LOGIC_OP_EN,  0U},
         {NV43_3D_M_LINE_SMOOTH_ENABLE, 0U},
         {NV43_3D_M_LINE_STIPPLE_EN,    0U},
+        {NV43_3D_M_POINT_SPRITE,       0U},
+        {NV43_3D_M_QUERY_ENABLE,       0U},
+        {NV43_3D_M_RENDER_ENABLE,      0U},
         /* Full-area scissor until the first emit_rt() narrows it. */
-        {NV43_3D_M_SCISSOR_HORIZ,      4096U << 16},
-        {NV43_3D_M_SCISSOR_VERT,       4096U << 16},
+        {NV43_3D_M_SCISSOR_HORIZ,      4095U << 16},
+        {NV43_3D_M_SCISSOR_VERT,       4095U << 16},
         {NV43_3D_M_PRIM_RESTART_EN,    0U},
         {NV43_3D_M_VERTEX_TWO_SIDE_EN, 0U},
         {NV43_3D_M_VP_CLIP_PLANES_EN,  0U},
         {NV43_3D_M_DEPTH_CONTROL,      0U},
+        /* Enable all 16 sample-coverage bits (post-reset 0 discards samples). */
+        {NV43_3D_M_MULTISAMPLE_CTL,    0xFFFF0000U},
         {NV43_3D_M_COORD_CONVENTIONS,  0U},
         {NV43_3D_M_COLOR_MASK,         0x01010101U},
-        {NV43_3D_M_MRT_COLOR_MASK,     0xFFF0U},
+        {NV43_3D_M_MRT_COLOR_MASK,     0U},
         {NV43_3D_M_MRT_BLEND_ENABLE,   0U},
         {NV43_3D_M_BLEND_FUNC_ENABLE,  0U},
         {NV43_3D_M_ENGINE,             NV43_3D_ENGINE_FP_VP},
+        /* Non-zero XF instruction limit (post-reset 0 aborts vertex programs). */
+        {NV43_3D_M_TRANSFORM_TIMEOUT,  0x0000FFFFU},
+        {NV43_3D_M_FP_PACKER,          0U},
         {NV43_3D_M_VTX_CACHE_INVALIDATE, 0U},
     };
     for (unsigned int i = 0; i < sizeof(disables) / sizeof(disables[0]); ++i)
         if (!NV43_3D_SUBMIT(NV43_3D_P(disables[i].method, 1U), disables[i].value))
             return 0;
+
+    /* Clear TEX_COORD_CONTROL[0..7] and disable all 8 texture units until
+     * bound by nv43_3d_bind_tex(). */
+    if (!NV43_3D_SUBMIT(
+            NV43_3D_P(NV43_3D_M_UNK_0B40, 8U), 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U))
+        return 0;
+    for (uint32_t u = 0; u < 8U; ++u) {
+        uint32_t en = NV43_3D_M_TEX_ENABLE0 + u * NV43_3D_M_TEX_UNIT_STRIDE;
+        if (!NV43_3D_SUBMIT(NV43_3D_P(en, 1U), 0U)) return 0;
+    }
 
     /* Identity viewport: clip space == screen pixels (ORIGIN_NORMAL). */
     if (!NV43_3D_SUBMIT(
@@ -947,12 +996,16 @@ static int nv43_3d_emit_static(void) {
         return 0;
 
     /* Eight float4 vertex streams (pos, COL0, COL1, TEX0..TEX4) with a 128
-     * byte interleaved stride. */
+     * byte interleaved stride; explicitly disable streams 8..15 (size=0). */
     if (!NV43_3D_SUBMIT(
-            NV43_3D_P(NV43_3D_M_VTXFMT0, 8U), NV43_3D_VTXFMT_F32X4,
+            NV43_3D_P(NV43_3D_M_VTXFMT0, 16U), NV43_3D_VTXFMT_F32X4,
             NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4,
             NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4, NV43_3D_VTXFMT_F32X4,
-            NV43_3D_VTXFMT_F32X4))
+            NV43_3D_VTXFMT_F32X4,
+            NV43_3D_VTXFMT_V32_FLOAT, NV43_3D_VTXFMT_V32_FLOAT,
+            NV43_3D_VTXFMT_V32_FLOAT, NV43_3D_VTXFMT_V32_FLOAT,
+            NV43_3D_VTXFMT_V32_FLOAT, NV43_3D_VTXFMT_V32_FLOAT,
+            NV43_3D_VTXFMT_V32_FLOAT, NV43_3D_VTXFMT_V32_FLOAT))
         return 0;
 
     /* Activate fp_solid so the cached program state matches the hardware. */
@@ -1063,6 +1116,7 @@ static int nv43_3d_emit_quad8(int dx0, int dy0, int dx1, int dy1,
     return NV43_3D_SUBMIT(
         NV43_3D_P(NV43_3D_M_VTXBUF0, 8U), slot, slot + 16U, slot + 32U,
         slot + 48U, slot + 64U, slot + 80U, slot + 96U, slot + 112U,
+        NV43_3D_P(NV43_3D_M_VTX_CACHE_INVALIDATE, 1U), 0U,
         NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_TRI_STRIP,
         NV43_3D_P(NV43_3D_M_VB_VERTEX_BATCH, 1U), (3U << 24) | 0U,
         NV43_3D_P(NV43_3D_M_VERTEX_BEGIN_END, 1U), NV43_3D_BEGIN_END_STOP);
@@ -1427,6 +1481,9 @@ static int nv43_3d_surf_upload_rect_locked(pdv_gpu_surf_t s, int dx, int dy,
     }
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
+    for (int u = 0; u < NV43_3D_TEX_UNITS; ++u)
+        if (g_nv43_3d.tex_valid[u] && g_nv43_3d.tex_off[u] == e->off)
+            g_nv43_3d.tex_valid[u] = 0;
     return 1;
 }
 
@@ -1630,9 +1687,10 @@ static int nv43_3d_selftest(void) {
     }
     nv43_3d_surf_t* rte = &g_nv43_3d.surf[rt - 1U];
     uint32_t stride = rte->pitch >> 2;
-    if (ok) ok = nv43_3d_emit_static();
+    if (ok) ok = nv43_3d_emit_static() && nv43_3d_wait_idle();
     if (ok) ok = nv43_3d_emit_rt(rte->off, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
-                                 rte->pitch, PDV_DWM_FMT_ARGB8888);
+                                 rte->pitch, PDV_DWM_FMT_ARGB8888) &&
+                 nv43_3d_wait_idle();
     /* Stage 1: solid fill of the whole 32x32 RT + 16x16 textured quad. */
     if (ok) {
         ok = nv43_3d_draw_solid_impl(0, 0, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,

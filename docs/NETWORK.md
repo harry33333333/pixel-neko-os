@@ -1,4 +1,4 @@
-# 网络（v26A453b）
+# 网络（v26A453c）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -25,7 +25,10 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   `AR_PHY_SWITCH_COM/CHAIN`、链掩码与前端参数）读取、`AR_PHY_CCA` 噪声底加载与
   `AR_PHY_AGC_CONTROL_NF` 校准、正确的 PHY 激活顺序与 RXEOL 恢复，并在 `net/wifi/mlme.c` 中改为
   信道切换完成后再开始 180 ms 被动驻留计时。`poll()` 把收到的信标/探测响应交给内核 802.11 核心，
-  因此被动扫描可以在真实硬件上列出周围网络。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
+  因此被动扫描可以在真实硬件上列出周围网络；v26A453c 修复控制面板 Wi-Fi 页把异步 `WIFI_SCAN`
+  的初始 `count=0` 误判为“未发现热点”的问题，改为轮询 `WIFI_SCAN_GET` 实时展示已发现网络并在
+  进入 Wi-Fi 页时自动加载内核缓存列表，内核 `wifi_scan_*`/`wifi_get_status` 亦补齐 `g_net_lock`
+  锁保护。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
   TX / 加密 / 数据面尚未实现，**仍属于实验性 Wi-Fi 支持**。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /

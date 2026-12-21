@@ -539,20 +539,29 @@ int wifi_scan_start(void) {
 }
 
 int wifi_scan_status(void) {
+    uint64_t flags = spin_lock_irqsave(&g_net_lock);
     wifi_state_t* st = wifi_state_active();
-    if (!st) return 0;
-    return st->mlme.scan_active ? 1 : 0;
+    int active = (st && (st->mlme.scan_active || st->scanning)) ? 1 : 0;
+    spin_unlock_irqrestore(&g_net_lock, flags);
+    return active;
 }
 
 int wifi_scan_count(void) {
+    uint64_t flags = spin_lock_irqsave(&g_net_lock);
     wifi_state_t* st = wifi_state_active();
-    return st ? st->bss_count : 0;
+    int count = st ? st->bss_count : 0;
+    spin_unlock_irqrestore(&g_net_lock, flags);
+    return count;
 }
 
 int wifi_scan_get(int index, char ssid[33], uint8_t* security,
                   int32_t* rssi, uint32_t* channel) {
+    uint64_t flags = spin_lock_irqsave(&g_net_lock);
     wifi_state_t* st = wifi_state_active();
-    if (!st || index < 0 || index >= st->bss_count) return -NEKO_ENOENT;
+    if (!st || index < 0 || index >= st->bss_count) {
+        spin_unlock_irqrestore(&g_net_lock, flags);
+        return -NEKO_ENOENT;
+    }
     const wifi_bss_t* b = &st->bss[index];
     if (ssid) {
         memset(ssid, 0, 33);
@@ -564,6 +573,7 @@ int wifi_scan_get(int index, char ssid[33], uint8_t* security,
     if (security) *security = b->security;
     if (rssi) *rssi = b->rssi;
     if (channel) *channel = b->channel;
+    spin_unlock_irqrestore(&g_net_lock, flags);
     return 0;
 }
 
@@ -715,9 +725,13 @@ int wifi_get_status(wifi_status_t* out) {
     wifi_ensure_init();
     if (!out) return -NEKO_EINVAL;
     memset(out, 0, sizeof(*out));
+    uint64_t flags = spin_lock_irqsave(&g_net_lock);
     out->enabled = g_wifi_enabled;
     wifi_state_t* st = wifi_state_active();
-    if (!st || !st->dev) return 0;
+    if (!st || !st->dev) {
+        spin_unlock_irqrestore(&g_net_lock, flags);
+        return 0;
+    }
     wifi_dev_t* dev = st->dev;
     out->present = dev->present ? 1 : 0;
     out->enabled = g_wifi_enabled ? 1 : 0;
@@ -733,5 +747,6 @@ int wifi_get_status(wifi_status_t* out) {
     out->connecting = st->connecting ? 1 : 0;
     out->last_error = st->last_error;
     out->status = st->last_status;
+    spin_unlock_irqrestore(&g_net_lock, flags);
     return 0;
 }

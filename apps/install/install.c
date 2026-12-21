@@ -473,7 +473,7 @@ static void draw_nt6_backdrop(const pxe_win_surface_t* surf, const installer_t* 
     pxe_fill_rect(surf, 0, 0, surf->width, 4, RGB_COL(0x38BDF8));
     char brand[96];
     snprintf(brand, sizeof(brand), "Pixel Neko OS Setup  |  Build %s",
-             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A453b");
+             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A453c");
     pxe_draw_text_small(surf, 18, 12, brand, RGB_COL(0xE0F2FE));
     if (inst->install_mode) {
         const char* hint = "Use Apple Menu to Restart / Shut Down";
@@ -514,7 +514,7 @@ static void render_step_welcome(const pxe_win_surface_t* surf, const installer_t
     pxe_draw_hline(surf, bx + 16, by + (compact ? 110 : 140), lw - 32, RGB_COL(0x38BDF8));
     char bstr[40];
     snprintf(bstr, sizeof(bstr), inst->zh ? "版本 %s" : "Build %s",
-             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A453b");
+             inst->sysinfo.os_build[0] ? inst->sysinfo.os_build : "26A453c");
     pxe_draw_text_small(surf, bx + (compact ? 16 : 26), by + (compact ? 124 : 156),
                         bstr, RGB_COL(0xE0F2FE));
     char mstr[40];

@@ -194,6 +194,8 @@ static void wifi_refresh_known_select(cpanel_wifi_t* w, const char* keep_ssid) {
     }
 }
 
+static void wifi_sync_scan_state(cpanel_wifi_t* w);
+
 void cpanel_wifi_init(cpanel_wifi_t* w, int zh) {
     memset(w, 0, sizeof(*w));
     w->zh = zh;
@@ -203,6 +205,7 @@ void cpanel_wifi_init(cpanel_wifi_t* w, int zh) {
     wifi_set_status(w, 0, zh ? "就绪" : "Ready");
     wifi_refresh_status(w);
     wifi_refresh_known(w);
+    wifi_sync_scan_state(w);
 }
 
 void cpanel_wifi_on_show(cpanel_wifi_t* w) {
@@ -213,6 +216,7 @@ void cpanel_wifi_on_show(cpanel_wifi_t* w) {
     }
     wifi_refresh_status(w);
     wifi_refresh_known_select(w, keep);
+    wifi_sync_scan_state(w);
 }
 
 static void wifi_add_ap(cpanel_wifi_t* w, const pxe_net_ctrl_t* req) {
@@ -250,15 +254,102 @@ static void wifi_sort_aps(cpanel_wifi_t* w) {
     }
 }
 
+#define WIFI_SCAN_POLL_NS     150000000ULL   /* 150 ms between kernel polls */
+#define WIFI_SCAN_TIMEOUT_NS  25000000000ULL /* 25 s safety timeout */
+
 static void wifi_finish_scan(cpanel_wifi_t* w) {
     w->scanning = 0;
     wifi_sort_aps(w);
     w->scroll_row = 0;
-    char msg[160];
-    snprintf(msg, sizeof(msg),
-             w->zh ? "扫描完成，找到 %d 个热点。" : "Scan complete: %d networks found.",
-             w->ap_count);
-    wifi_set_status(w, 1, msg);
+    if (w->ap_count == 0) {
+        wifi_set_status(w, 1, w->zh ? "扫描完成，未发现热点。"
+                                    : "Scan complete: no networks found.");
+    } else {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 w->zh ? "扫描完成，找到 %d 个热点。" : "Scan complete: %d networks found.",
+                 w->ap_count);
+        wifi_set_status(w, 1, msg);
+    }
+}
+
+/* Pull the current scan table and in-progress flag from the kernel.
+ * Returns 0 on success, or negative error code if the syscall itself failed. */
+static int wifi_pull_scan_results(cpanel_wifi_t* w, int* out_scanning) {
+    if (out_scanning) *out_scanning = 0;
+    pxe_net_ctrl_t req;
+    pxe_net_ctrl_init(&req, PXE_NET_CTRL_WIFI_SCAN_GET);
+    req.index = 0;
+    int rc = pxe_net_ctrl(&req);
+    int still_scanning = req.result ? 1 : 0;
+    uint32_t total = req.count;
+    if (out_scanning) *out_scanning = still_scanning;
+
+    /* When the kernel scan has just started (count == 0), WIFI_SCAN_GET
+     * returns -ENOENT (-2) while still writing req.count and req.result
+     * (scanning flag) back to user space. */
+    if (rc < 0 && total == 0) {
+        if (still_scanning || rc == -2) {
+            w->ap_count = 0;
+            w->scan_total = 0;
+            w->scan_index = 0;
+            return 0;
+        }
+        return rc;
+    }
+
+    if (total > 64u) total = 64u;
+    w->ap_count = 0;
+    if (rc >= 0 && total > 0) {
+        wifi_add_ap(w, &req);
+    }
+    for (uint32_t i = 1; i < total; i++) {
+        pxe_net_ctrl_t item;
+        pxe_net_ctrl_init(&item, PXE_NET_CTRL_WIFI_SCAN_GET);
+        item.index = i;
+        int irc = pxe_net_ctrl(&item);
+        if (irc < 0) break;
+        if (item.result) {
+            still_scanning = 1;
+            if (out_scanning) *out_scanning = 1;
+        }
+        wifi_add_ap(w, &item);
+    }
+    wifi_sort_aps(w);
+    w->scan_total = total;
+    w->scan_index = (uint32_t)w->ap_count;
+    return 0;
+}
+
+static void wifi_sync_scan_state(cpanel_wifi_t* w) {
+    if (!w->wifi_enabled) return;
+    int still_scanning = 0;
+    if (wifi_pull_scan_results(w, &still_scanning) < 0) return;
+    if (still_scanning) {
+        if (!w->scanning) {
+            uint64_t now = pxe_get_time_ns();
+            w->scanning = 1;
+            w->scan_started_ns = now;
+            w->scan_last_poll_ns = now;
+        }
+        if (w->ap_count > 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "正在扫描热点... (已发现 %d 个)"
+                           : "Scanning for networks... (%d found)",
+                     w->ap_count);
+            wifi_set_status(w, 0, msg);
+        } else {
+            wifi_set_status(w, 0, w->zh ? "正在扫描热点..." : "Scanning for networks...");
+        }
+    } else if (w->ap_count > 0) {
+        w->scanning = 0;
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 w->zh ? "扫描完成，找到 %d 个热点。" : "Scan complete: %d networks found.",
+                 w->ap_count);
+        wifi_set_status(w, 1, msg);
+    }
 }
 
 static void wifi_start_scan(cpanel_wifi_t* w) {
@@ -279,60 +370,64 @@ static void wifi_start_scan(cpanel_wifi_t* w) {
         wifi_set_status(w, 2, msg);
         return;
     }
-    uint32_t total = req.count;
-    if (total == 0 && rc > 0) total = (uint32_t)rc;
-    if (total > CPANEL_WIFI_MAX_AP) total = CPANEL_WIFI_MAX_AP;
-    w->scan_total = total;
-    w->scan_index = 0;
+    /* Kernel Wi-Fi scanning runs asynchronously in net-worker across channels.
+     * Keep scanning=1 until WIFI_SCAN_GET reports result==0, rather than
+     * treating the initial count==0 as an empty completed scan. */
     w->ap_count = 0;
+    w->scan_total = req.count;
+    w->scan_index = 0;
     w->scroll_row = 0;
-    if (total == 0) {
-        w->scanning = 0;
-        wifi_set_status(w, 1, w->zh ? "扫描完成，未发现热点。"
-                                    : "Scan complete: no networks found.");
-        return;
-    }
     w->scanning = 1;
+    w->scan_started_ns = pxe_get_time_ns();
+    w->scan_last_poll_ns = 0;
     wifi_set_status(w, 0, w->zh ? "正在扫描热点..." : "Scanning for networks...");
+
+    if (req.result == 0 && req.count > 0) {
+        int still_scanning = 0;
+        if (wifi_pull_scan_results(w, &still_scanning) == 0 && !still_scanning) {
+            wifi_finish_scan(w);
+        }
+    }
 }
 
 int cpanel_wifi_tick(cpanel_wifi_t* w) {
     if (!w->scanning) return 0;
-    if (w->scan_index >= w->scan_total) {
+    uint64_t now = pxe_get_time_ns();
+    if (w->scan_last_poll_ns != 0 &&
+        now >= w->scan_last_poll_ns &&
+        now - w->scan_last_poll_ns < WIFI_SCAN_POLL_NS) {
+        return 0;
+    }
+    w->scan_last_poll_ns = now;
+
+    int prev_count = w->ap_count;
+    int still_scanning = 0;
+    int rc = wifi_pull_scan_results(w, &still_scanning);
+    if (rc < 0) {
+        w->scanning = 0;
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 w->zh ? "读取扫描结果失败 (错误 %d)。"
+                       : "Failed to read scan results (error %d).", rc);
+        wifi_set_status(w, 2, msg);
+        return 1;
+    }
+    if (!still_scanning ||
+        (now >= w->scan_started_ns &&
+         now - w->scan_started_ns >= WIFI_SCAN_TIMEOUT_NS)) {
         wifi_finish_scan(w);
         return 1;
     }
-    int changed = 0;
-    int steps = 0;
-    while (w->scanning && steps < 2) {
-        pxe_net_ctrl_t req;
-        pxe_net_ctrl_init(&req, PXE_NET_CTRL_WIFI_SCAN_GET);
-        req.index = w->scan_index;
-        req.count = w->scan_total;
-        int rc = pxe_net_ctrl(&req);
-        if (rc < 0) {
-            w->scanning = 0;
-            char msg[160];
-            snprintf(msg, sizeof(msg),
-                     w->zh ? "读取扫描结果失败 (错误 %d)。"
-                           : "Failed to read scan results (error %d).", rc);
-            wifi_set_status(w, 2, msg);
-            changed = 1;
-            break;
-        }
-        if (req.count > 0 && req.count < w->scan_total) {
-            w->scan_total = req.count;
-        }
-        wifi_add_ap(w, &req);
-        w->scan_index++;
-        steps++;
-        changed = 1;
-        if (w->scan_total > 0 && w->scan_index >= w->scan_total) {
-            wifi_finish_scan(w);
-            break;
-        }
+    if (w->ap_count != prev_count) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 w->zh ? "正在扫描热点... (已发现 %d 个)"
+                       : "Scanning for networks... (%d found)",
+                 w->ap_count);
+        wifi_set_status(w, 0, msg);
+        return 1;
     }
-    return changed;
+    return 0;
 }
 
 static void wifi_toggle_enabled(cpanel_wifi_t* w) {
@@ -552,9 +647,13 @@ void cpanel_wifi_render(cpanel_wifi_t* w, const pxe_win_surface_t* surf) {
         pxe_draw_text_small(surf, 10, WIFI_HEADER_Y, hdr, PXE_COL_BLACK);
         if (w->scanning) {
             char sp[64];
-            snprintf(sp, sizeof(sp),
-                     w->zh ? "扫描中 %u/%u" : "Scanning %u/%u",
-                     (unsigned)w->scan_index, (unsigned)w->scan_total);
+            if (w->ap_count > 0) {
+                snprintf(sp, sizeof(sp),
+                         w->zh ? "扫描中 (已发现 %d)" : "Scanning (%d found)",
+                         w->ap_count);
+            } else {
+                snprintf(sp, sizeof(sp), "%s", w->zh ? "扫描中..." : "Scanning...");
+            }
             int tw = pxe_text_width_small(sp);
             pxe_draw_text_small(surf, surf->width - 10 - tw, WIFI_HEADER_Y,
                                 sp, PXE_COL_DARK_BLUE);

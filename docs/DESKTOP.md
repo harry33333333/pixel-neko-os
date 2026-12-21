@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453b)
+# Pixel Neko OS Desktop (v26A453c)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -106,22 +106,27 @@ below every window, so a window stacked on top of another window hid the
 lower window's boundary shadow. The per-window shadow uses the same
 `wm_theme_shadow_*` alpha tables as the CPU compositor (also for Neko Crystal).
 
-**NV43 (GeForce 6600LE) 3D validation and 2D fault isolation (v26A453a–v26A453b)** —
+**NV43 (GeForce 6600LE) 3D validation and 2D fault isolation (v26A453a–v26A453c)** —
 v26A453a removed invalid NV20/NV30 method offsets (`0x37c`, `0x1da4`) and added
-PGRAPH fault diagnostics; v26A453b fixes the real hardware fault caught on 6600LE:
-`DMA_*` methods (`0x0180..0x019C`) are translated by PFIFO via RAMHT, so passing
-the raw PRAMIN address `0x1200` caused `PFIFO_INTR` (`CACHE_ERROR`) and wedged
-the shared CACHE1 puller, which later triggered 2D `idle timeout` during modeset.
-`nv43_3d.inc` now registers a dedicated class-`0x003D` (`NV_DMA_IN_MEMORY`) RW
-VRAM DMA object in PRAMIN/RAMHT (`0x80000021 -> 0x1214`), splits
-`VIEWPORT_TX_ORIGIN`/`VIEWPORT_CLIP_HORIZ` to skip the `0x02BC` gap, and fixes
-missing `NV40_FP_OUT_REG(1/2/3)` destination fields in `fp_blur_separable` and
-`fp_crystal_glass`. On any 3D fault, `nv43_3d_fault()` cleanly resets and rebinds
-PFIFO+PGRAPH for 2D, and a lightweight spinlock serializes SMP 2D/3D/modeset
-callers. The host test `scripts/test_nv43.c` now models RAMHT lookup on
-`0x0180..0x01FC`, verifies DMA class `0x003D`, and checks every FP30 output
-register. In addition, the WM forces one full composite for the first window
-present following a mouse-button edge, and the NVIDIA driver descriptor is named
+PGRAPH fault diagnostics; v26A453b registered a dedicated class-`0x003D`
+(`NV_DMA_IN_MEMORY`) RW VRAM DMA object in PRAMIN/RAMHT (`0x80000021 -> 0x1214`),
+fixed `NV40_FP_OUT_REG(1/2/3)` in `fp_blur_separable`/`fp_crystal_glass`, and
+added 2D PFIFO+PGRAPH recovery and SMP serialization. v26A453c fixes the next
+real-hardware PGRAPH fault on 6600LE (`intr=00100000 nstatus=01000000
+INVALID_STATE nsource=00040000 DMA_WIDTH_B`): binds all remaining NV40_3D DMA
+slots (`DMA_COLOR1..3`, `DMA_VTXBUF1`, `DMA_FENCE`, `DMA_QUERY`), programs valid
+64-byte aligned pitches for `COLOR1..3` in `nv43_3d_emit_rt()` (eliminating
+post-reset zero `COLOR1_PITCH`), initializes `ANTI_ALIASING_CONTROL`
+(`0xFFFF0000`), `TRANSFORM_TIMEOUT` (`0x0000FFFF`), `ZCULL_ENABLE`,
+`RENDER_ENABLE`, `FP_PACKER`, `TEX_COORD_CONTROL[0..7]` and unused vertex/texture
+units without relying on a preloaded grctx, strips NV30-only high bits from
+`TEX_FORMAT`/`TEX_SWIZZLE`, fixes the `COL1` VP output/result mapping (`o[2]` /
+`VP_RESULT_EN` bit 1), invalidates the vertex/texture caches properly, and
+splits the fault diagnostic log into two lines so `mthd`/`data` are never
+truncated by `LOG_LINE_SIZE`. The host test `scripts/test_nv43.c` verifies all
+DMA bindings, MRT pitches, NV40 texture encodings, and `COL1` VP routing. In
+addition, the WM forces one full composite for the first window present
+following a mouse-button edge, and the NVIDIA driver descriptor is named
 `NVIDIA PCIe GPU`.
 
 ## Live mode
