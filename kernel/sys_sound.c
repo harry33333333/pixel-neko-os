@@ -38,6 +38,7 @@
 #include "ui_compat.h"
 #include "vfs.h"
 #include "wm.h"
+#include "compositor_gpu.h"
 
 #ifndef PXE_SOUND_WAV
 #define PXE_SOUND_WAV    0u
@@ -676,6 +677,13 @@ static void snd_draw_power_screen(int is_reboot) {
     font_draw_text(backbuffer, (screen_w - zh_w) / 2, ty, zh, 14);
     font_draw_text(backbuffer, (screen_w - en_w * 8) / 2, ty + 24, en, 14);
     copy_fullscreen_to_lfb(backbuffer);
+    /* In Tier 2 the SVGA3D STDU scanout shows the GPU Back RT, not the CPU
+     * backbuffer/LFB.  Present this shutdown screen through the GPU too so
+     * the yellow "正在关机…" / "Shutting down..." hint stays visible. */
+    if (wm_gpu_compositor_is_active()) {
+        (void)wm_gpu_compositor_present_cpu_frame(backbuffer, screen_w, screen_h,
+                                                  screen_pitch);
+    }
 }
 
 static void snd_play_preloaded(int is_reboot) {

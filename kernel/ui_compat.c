@@ -18,6 +18,11 @@
 #include "vfs.h"
 #include "wm.h"
 
+/* wm/compositor_gpu.c: when the Tier 2 GPU compositor owns the SVGA3D STDU
+ * scanout the software cursor must be drawn by its GPU frame, not into the
+ * legacy CPU backbuffer. */
+extern int wm_gpu_compositor_is_active(void);
+
 #define UI_MIN_WIDTH 640
 #define UI_MIN_HEIGHT 480
 #define UI_BOOT_FALLBACK_BYTES (1024U * 768U * 2U)
@@ -825,13 +830,17 @@ void ui_desktop_poll(void) {
 
     bool full_sync = g_cursor_invalidated || (wm_need_mouse_reset() != 0);
     bool use_hw_cursor = ui_update_hardware_cursor();
-    bool moved = !use_hw_cursor && ((!had_cursor) || (g_mouse_x != prev_mx) || (g_mouse_y != prev_my));
+    /* Crystal/Tier 2: the GPU compositor renders the cursor into the surface
+     * the monitor actually scans out, so do not also draw it into the CPU
+     * backbuffer (invisible at best, a stale ghost after a fallback). */
+    bool sw_cursor = !use_hw_cursor && !wm_gpu_compositor_is_active();
+    bool moved = sw_cursor && ((!had_cursor) || (g_mouse_x != prev_mx) || (g_mouse_y != prev_my));
 
     if (!full_sync) {
         if (had_drag_box && (box_changed || moved)) {
             ui_sync_drag_box_to_lfb(backbuffer, prev_bx, prev_by, prev_bw, prev_bh);
         }
-        if (!use_hw_cursor && (moved || box_changed) && had_cursor) {
+        if (sw_cursor && (moved || box_changed) && had_cursor) {
             copy_rect_to_lfb(backbuffer, prev_mx, prev_my, CURSOR_W, CURSOR_H);
         }
     }
@@ -845,7 +854,7 @@ void ui_desktop_poll(void) {
         g_drag_bh = bh;
     }
 
-    if (!use_hw_cursor) ui_draw_cursor(backbuffer);
+    if (sw_cursor) ui_draw_cursor(backbuffer);
 
     if (full_sync) {
         int dx, dy, dw, dh;
@@ -859,7 +868,7 @@ void ui_desktop_poll(void) {
         if (has_drag_box && (box_changed || moved)) {
             ui_sync_drag_box_to_lfb(backbuffer, bx, by, bw, bh);
         }
-        if (!use_hw_cursor && (moved || box_changed)) {
+        if (sw_cursor && (moved || box_changed)) {
             copy_rect_to_lfb(backbuffer, g_mouse_x, g_mouse_y, CURSOR_W, CURSOR_H);
         }
     }

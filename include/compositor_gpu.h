@@ -115,6 +115,12 @@ typedef struct {
     const char* hint_text;
     int notice_x, notice_y;
     const char* notice_text;
+    /* Volume popup (top-bar tray): real-time blurred panel + ARGB controls,
+     * rendered by the GPU pipeline instead of forcing a CPU Tier 1 frame. */
+    int vol_popup_open;
+    int vol_x, vol_y, vol_w, vol_h;
+    int vol_level, vol_muted, vol_drag;
+    const char* vol_mute_label;
     int close_anim_count;
     wm_gpu_close_anim_t close_anims[WM_GPU_MAX_CLOSE_ANIMS];
     int window_count;
@@ -153,6 +159,10 @@ int  wm_gpu_compositor_render(const wm_gpu_scene_t* scene);
  * active tier, so the GPU scanout keeps showing the desktop). */
 int  wm_gpu_compositor_present_cpu_frame(const uint8_t* pixels, int w, int h,
                                          int pitch);
+
+/* Software cursor owned by the GPU compositor.  Returns 1 when the cursor
+ * position/visibility changed and the caller should schedule a GPU frame. */
+int  wm_gpu_compositor_set_cursor(int x, int y, int visible);
 
 /* Implemented in wm/wm.c: non-blocking top system notification banner. */
 void wm_notify_gpu_degrade(const char* reason);

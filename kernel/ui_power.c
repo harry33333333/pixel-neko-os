@@ -7,6 +7,7 @@
 #include "port.h"
 #include "sys_sound.h"
 #include "wm.h"
+#include "compositor_gpu.h"
 
 /* Global shutdown latch (see include/power.h). Latched before any audio or
  * ACPI work so the scheduler stops handing the CPU to Ring 3 / WM threads. */
@@ -70,6 +71,10 @@ void sys_shutdown(void) {
     int ty = (screen_h - 16) / 2;
     font_draw_text(backbuffer, tx, ty, msg, 14);
     copy_fullscreen_to_lfb(backbuffer);
+    if (wm_gpu_compositor_is_active()) {
+        (void)wm_gpu_compositor_present_cpu_frame(backbuffer, screen_w, screen_h,
+                                                  screen_pitch);
+    }
 
     __asm__ volatile ("cli");
     for (;;) __asm__ volatile ("hlt");

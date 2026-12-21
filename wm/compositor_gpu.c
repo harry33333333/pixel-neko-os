@@ -39,6 +39,7 @@
 #include "heap.h"
 #include "log.h"
 #include "string.h"
+#include "ui_cursor_shape.h"
 
 extern int screen_bpp;
 
@@ -85,6 +86,13 @@ typedef struct {
     int prev_popup_h[WM_GPU_MAX_POPUPS];
     int prev_notice_valid;
     int prev_notice_x, prev_notice_y, prev_notice_w, prev_notice_h;
+    int prev_vol_valid;
+    int prev_vol_x, prev_vol_y, prev_vol_w, prev_vol_h;
+    /* Software cursor rendered by the GPU pipeline (the SVGA3D scanout is no
+     * longer the CPU backbuffer once Crystal is active). */
+    pdv_gpu_surf_t cursor_surf;
+    int cursor_x, cursor_y, cursor_visible;
+    int cursor_shown_x, cursor_shown_y, cursor_shown_visible;
     struct { int valid; int x, y, w, h; } prev_title[WM_GPU_MAX_WINDOWS];
     struct { int valid; int x, y, w, h, sh; } prev_shadow[WM_GPU_MAX_WINDOWS];
 } gpu_state_t;
@@ -288,6 +296,7 @@ static void gpu_destroy_fixed(void) {
         if (g_gpu.icons_surf) ops->surf_destroy(g_gpu.icons_surf);
         if (g_gpu.bg_surf) ops->surf_destroy(g_gpu.bg_surf);
         if (g_gpu.back_rt) ops->surf_destroy(g_gpu.back_rt);
+        if (g_gpu.cursor_surf) ops->surf_destroy(g_gpu.cursor_surf);
     }
     memset(g_gpu.wins, 0, sizeof(g_gpu.wins));
     g_gpu.back_rt = 0;
@@ -295,6 +304,10 @@ static void gpu_destroy_fixed(void) {
     g_gpu.icons_surf = 0;
     g_gpu.shadow_surf = 0;
     g_gpu.ui_surf = 0;
+    g_gpu.cursor_surf = 0;
+    g_gpu.cursor_shown_x = -1;
+    g_gpu.cursor_shown_y = -1;
+    g_gpu.cursor_shown_visible = 0;
     g_gpu.surf_w = 0;
     g_gpu.surf_h = 0;
     g_gpu.have_bg = 0;
@@ -305,6 +318,7 @@ static void gpu_destroy_fixed(void) {
     g_gpu.prev_menubar_h = 0;
     g_gpu.prev_popup_count = 0;
     g_gpu.prev_notice_valid = 0;
+    g_gpu.prev_vol_valid = 0;
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
         g_gpu.prev_title[i].valid = 0;
         g_gpu.prev_shadow[i].valid = 0;
@@ -364,6 +378,27 @@ static int gpu_clear_surface(pdv_gpu_surf_t surf, int w, int h) {
     return gpu_zero_rect(surf, 0, 0, w, h);
 }
 
+/* 12x17 ARGB software cursor uploaded once per surface generation. */
+static int gpu_init_cursor_surface(const pdv_dwm_ops_t* ops) {
+    if (!ops) return 0;
+    g_gpu.cursor_surf = ops->surf_create(CURSOR_W, CURSOR_H, PDV_DWM_FMT_ARGB8888);
+    if (!g_gpu.cursor_surf) return 0;
+    uint32_t px[CURSOR_H * CURSOR_W];
+    memset(px, 0, sizeof(px));
+    for (int y = 0; y < CURSOR_H; y++) {
+        for (int x = 0; x < CURSOR_W; x++) {
+            char c = ui_cursor_shape[y][x];
+            if (c == 'X') px[(size_t)y * CURSOR_W + (size_t)x] = 0xFF000000u;
+            else if (c == '.') px[(size_t)y * CURSOR_W + (size_t)x] = 0xFFFFFFFFu;
+        }
+    }
+    if (!ops->surf_upload_rect(g_gpu.cursor_surf, 0, 0, px, CURSOR_W * 4,
+                               CURSOR_W, CURSOR_H)) {
+        return 0;
+    }
+    return 1;
+}
+
 static int gpu_ensure_fixed(int sw, int sh) {
     if (!g_gpu.strip || g_gpu.surf_w != sw || g_gpu.surf_h != sh) {
         if (!gpu_ensure_staging(sw)) return 0;
@@ -387,6 +422,7 @@ static int gpu_ensure_fixed(int sw, int sh) {
     if (!g_gpu.shadow_surf) goto fail;
     g_gpu.ui_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_ARGB8888);
     if (!g_gpu.ui_surf) goto fail;
+    if (!gpu_init_cursor_surface(ops)) goto fail;
     if (!gpu_clear_surface(g_gpu.shadow_surf, sw, sh)) goto fail;
     if (!gpu_clear_surface(g_gpu.ui_surf, sw, sh)) goto fail;
     g_gpu.have_bg = 0;
@@ -416,6 +452,18 @@ int wm_gpu_compositor_is_active(void) {
     if (screen_bpp != 32) return 0;
     if (!wm_gpu_compositor_is_ready()) return 0;
     return wm_theme_get_active_tier() == WM_THEME_NEKO_CRYSTAL ? 1 : 0;
+}
+
+int wm_gpu_compositor_set_cursor(int x, int y, int visible) {
+    visible = visible ? 1 : 0;
+    int changed = (visible != g_gpu.cursor_visible) ||
+                  (visible && (x != g_gpu.cursor_x || y != g_gpu.cursor_y));
+    g_gpu.cursor_visible = visible;
+    if (visible) {
+        g_gpu.cursor_x = x;
+        g_gpu.cursor_y = y;
+    }
+    return changed;
 }
 
 static void gpu_degrade(const char* reason) {
@@ -769,6 +817,11 @@ static void gpu_clear_prev_overlays(void) {
                             g_gpu.prev_notice_h);
         g_gpu.prev_notice_valid = 0;
     }
+    if (g_gpu.prev_vol_valid) {
+        (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_vol_x, g_gpu.prev_vol_y,
+                            g_gpu.prev_vol_w, g_gpu.prev_vol_h);
+        g_gpu.prev_vol_valid = 0;
+    }
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
         if (g_gpu.prev_title[i].valid) {
             (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_title[i].x,
@@ -883,6 +936,80 @@ static void gpu_render_title_strip(const wm_gpu_scene_t* sc,
     }
 }
 
+/* Volume popup content (text, slider, mute button) uploaded as ARGB overlay.
+ * The blurred glass panel itself is drawn by gpu_draw_frame(). */
+static int gpu_build_volume_overlay(const wm_gpu_scene_t* sc) {
+    if (!sc->vol_popup_open || sc->vol_w <= 0 || sc->vol_h <= 0) return 1;
+    const pdv_dwm_ops_t* ops = gpu_ops();
+    if (!ops || !g_gpu.strip) return 0;
+    int w = sc->vol_w, h = sc->vol_h;
+    if ((size_t)w * (size_t)h * 4u > g_gpu.strip_cap) return 0;
+    uint32_t* strip = (uint32_t*)g_gpu.strip;
+    memset(strip, 0, (size_t)w * (size_t)h * 4u);
+    char txt[12];
+    int volume = gpu_clamp_int(sc->vol_level, 0, 100);
+    if (sc->vol_muted) {
+        txt[0] = 'M'; txt[1] = 'U'; txt[2] = 'T'; txt[3] = 'E'; txt[4] = '\0';
+    } else if (volume == 100) {
+        txt[0] = '1'; txt[1] = '0'; txt[2] = '0'; txt[3] = '%'; txt[4] = '\0';
+    } else {
+        txt[0] = (char)('0' + volume / 10);
+        txt[1] = (char)('0' + volume % 10);
+        txt[2] = '%'; txt[3] = '\0';
+    }
+    int size = sc->menu_font_px > 0 ? sc->menu_font_px : 13;
+    uint32_t flags = FONT_FLAG_NONE;
+    if (screen_bpp >= 24) flags |= FONT_FLAG_CLEARTYPE;
+    else flags |= FONT_FLAG_GRAYSCALE;
+    gpu_overlay_text(strip, w, w, h, 13, 6, w - 16, txt, 0x001E1E28u, size, flags, 1);
+
+    int track_x = 24, track_y = 28, track_w = 8, track_h = 78;
+    int eff = sc->vol_muted ? 0 : volume;
+    int thumb_y = track_y + track_h - 1 - (eff * (track_h - 1) + 50) / 100;
+    gpu_overlay_rect(strip, w, w, h, track_x + 1, track_y, track_w - 2, track_h,
+                     0x40000000u);
+    gpu_overlay_rect(strip, w, w, h, track_x + 2, track_y + 1, track_w - 4,
+                     track_h - 2, 0x50FFFFFFu);
+    if (eff > 0) {
+        int fill_top = thumb_y;
+        if (fill_top < track_y + 1) fill_top = track_y + 1;
+        int fill_h = (track_y + track_h - 1) - fill_top;
+        if (fill_h > 0) {
+            gpu_overlay_rect(strip, w, w, h, track_x + 2, fill_top, track_w - 4,
+                             fill_h, 0xE03A86E8u);
+        }
+    }
+    int ty0 = thumb_y - 4;
+    if (ty0 < track_y) ty0 = track_y;
+    if (ty0 + 9 > track_y + track_h) ty0 = track_y + track_h - 9;
+    gpu_overlay_rect(strip, w, w, h, track_x - 5, ty0, track_w + 10, 9,
+                     sc->vol_drag ? 0xF0FFFFFFu : 0xE0E8E8F2u);
+    gpu_overlay_rect(strip, w, w, h, track_x - 5, ty0, track_w + 10, 1, 0x90FFFFFFu);
+    gpu_overlay_rect(strip, w, w, h, track_x - 5, ty0 + 8, track_w + 10, 1, 0x40505060u);
+
+    int bx = 5, by = 114;
+    uint32_t border = 0xFF1A1A24u;
+    uint32_t fill = sc->vol_muted ? 0xD0D87070u : 0xE8FFFFFFu;
+    gpu_overlay_rect(strip, w, w, h, bx, by, 46, 22, border);
+    gpu_overlay_rect(strip, w, w, h, bx + 1, by + 1, 44, 20, fill);
+    const char* label = sc->vol_mute_label ? sc->vol_mute_label : "Mute";
+    int lw = font_measure_text_ttf(label, 13, flags);
+    int lx = bx + (46 - lw) / 2;
+    gpu_overlay_text(strip, w, w, h, lx, by + 3, 46, label,
+                     sc->vol_muted ? 0x00FFFFFFu : 0x001A1A24u, 13, flags, 0);
+
+    if (!ops->surf_upload_rect(g_gpu.ui_surf, sc->vol_x, sc->vol_y, strip,
+                               w * 4, w, h)) {
+        return 0;
+    }
+    g_gpu.prev_vol_valid = 1;
+    g_gpu.prev_vol_x = sc->vol_x;
+    g_gpu.prev_vol_y = sc->vol_y;
+    g_gpu.prev_vol_w = w;
+    g_gpu.prev_vol_h = h;
+    return 1;
+}
+
 static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
     const pdv_dwm_ops_t* ops = gpu_ops();
     if (!ops || !g_gpu.strip) return 0;
@@ -914,6 +1041,22 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
                              (ml->enabled ? 0x001E1E28u : 0x008A8A94u);
             gpu_overlay_text(strip, sw, sw, mb_h, ml->text_x, ml->text_y, 0,
                              ml->label, color, menu_size, mflags, 0);
+        }
+        /* Neko rainbow logo: same 12x12 palette-index block the CPU menubar
+         * draws at x=10..22 (palette 1..6: blue, green, teal, maroon,
+         * purple, brown). */
+        {
+            static const uint32_t logo_rgb[6] = {
+                0xFF000080u, 0xFF008000u, 0xFF008080u,
+                0xFF800000u, 0xFF800080u, 0xFF804000u
+            };
+            int ly0 = (mb_h - 12) / 2;
+            for (int yy = 0; yy < 12; yy++) {
+                int idx = (((ly0 + yy) / 2) % 6);
+                if (ly0 + yy < 0 || ly0 + yy >= mb_h) continue;
+                gpu_overlay_rect(strip, sw, sw, mb_h, 10, ly0 + yy, 12, 1,
+                                 logo_rgb[idx]);
+            }
         }
         /* Fullscreen hint */
         if (sc->hint_text && sc->hint_text[0]) {
@@ -998,6 +1141,8 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
         g_gpu.prev_menubar_w = sw;
         g_gpu.prev_menubar_h = mb_h;
     }
+
+    if (!gpu_build_volume_overlay(sc)) return 0;
 
     /* Opened-app notice (drawn below the menubar on the UI overlay). */
     if (sc->notice_text && sc->notice_text[0] && sc->notice_y >= 0 &&
@@ -1283,8 +1428,27 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
     }
 
     /* Step 4/5 overlay: title text/beads, menubar text/tray, menu items */
+    /* Step 5c: volume popup glass (GPU path).  The content of the popup is
+     * part of the ui_surf overlay uploaded by gpu_build_volume_overlay(). */
+    if (sc->vol_popup_open && sc->vol_w > 0 && sc->vol_h > 0) {
+        int op = gpu_clamp_int(sc->glass_opacity, 35, 100);
+        int alpha = (op * 255) / 100;
+        uint32_t tint_argb = ((uint32_t)alpha << 24) | (sc->glass_color & 0x00FFFFFFu);
+        ops->draw_crystal_glass(sc->vol_x, sc->vol_y, sc->vol_w, sc->vol_h,
+                                sc->corner_radius > 0 ? sc->corner_radius : 5,
+                                tint_argb, 8u, 0u);
+    }
+
     if (g_gpu.ui_surf) {
         ops->draw_quad_tex(g_gpu.ui_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
+    }
+    /* Software cursor is the last overlay of the GPU frame: the SVGA3D STDU
+     * scanout shows the Back RT, not the CPU backbuffer the legacy cursor
+     * path draws into. */
+    if (g_gpu.cursor_surf && g_gpu.cursor_visible) {
+        ops->draw_quad_tex(g_gpu.cursor_surf, 0, 0, CURSOR_W, CURSOR_H,
+                           g_gpu.cursor_x, g_gpu.cursor_y, CURSOR_W, CURSOR_H,
                            0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
     }
 
@@ -1310,6 +1474,12 @@ int wm_gpu_compositor_render(const wm_gpu_scene_t* sc) {
     /* Decide whether anything changed since the last presented frame. */
     int need = sc->full_redraw || !g_gpu.presented_once || !g_gpu.prev_valid ||
                g_gpu.force_full_next;
+    if (g_gpu.cursor_visible != g_gpu.cursor_shown_visible ||
+        (g_gpu.cursor_visible &&
+         (g_gpu.cursor_x != g_gpu.cursor_shown_x ||
+          g_gpu.cursor_y != g_gpu.cursor_shown_y))) {
+        need = 1;
+    }
     if (!need) {
         for (int k = 0; k < sc->window_count; k++) {
             const wm_gpu_window_t* w = &sc->windows[k];
@@ -1336,6 +1506,9 @@ int wm_gpu_compositor_render(const wm_gpu_scene_t* sc) {
         g_gpu.force_full_next = 0;
     }
     if (!gpu_draw_frame(sc)) return 0;
+    g_gpu.cursor_shown_x = g_gpu.cursor_x;
+    g_gpu.cursor_shown_y = g_gpu.cursor_y;
+    g_gpu.cursor_shown_visible = g_gpu.cursor_visible;
     return 1;
 }
 
@@ -1363,7 +1536,15 @@ int wm_gpu_compositor_present_cpu_frame(const uint8_t* pixels, int w, int h,
     ops->draw_quad_solid(0, 0, w, h, 0xFF000000u);
     ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, w, h, 0, 0, w, h, 0xFFFFFFFFu, 0u);
     if (ops->has_faulted()) { gpu_degrade("fault during cpu frame"); return 0; }
+    if (g_gpu.cursor_surf && g_gpu.cursor_visible) {
+        ops->draw_quad_tex(g_gpu.cursor_surf, 0, 0, CURSOR_W, CURSOR_H,
+                           g_gpu.cursor_x, g_gpu.cursor_y, CURSOR_W, CURSOR_H,
+                           0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
+    }
     if (!ops->frame_present(1)) { gpu_degrade("frame_present failed/timeout"); return 0; }
+    g_gpu.cursor_shown_x = g_gpu.cursor_x;
+    g_gpu.cursor_shown_y = g_gpu.cursor_y;
+    g_gpu.cursor_shown_visible = g_gpu.cursor_visible;
     g_gpu.presented_once = 1;
     g_gpu.force_full_next = 1;
     return 1;

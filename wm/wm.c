@@ -3405,7 +3405,6 @@ static int wm_gpu_cpu_overlay_required(void) {
     if (power_confirm || crash_dialog_active || r0_confirm_active ||
         uninit_dialog_active) return 1;
     if (desktop_rename_active || alt_tab_active || ime_has_composition()) return 1;
-    if (volume_popup_open || volume_drag_active) return 1;
     if (desktop_menu_mode) return 1;
     return 0;
 }
@@ -3787,6 +3786,21 @@ static int wm_gpu_build_scene(wm_gpu_scene_t* sc, int full_redraw) {
             cc++;
         }
         sc->close_anim_count = cc;
+    }
+    /* Volume popup: drawn by the GPU pipeline (blurred glass + ARGB overlay)
+     * so switching it on no longer forces a CPU Tier 1 frame. */
+    if (volume_popup_open) {
+        int vx = 0, vy = 0, vw = 0, vh = 0;
+        notification_volume_panel(&vx, &vy, &vw, &vh);
+        sc->vol_popup_open = 1;
+        sc->vol_x = vx;
+        sc->vol_y = vy;
+        sc->vol_w = vw;
+        sc->vol_h = vh;
+        sc->vol_level = audio_get_volume();
+        sc->vol_muted = audio_is_muted() ? 1 : 0;
+        sc->vol_drag = volume_drag_active ? 1 : 0;
+        sc->vol_mute_label = WM_TR("静音", "Mute");
     }
     return 1;
 }
@@ -4477,6 +4491,12 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     if (dt < 0) dt = 0;
     g_mouse_x = mx;
     g_mouse_y = my;
+    /* Tier 2 owns the only visible scanout, so its GPU frame draws the
+     * software cursor.  Schedule a new GPU frame whenever the pointer moves. */
+    if (wm_gpu_compositor_set_cursor(mx, my, 1) &&
+        wm_gpu_compositor_is_active()) {
+        g_gpu_client_dirty = 1;
+    }
 
     if (global_tick != last_status_tick) {
         last_status_tick = global_tick;

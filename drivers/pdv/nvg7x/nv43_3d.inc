@@ -79,6 +79,8 @@
 #define NV43_3D_M_NORMALIZE_ENABLE    0x037CU
 #define NV43_3D_M_DEPTH_RANGE_NEAR    0x0394U
 #define NV43_3D_M_LINE_SMOOTH_ENABLE  0x03BCU
+#define NV43_3D_M_SCISSOR_HORIZ       0x08C0U
+#define NV43_3D_M_SCISSOR_VERT        0x08C4U
 #define NV43_3D_M_FP_ACTIVE_PROGRAM   0x08E4U
 #define NV43_3D_M_VIEWPORT_HORIZ      0x0A00U
 #define NV43_3D_M_VIEWPORT_VERT       0x0A04U
@@ -714,6 +716,13 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
             NV43_3D_P(NV43_3D_M_VIEWPORT_HORIZ, 2U), w << 16, h << 16,
             NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 4U), 0U, 0U,
             (w - 1U) << 16, (h - 1U) << 16,
+            /* NV40 3D has no scissor-enable bit: SCISSOR_HORIZ/VERT always
+             * clip the rasteriser.  The object is created without nouveau's
+             * grctx defaults, so both registers reset to 0 (zero-width
+             * scissor = every primitive clipped) until we program the full
+             * render target here.  This was the reason the NV43 DWM
+             * self-test produced an empty readback on real 6600LE silicon. */
+            NV43_3D_P(NV43_3D_M_SCISSOR_HORIZ, 2U), w << 16, h << 16,
             NV43_3D_P(NV43_3D_M_ZETA_PITCH, 1U), pitch,
             NV43_3D_P(NV43_3D_M_COLOR0_PITCH, 3U), pitch, off, off,
             NV43_3D_P(NV43_3D_M_RT_ENABLE, 1U), NV43_3D_RT_ENABLE_COLOR0,
@@ -848,6 +857,9 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_NORMALIZE_ENABLE,   0U},
         {NV43_3D_M_LINE_SMOOTH_ENABLE, 0U},
         {NV43_3D_M_LINE_STIPPLE_EN,    0U},
+        /* Full-area scissor until the first emit_rt() narrows it. */
+        {NV43_3D_M_SCISSOR_HORIZ,      4096U << 16},
+        {NV43_3D_M_SCISSOR_VERT,       4096U << 16},
         {NV43_3D_M_PRIM_RESTART_EN,    0U},
         {NV43_3D_M_VERTEX_TWO_SIDE_EN, 0U},
         {NV43_3D_M_VP_CLIP_PLANES_EN,  0U},

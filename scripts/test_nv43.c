@@ -55,6 +55,7 @@ static struct {
     uint32_t dma_notify, dma_tex0, dma_tex1, dma_col0, dma_zeta, dma_vtx0;
     uint32_t fp, fp_control;
     uint32_t color0_off, color0_pitch, rt_fmt, rt_w, rt_h;
+    uint32_t scissor_x, scissor_y, scissor_w, scissor_h;
     uint32_t tex_off[2], tex_fmt[2], tex_en[2], tex_swz[2], tex_size1[2];
     uint32_t tex_filter[2], tex_npot[2];
     uint32_t vtxbuf[8], vtxfmt[16];
@@ -88,6 +89,13 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_RT_HORIZ) emu.rt_w = v >> 16;
     else if (method == NV43_3D_M_RT_VERT) emu.rt_h = v >> 16;
     else if (method == NV43_3D_M_RT_FORMAT) emu.rt_fmt = v;
+    else if (method == NV43_3D_M_SCISSOR_HORIZ) {
+        emu.scissor_x = v & 0xFFFFU;
+        emu.scissor_w = v >> 16;
+    } else if (method == NV43_3D_M_SCISSOR_VERT) {
+        emu.scissor_y = v & 0xFFFFU;
+        emu.scissor_h = v >> 16;
+    }
     else if (method == NV43_3D_M_COLOR0_PITCH) emu.color0_pitch = v;
     else if (method == NV43_3D_M_COLOR0_OFFSET) {
         emu.color0_off = v;
@@ -1019,6 +1027,11 @@ static void test_3d_object_and_selftest(void) {
     assert(g_nv43_3d.active && g_nv43_3d.selftest_done && g_nv43_3d.blur_ready &&
            !g_nv43_3d.faulted);
     assert(strstr(log_buf, "[NV43] 3D DWM self-test PASS (solid/tex/blur/crystal_glass)") != NULL);
+    /* The NV40 3D object has no scissor-enable bit and no grctx defaults:
+     * every render target must program SCISSOR_HORIZ/VERT to its full
+     * rectangle, otherwise the zero-initialised scissor clips every pixel. */
+    assert(emu.scissor_x == 0U && emu.scissor_y == 0U &&
+           emu.scissor_w == NV43_3D_SELF_SIZE && emu.scissor_h == NV43_3D_SELF_SIZE);
     assert(strstr(g_status, "3D DWM") != NULL);
     assert(nv43_3d_get_ops() != NULL);
     /* The DDK display driver exposes the DWM ops through get_dwm_ops(). */
