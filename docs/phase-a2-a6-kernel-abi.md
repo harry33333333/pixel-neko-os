@@ -81,6 +81,17 @@ Wrappers: `pxe_get_unix_time_ms`, `pxe_time_get_tz_offset_min`,
 TLS certificate validation and Cookie `Expires`/`Max-Age` must use
 `pxe_get_unix_time_ms()` (UTC), not `pxe_get_rtc_time()`.
 
+**CMOS RTC is local time (v26A452f):** the BIOS RTC stores **local wall
+time**, not UTC.  At boot `time_init_local()` seeds the UTC base as
+`RTC fields − timezone offset`, so with the default UTC+8 the desktop clock
+shows exactly the BIOS time (before v26A452f the RTC was treated as UTC and
+the +8 offset was added on display, showing the BIOS time 8 hours ahead).
+After a successful `pxe_time_set_timezone` / `pxe_time_set_tz_offset_min`,
+`pxe_time_set_unix_ms` or an SNTP correction the kernel calls
+`pxe_kern_sync_rtc_from_local()` and writes the new
+`local = UTC + offset` fields back to the CMOS RTC (24-hour mode, BCD or
+binary as configured), so the BIOS time stays aligned across reboots.
+
 Timezone is persisted in `system\PIXEL.pse` (v2, appends `tz_offset_min`,
 `tz_valid`, `tz_name[24]` before the CRC; v1 records remain readable and load
 the default Asia/Shanghai).  Kernel SNTP: `kernel/time/sntp.c`; RTC time logic:

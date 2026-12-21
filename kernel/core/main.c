@@ -690,13 +690,14 @@ void kmain(void) {
                blkdev_count(), g_partition_count);
     settings_init();
     {
-        /* Phase A4: seed the kernel UTC clock from the CMOS RTC (UTC). */
+        /* The CMOS RTC stores BIOS local time in the configured timezone
+         * (default UTC+8): seed the UTC base as local - tz offset. */
         pxe_rtc_time_t rtc;
         memset(&rtc, 0, sizeof(rtc));
         if (pxe_kern_get_rtc_raw(&rtc) == 0) {
-            time_init(rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second);
+            time_init_local(rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second);
         } else {
-            time_init(2026, 1, 1, 0, 0, 0);
+            time_init_local(2026, 1, 1, 0, 0, 0);
         }
     }
     font_cjk_init();

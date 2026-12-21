@@ -10,6 +10,11 @@
 #define XHCI_MAX_SLOTS 32
 #define XHCI_MAX_PORTS 256
 #define XHCI_RING_SIZE 256
+/* Interrupt IN: after this many consecutive failed transfers on one endpoint
+ * stop polling it (the device is broken or its descriptor is unusable; the
+ * old code reconfigured + retried forever, flooding the log and lagging the
+ * desktop).  A successful transfer resets the counter. */
+#define XHCI_INTR_ERROR_LIMIT 8
 #define XHCI_EVENT_RING_SIZE 4096
 #define XHCI_ARENA_SIZE (8u * 1024u * 1024u)
 #define XHCI_CONTROL_FAILURE_LIMIT 3
@@ -91,6 +96,8 @@ typedef struct {
     xhci_ring_t ep_rings[32];
     bool ep_configured[32];
     bool ep_pending[32];
+    bool ep_failed[32];          /* poll-poisoned after repeated transfer errors */
+    uint8_t ep_error_count[32];
     uint8_t* ep_buffers[32];
     uint64_t ep_buffers_phys[32];
     uint8_t* transfer_buffer;
@@ -337,8 +344,10 @@ static int xhci_command(xhci_controller_t* c, uint64_t parameter,
     if (completed_event) *completed_event = event;
     uint8_t code = (uint8_t)(event.status >> 24);
     if (code != 1) {
-        log_printf("[xHCI] command failed completion=%u type=%u\n",
-                   code, (event.control >> 10) & 0x3F);
+        log_printf("[xHCI] command failed completion=%u type=%u cmd=%u slot=%u dci=%u\n",
+                   code, (event.control >> 10) & 0x3F,
+                   (control >> 10) & 0x3F, (control >> 24) & 0xFF,
+                   (control >> 16) & 0x1F);
         return -1;
     }
     return 0;
@@ -880,6 +889,7 @@ static int xhci_intr_in(usb_hci_t* hci, usb_device_t* device,
     if (!slot) return -1;
     uint8_t dci = (uint8_t)((endpoint->number * 2) + 1);
     if (endpoint->number == 0 || dci > 31) return -1;
+    if (slot->ep_failed[dci]) return 0;
 
     if (xhci_configure_interrupt(c, slot, device, endpoint, dci) != 0) {
         return -1;
@@ -896,19 +906,30 @@ static int xhci_intr_in(usb_hci_t* hci, usb_device_t* device,
             uint8_t code = (uint8_t)(event.status >> 24);
             slot->ep_pending[dci] = false;
             if (code != 1 && code != 13) {
-                log_printf("[xHCI] intr_in completion code=%u for slot=%u dci=%u\n",
-                           code, slot->slot_id, dci);
-                if (code == 6) {
-                    xhci_reset_halted_endpoint(c, slot, dci, &slot->ep_rings[dci],
-                                               true);
-                } else {
-                    xhci_reset_halted_endpoint(c, slot, dci, &slot->ep_rings[dci],
-                                               false);
-                    slot->ep_configured[dci] = false;
-                    endpoint->hcd_priv = NULL;
+                uint8_t failures = ++slot->ep_error_count[dci];
+                if (failures <= 3) {
+                    log_printf("[xHCI] intr_in completion code=%u for slot=%u dci=%u (attempt %u)\n",
+                               code, slot->slot_id, dci, failures);
+                }
+                /* Every non-success completion (USB Transaction Error 4,
+                 * Stall 6, Babble, TRB error, ...) leaves the endpoint
+                 * Halted.  Stop Endpoint is invalid in that state and the HC
+                 * rejects it with Context State Error (19); the old code
+                 * sent STOP, cleared ep_configured and re-issued Configure
+                 * Endpoint forever - thousands of failed commands and an
+                 * unusable desktop.  Reset Endpoint is the valid command for
+                 * a Halted endpoint: after it + Set TR Dequeue Pointer the
+                 * ring is resumed on the next doorbell without reconfiguring. */
+                xhci_reset_halted_endpoint(c, slot, dci, &slot->ep_rings[dci],
+                                           true);
+                if (failures >= XHCI_INTR_ERROR_LIMIT) {
+                    slot->ep_failed[dci] = true;
+                    log_printf("[xHCI] intr_in slot=%u dci=%u disabled after %u errors (code=%u)\n",
+                               slot->slot_id, dci, failures, code);
                 }
                 return -1;
             }
+            slot->ep_error_count[dci] = 0;
             int residual = (int)(event.status & 0xFFFFFF);
             int actual = transfer_length - residual;
             if (actual < 0) actual = 0;
@@ -920,7 +941,7 @@ static int xhci_intr_in(usb_hci_t* hci, usb_device_t* device,
             slot->ep_complete[dci] = false;
             xhci_ring_push(c, &slot->ep_rings[dci], slot->ep_buffers_phys[dci],
                            (uint32_t)transfer_length,
-                           (XHCI_TRB_NORMAL << 10) | (1u << 16) | (1u << 5));
+                           (XHCI_TRB_NORMAL << 10) | (1u << 5));
             volatile uint32_t* doorbell = (volatile uint32_t*)
                 (c->doorbell + 4u * slot->slot_id);
             *doorbell = dci;
@@ -934,7 +955,7 @@ static int xhci_intr_in(usb_hci_t* hci, usb_device_t* device,
     slot->ep_complete[dci] = false;
     xhci_ring_push(c, &slot->ep_rings[dci], slot->ep_buffers_phys[dci],
                    (uint32_t)transfer_length,
-                   (XHCI_TRB_NORMAL << 10) | (1u << 16) | (1u << 5));
+                   (XHCI_TRB_NORMAL << 10) | (1u << 5));
     volatile uint32_t* doorbell = (volatile uint32_t*)
         (c->doorbell + 4u * slot->slot_id);
     *doorbell = dci;
@@ -1020,7 +1041,9 @@ static int xhci_bulk(usb_hci_t* hci, usb_device_t* device,
     slot->ep_complete[dci] = false;
     xhci_ring_push(c, &slot->ep_rings[dci],
                    c->bulk_staging.phys_addr, (uint32_t)length,
-                   (XHCI_TRB_NORMAL << 10) | (1u << 16) | (1u << 5));
+                   /* Normal TRB DW3: bits 16..31 are reserved (must be 0);
+                      only IOC (bit 5) + Type belong here. */
+                   (XHCI_TRB_NORMAL << 10) | (1u << 5));
     volatile uint32_t* doorbell =
         (volatile uint32_t*)(c->doorbell + 4u * slot->slot_id);
     *doorbell = dci;
@@ -1072,7 +1095,7 @@ static int xhci_submit_urb(usb_hci_t* hci, usb_urb_t* urb) {
     slot->ep_complete[dci] = false;
     if (!xhci_ring_push(c, &slot->ep_rings[dci], urb->dma_phys,
                         (uint32_t)urb->length,
-                        (XHCI_TRB_NORMAL << 10) | (1u << 16) | (1u << 5))) {
+                        (XHCI_TRB_NORMAL << 10) | (1u << 5))) {
         return -1;
     }
     volatile uint32_t* doorbell =

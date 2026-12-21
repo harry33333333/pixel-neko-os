@@ -290,6 +290,11 @@ static unsigned char pxe_cmos_read(unsigned char reg) {
     return inb(0x71);
 }
 
+static void pxe_cmos_write(unsigned char reg, unsigned char value) {
+    outb(0x70, reg);
+    outb(0x71, value);
+}
+
 static uint8_t pxe_bcd_to_bin(uint8_t b) {
     return (uint8_t)(((b >> 4) * 10U) + (b & 0x0FU));
 }
@@ -338,6 +343,54 @@ int pxe_kern_get_rtc_raw(pxe_rtc_time_t* out) {
     out->minute = min;
     out->second = sec;
     return 0;
+}
+
+static unsigned char pxe_bin_to_bcd(uint8_t value) {
+    return (unsigned char)(((value / 10u) << 4) | (value % 10u));
+}
+
+/* Write the CMOS RTC (century fixed to 20xx).  The RTC stores local wall time;
+ * callers pass the displayed local fields.  Returns 0 on success. */
+static int pxe_kern_set_rtc_raw(const pxe_rtc_time_t* t) {
+    if (!t || t->year < 2000 || t->year > 2099 || t->month < 1 || t->month > 12 ||
+        t->day < 1 || t->day > 31 || t->hour > 23 || t->minute > 59 ||
+        t->second > 59) {
+        return -1;
+    }
+    uint64_t irq_flags = spin_lock_irqsave(&g_cmos_rtc_lock);
+    int timeout = 100000;
+    while ((pxe_cmos_read(0x0A) & 0x80U) && --timeout > 0) {}
+    uint8_t regb = pxe_cmos_read(0x0B);
+    int binary = (regb & 0x04U) != 0;
+    pxe_cmos_write(0x0B, (uint8_t)(regb | 0x80U)); /* SET: stop RTC updates */
+    /* Force 24-hour mode so the hour byte below is unambiguous. */
+    regb |= 0x02U;
+    uint8_t sec = binary ? t->second : pxe_bin_to_bcd(t->second);
+    uint8_t min = binary ? t->minute : pxe_bin_to_bcd(t->minute);
+    uint8_t hour = binary ? t->hour : pxe_bin_to_bcd(t->hour);
+    uint8_t day = binary ? t->day : pxe_bin_to_bcd(t->day);
+    uint8_t mon = binary ? t->month : pxe_bin_to_bcd(t->month);
+    uint8_t yr = (uint8_t)(t->year - 2000);
+    if (!binary) yr = pxe_bin_to_bcd(yr);
+    pxe_cmos_write(0x00, sec);
+    pxe_cmos_write(0x02, min);
+    pxe_cmos_write(0x04, hour);
+    pxe_cmos_write(0x07, day);
+    pxe_cmos_write(0x08, mon);
+    pxe_cmos_write(0x09, yr);
+    pxe_cmos_write(0x0B, (uint8_t)((regb | 0x02U) & ~0x80U));
+    spin_unlock_irqrestore(&g_cmos_rtc_lock, irq_flags);
+    return 0;
+}
+
+/* Keep the BIOS RTC aligned with the local wall clock after a timezone change
+ * or an SNTP correction: the RTC is the local-time source for the next boot. */
+void pxe_kern_sync_rtc_from_local(void) {
+    pxe_rtc_time_t now;
+    memset(&now, 0, sizeof(now));
+    time_get_local_fields(&now.year, &now.month, &now.day,
+                          &now.hour, &now.minute, &now.second);
+    (void)pxe_kern_set_rtc_raw(&now);
 }
 
 /* Phase A4: exposed RTC view is the SNTP-corrected wall clock converted to the

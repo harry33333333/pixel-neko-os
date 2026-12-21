@@ -217,7 +217,7 @@ Reference sources:
 - **NVIDIA NV40 / NV43 3D 管线**（`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/nvg7x/nv43_shaders.h`）：NV40 寄存器与 FIFO 方法编号、NV40 FP30 微码指令编码、顶点/纹理格式及线性 NPOT 纹理约束等硬件接口信息，参考 [Envytools](https://github.com/envytools/envytools)（MIT 许可）公开的逆向硬件文档规范及 X.Org `xf86-video-nv`（MIT）的既有 2D/显示时序参考（见第 4 节）。4 段 FP30 预汇编微码（`fp_solid`、`fp_tex_tint`、`fp_blur_separable`、`fp_crystal_glass`）、64×64 圆角/高光图集、4-Pass 可分离高斯模糊流水线与离屏回读自检均为本项目独立编写的纯整数代码。
 - **VMware SVGA3D**（`drivers/pdv/vmwgfx/svga3d.inc`、`drivers/pdv/vmwgfx/svga3d_shaders.h`）：依据 VMware 公开的 **MIT 许可** SVGA3D 硬件规范（Legacy `SVGA_3D_CMD_*` 接口与 GBObjects / MOB / STDU 接口、DX9 SM2.0 着色器字节码格式）独立实现；5 段 DX9 SM2.0 字节码着色器（1 个直通顶点着色器 + 4 个像素着色器）由本项目以整数 token 手工构造，未使用外部着色器编译器产物或第三方源码。
 - **能力门控与故障隔离**：上述两个后端仅在各自的离屏 3D 自检（含真实模糊 Pass + `crystal_glass` 合成回读）全部通过后，才向合成器上报 `PDV_GFX_CAP_DWM_BLUR` 并启用 `Neko Crystal` / `VMware SVGA 3D` 名称；任何 FIFO 超时、校验失败或中断故障都会清零全部 3D DWM 能力并安全回退至 2D（`VMware SVGA II (3D Fallback)` 或 NV43 2D/光标路径）与 Tier 1 `Neko Basic`。
-- **v26A452a–v26A452e 的合成器修复**（SVGA3D 整数像素中心、NV43 NV40_3D scissor 裁剪编程、Tier 2 光标 / 标题栏 z 序 / 顶栏图标 / 音量面板 / 关机提示 / 虚线边框、窗口缩放预览）同样为项目自有实现，未引入新的第三方代码或素材。
+- **v26A452a–v26A452f 的合成器修复**（SVGA3D 整数像素中心、NV43 NV40_3D scissor 裁剪编程、Tier 2 光标 / 标题栏 z 序 / 顶栏图标 / 音量面板 / 关机提示 / 虚线边框、窗口缩放预览）同样为项目自有实现，未引入新的第三方代码或素材。
 
 ## 6. 项目自有资产（MIT 许可）
 

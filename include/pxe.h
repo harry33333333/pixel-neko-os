@@ -24,6 +24,8 @@ bool pxe_is_trusted_apps_path(const char* path);
 /* Shared Kernel Runtime Backend (used by both syscall.c and g_pxe_ring0_api) */
 int  pxe_kern_get_rtc(pxe_rtc_time_t* out);
 int  pxe_kern_get_rtc_raw(pxe_rtc_time_t* out);
+/* Write the current local wall clock (UTC + tz) back to the CMOS RTC. */
+void pxe_kern_sync_rtc_from_local(void);
 int  pxe_kern_get_basic_sysinfo(pxe_basic_sysinfo_t* out);
 int  pxe_kern_get_display_caps(pxe_display_caps_t* out);
 int  pxe_kern_sys_config(process_t* proc, int cmd, int arg0, int arg1, const char* str_arg);

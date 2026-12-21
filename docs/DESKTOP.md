@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A452e)
+# Pixel Neko OS Desktop (v26A452f)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -90,6 +90,21 @@ switches — **Window Drag** and **Window Size** — each choosing between showi
 the live window contents or only the outline (in Neko Crystal the outline is
 the GPU-drawn black/white dashed border). Both are stored in `SYSTEM.PSE` and
 reported through `pxe_basic_sysinfo_t.theme_pad[0]`.
+
+**Clock and the BIOS RTC (v26A452f)** — the CMOS RTC is interpreted as
+**local wall-clock time**. With the default timezone Asia/Shanghai (UTC+8) the
+desktop clock therefore shows the BIOS time directly; previously the RTC was
+treated as UTC and the +8 offset was added again on display. Changing the
+timezone (Control Panel → General → Time zone), an SNTP correction or
+`pxe_time_set_unix_ms()` recomputes the local time and writes it back to the
+CMOS RTC, so the BIOS clock and the taskbar stay in sync across reboots.
+
+**Window shadows in the GPU compositor (v26A452f)** — each window now owns an
+ARGB shadow surface ((frame+2×shadow) square) drawn immediately before that
+window in z-order. The earlier single full-screen shadow underlay was drawn
+below every window, so a window stacked on top of another window hid the
+lower window's boundary shadow. The per-window shadow uses the same
+`wm_theme_shadow_*` alpha tables as the CPU compositor (also for Neko Crystal).
 
 ## Live mode
 

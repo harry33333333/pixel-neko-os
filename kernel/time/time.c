@@ -110,6 +110,29 @@ void time_init(uint16_t year, uint8_t month, uint8_t day,
     spin_unlock_irqrestore(&g_time_lock, flags);
 }
 
+/* Seed the wall clock from the CMOS RTC.  The BIOS RTC holds local wall time
+ * in the configured timezone (default Asia/Shanghai = UTC+8), so the UTC
+ * base is local minus the timezone offset: with the default UTC+8 the clock
+ * displays exactly the BIOS time (the old code treated the RTC as UTC and
+ * then added +8 on display, showing the BIOS time 8 hours ahead). */
+void time_init_local(uint16_t year, uint8_t month, uint8_t day,
+                     uint8_t hour, uint8_t minute, uint8_t second) {
+    if (year < 2000 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59 || second > 59) {
+        year = 2026; month = 1; day = 1; hour = 0; minute = 0; second = 0;
+    }
+    int64_t days = days_from_civil(year, month, day);
+    int64_t sec = days * 86400LL + (int64_t)hour * 3600LL +
+                  (int64_t)minute * 60LL + second;
+    sec -= (int64_t)g_tz_offset_min * 60LL;
+    uint64_t flags = spin_lock_irqsave(&g_time_lock);
+    g_base_unix_ms = sec * 1000LL;
+    g_base_mono_ns = cpu_monotonic_ns();
+    g_last_adjust_ms = 0;
+    g_time_inited = true;
+    spin_unlock_irqrestore(&g_time_lock, flags);
+}
+
 uint64_t time_get_unix_ms(void) {
     uint64_t flags = spin_lock_irqsave(&g_time_lock);
     if (!g_time_inited) {

@@ -1,4 +1,4 @@
-# 网络（v26A452e）
+# 网络（v26A452f）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -11,8 +11,10 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
 - `e1000.pdv`：Intel 82540EM（`8086:100E`）/ 82545EM（`8086:100F`）等 e1000 千兆有线；
 - `rtl8139.pdv`：Realtek RTL8139（`10EC:8139`）百兆有线；
 - `rtl8168.pdv`：Realtek RTL8168 / 8111 PCIe 千兆有线（16 字节 TX/RX 描述符，轮询收发）；
-  支持 RTL8168B/C/D/E–VL/F/G/H/EP 与 RTL8411/8117（XID 掩码表，v26A452e 补齐 XID `0x541` 的
-  **RTL8168H / 8111H**——如 PCI `10EC:8168`、SUBSYS `0123:10EC`、REV `2B` 的板卡）。RTL8168E-VL
+  支持 RTL8168B/C/D/E–VL/F/G/H/M/EP 与 RTL8411/8117（XID 掩码表，v26A452e 补齐 XID `0x541` 的
+  **RTL8168H / 8111H**；v26A452f 补上 XID **`0x6c0`** 的 **RTL8168M / 8111M**——PCI `10EC:8168`、
+  SUBSYS `0123:10EC`、REV `2B` 的板卡可能报告 0x541 或 0x6c0 两种 XID，Realtek 称 8168M 的处理与
+  8168H 完全相同，与 Linux r8169 的 `39f59c72` 一致）。RTL8168E-VL
   及更新芯片从 **ERI 寄存器 0xE0 / 0xE4** 读取 MAC 地址（`MAC0..5` 在这些芯片上无效），并使用
   `TXCFG_AUTO_FIFO` / `RX_EARLY_OFF` 配置；RTL8168G/H/EP 的 PHY 自协商走 **GPHY_OCP (0xB8)**
   （OCP 地址 `0xA400 + reg×2`）；旧芯片继续走 `MAC0..5` 与 PHYAR；

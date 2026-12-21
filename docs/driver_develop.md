@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A452e`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A452f`）
 
-在当前 `main` 主干（**`v26A452e`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A452f`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A452e`）
+## 一、 核心架构与规范（`v26A452f`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -209,6 +209,9 @@ typedef struct {
    （本项目 v26A452e 前 SVGA3D 把 8-texel 圆映射到 8px 四边形只剩约 4px 圆角；NV43 的
    8×8 cap atlas 也需按 8px 半径生成）。`corner_radius=0` 的方形顶栏/菜单则使用全不透明
    的 TOPSMID/方形区域。驱动自检请同时覆盖“最外角透明 + 圆角内部不透明 + 直角模式”。
+   **窗口阴影（v26A452f 起）**由 WM 自己用逐窗口 ARGB 阴影表面按 z 序绘制（每个窗口在
+   `draw_crystal_glass` 之前先 `draw_quad_tex` 自己的阴影面）；DWM 后端只需正确实现
+   `draw_quad_tex` + `PDV_DWM_FLAG_ALPHA_BLEND`，不需要也不应再维护全屏阴影底图。
 6. **帧循环**：`frame_begin()` 开始一帧（绑定本轮渲染目标、清状态）；
    全部 draw 完成后 `frame_present(wait_vblank)` 提交并呈现到扫描输出（**该调用返回后
    屏幕必须显示本帧的 Back RT**；SVGA3D 用 STDU/GB screen target，NV43 用 Back RT 扫描外

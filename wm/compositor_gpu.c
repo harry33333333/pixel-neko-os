@@ -59,6 +59,12 @@ typedef struct {
      * windows (e.g. "系统信息" visible over 文件管理). */
     pdv_gpu_surf_t title_surf;
     int title_w, title_h;
+    /* Per-window ARGB shadow image ((frame_w+2*sh) x (frame_h+2*sh), the
+     * window sits at (sh,sh)).  Drawn immediately before its own window in
+     * z-order so the shadow falls on windows below it instead of being
+     * swallowed by them (see gpu_build_window_shadow). */
+    pdv_gpu_surf_t shadow_surf;
+    int shadow_w, shadow_h, shadow_sh;
     uint32_t token;
     int valid;
 } gpu_win_surf_t;
@@ -303,6 +309,9 @@ static void gpu_destroy_fixed(void) {
             if (g_gpu.wins[i].used && g_gpu.wins[i].title_surf) {
                 ops->surf_destroy(g_gpu.wins[i].title_surf);
             }
+            if (g_gpu.wins[i].used && g_gpu.wins[i].shadow_surf) {
+                ops->surf_destroy(g_gpu.wins[i].shadow_surf);
+            }
         }
         if (g_gpu.ui_surf) ops->surf_destroy(g_gpu.ui_surf);
         if (g_gpu.shadow_surf) ops->surf_destroy(g_gpu.shadow_surf);
@@ -432,12 +441,9 @@ static int gpu_ensure_fixed(int sw, int sh) {
     if (!g_gpu.bg_surf) goto fail;
     g_gpu.icons_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_XRGB8888);
     if (!g_gpu.icons_surf) goto fail;
-    g_gpu.shadow_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_ARGB8888);
-    if (!g_gpu.shadow_surf) goto fail;
     g_gpu.ui_surf = ops->surf_create(sw, sh, PDV_DWM_FMT_ARGB8888);
     if (!g_gpu.ui_surf) goto fail;
     if (!gpu_init_cursor_surface(ops)) goto fail;
-    if (!gpu_clear_surface(g_gpu.shadow_surf, sw, sh)) goto fail;
     if (!gpu_clear_surface(g_gpu.ui_surf, sw, sh)) goto fail;
     g_gpu.have_bg = 0;
     g_gpu.have_icons = 0;
@@ -692,6 +698,7 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
             if (!found) {
                 ops->surf_destroy(ws->surf);
                 if (ws->title_surf) ops->surf_destroy(ws->title_surf);
+                if (ws->shadow_surf) ops->surf_destroy(ws->shadow_surf);
                 memset(ws, 0, sizeof(*ws));
             }
         }
@@ -723,10 +730,15 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
                           ws->token != w->canvas_token)) {
             if (ws->surf) ops->surf_destroy(ws->surf);
             if (ws->title_surf) ops->surf_destroy(ws->title_surf);
+            if (ws->shadow_surf) ops->surf_destroy(ws->shadow_surf);
             ws->surf = 0;
             ws->title_surf = 0;
+            ws->shadow_surf = 0;
             ws->title_w = 0;
             ws->title_h = 0;
+            ws->shadow_w = 0;
+            ws->shadow_h = 0;
+            ws->shadow_sh = 0;
             ws->valid = 0;
             recreate = 1;
         }
@@ -756,67 +768,69 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
 /* Overlay building: shadows, title texts/beads, menubar, popup items        */
 /* ------------------------------------------------------------------------- */
 
-static void gpu_shadow_band(int x, int y, int w, int h, int sh,
-                            int frame_x, int frame_y, int frame_w, int frame_h,
-                            int draw) {
-    if (w <= 0 || h <= 0) return;
-    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > g_gpu.surf_w) x1 = g_gpu.surf_w;
-    if (y1 > g_gpu.surf_h) y1 = g_gpu.surf_h;
-    if (x1 <= x0 || y1 <= y0) return;
-    x = x0; y = y0; w = x1 - x0; h = y1 - y0;
-    size_t row_bytes = (size_t)w * 4u;
-    if (!g_gpu.strip || row_bytes > g_gpu.strip_cap) return;
-    int rows_per = (int)(g_gpu.strip_cap / row_bytes);
-    if (rows_per < 1) return;
-    if (rows_per > h) rows_per = h;
-    if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+/* Build (or reuse) the ARGB shadow image of one window.  The surface is
+ * (frame_w+2*sh) x (frame_h+2*sh) with the window at offset (sh,sh); its RGB
+ * is black and its alpha comes from the same wm_theme_shadow_* tables the CPU
+ * compositor uses.  gpu_draw_frame() draws it right before its own window in
+ * z-order, so the shadow is visible on windows stacked below it.  (The old
+ * full-screen shadow_surf underlay was drawn before every window, so any
+ * window in front hid the boundary/shadow of the windows beneath it.) */
+static int gpu_build_window_shadow(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
+                                   int sh) {
+    if (!ws || !w) return 0;
+    if (sh <= 0) return 1;
+    if (sh > WM_THEME_SHADOW_MAX) sh = WM_THEME_SHADOW_MAX;
+    int fw = w->frame_w, fh = w->frame_h;
+    if (fw <= 0 || fh <= 0) return 1;
+    int sw = fw + sh * 2, shh = fh + sh * 2;
     const pdv_dwm_ops_t* ops = gpu_ops();
-    if (!ops) return;
-    for (int yy = 0; yy < h; ) {
-        int n = gpu_min_int(rows_per, h - yy);
+    if (!ops) return 0;
+    if (ws->shadow_surf && ws->shadow_w == sw && ws->shadow_h == shh &&
+        ws->shadow_sh == sh) {
+        return 1;
+    }
+    if (ws->shadow_surf) ops->surf_destroy(ws->shadow_surf);
+    ws->shadow_surf = 0;
+    ws->shadow_w = 0;
+    ws->shadow_h = 0;
+    ws->shadow_sh = 0;
+    ws->shadow_surf = ops->surf_create(sw, shh, PDV_DWM_FMT_ARGB8888);
+    if (!ws->shadow_surf) return 0;
+    ws->shadow_w = sw;
+    ws->shadow_h = shh;
+    ws->shadow_sh = sh;
+    if (!g_gpu.strip || (size_t)sw * 4u > g_gpu.strip_cap) return 0;
+    size_t row_bytes = (size_t)sw * 4u;
+    int rows_per = (int)(g_gpu.strip_cap / row_bytes);
+    if (rows_per < 1) return 0;
+    if (rows_per > shh) rows_per = shh;
+    if (rows_per > GPU_STRIP_ROWS_CAP) rows_per = GPU_STRIP_ROWS_CAP;
+    for (int yy = 0; yy < shh; ) {
+        int n = gpu_min_int(rows_per, shh - yy);
         uint32_t* out = (uint32_t*)g_gpu.strip;
-        if (!draw) {
-            memset(g_gpu.strip, 0, row_bytes * (size_t)n);
-        } else {
-            for (int row = 0; row < n; row++) {
-                int py = y + yy + row;
-                uint32_t* drow = out + (size_t)row * (size_t)w;
-                for (int col = 0; col < w; col++) {
-                    int px = x + col;
-                    int dx = 0, dy = 0;
-                    if (px < frame_x) dx = frame_x - px;
-                    else if (px >= frame_x + frame_w) dx = px - (frame_x + frame_w) + 1;
-                    if (py < frame_y) dy = frame_y - py;
-                    else if (py >= frame_y + frame_h) dy = py - (frame_y + frame_h) + 1;
-                    int a = 0;
-                    if (dx > 0 && dy > 0) a = wm_theme_shadow_corner_alpha(sh, dx, dy);
-                    else if (dx > 0) a = wm_theme_shadow_edge_alpha(sh, dx);
-                    else if (dy > 0) a = wm_theme_shadow_edge_alpha(sh, dy);
-                    if (a <= 0 || (dx == 0 && dy == 0)) drow[col] = 0u;
-                    else drow[col] = ((uint32_t)a << 24);
-                }
+        for (int row = 0; row < n; row++) {
+            int ly = yy + row;
+            uint32_t* drow = out + (size_t)row * (size_t)sw;
+            for (int lx = 0; lx < sw; lx++) {
+                int dx = 0, dy = 0;
+                if (lx < sh) dx = sh - lx;
+                else if (lx >= sh + fw) dx = lx - (sh + fw) + 1;
+                if (ly < sh) dy = sh - ly;
+                else if (ly >= sh + fh) dy = ly - (sh + fh) + 1;
+                int a = 0;
+                if (dx > 0 && dy > 0) a = wm_theme_shadow_corner_alpha(sh, dx, dy);
+                else if (dx > 0) a = wm_theme_shadow_edge_alpha(sh, dx);
+                else if (dy > 0) a = wm_theme_shadow_edge_alpha(sh, dy);
+                drow[lx] = (a > 0) ? ((uint32_t)a << 24) : 0u;
             }
         }
-        (void)ops->surf_upload_rect(g_gpu.shadow_surf, x, y + yy, g_gpu.strip,
-                                    (int)row_bytes, w, n);
+        if (!ops->surf_upload_rect(ws->shadow_surf, 0, yy, g_gpu.strip,
+                                   (int)row_bytes, sw, n)) {
+            return 0;
+        }
         yy += n;
     }
-}
-
-/* Apply the 4 shadow edge bands for a window (draw=1) or clear them (draw=0). */
-static void gpu_shadow_bands(int fx, int fy, int fw, int fh, int sh, int draw) {
-    if (sh <= 0 || fw <= 0 || fh <= 0) return;
-    if (sh > WM_THEME_SHADOW_MAX) sh = WM_THEME_SHADOW_MAX;
-    /* Top band (includes top corners) */
-    gpu_shadow_band(fx - sh, fy - sh, fw + sh * 2, sh, sh, fx, fy, fw, fh, draw);
-    /* Bottom band (includes bottom corners) */
-    gpu_shadow_band(fx - sh, fy + fh, fw + sh * 2, sh, sh, fx, fy, fw, fh, draw);
-    /* Left / right side bands */
-    gpu_shadow_band(fx - sh, fy, sh, fh, sh, fx, fy, fw, fh, draw);
-    gpu_shadow_band(fx + fw, fy, sh, fh, sh, fx, fy, fw, fh, draw);
+    return 1;
 }
 
 static void gpu_clear_prev_overlays(void) {
@@ -857,12 +871,7 @@ static void gpu_clear_prev_overlays(void) {
     }
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
         g_gpu.prev_title[i].valid = 0;
-        if (g_gpu.prev_shadow[i].valid) {
-            gpu_shadow_bands(g_gpu.prev_shadow[i].x, g_gpu.prev_shadow[i].y,
-                             g_gpu.prev_shadow[i].w, g_gpu.prev_shadow[i].h,
-                             g_gpu.prev_shadow[i].sh, 0);
-            g_gpu.prev_shadow[i].valid = 0;
-        }
+        g_gpu.prev_shadow[i].valid = 0;
     }
     g_gpu.prev_menubar_w = 0;
     g_gpu.prev_menubar_h = 0;
@@ -1375,15 +1384,18 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
         if (!w->used || w->fullscreen) continue;
         if (w->frame_w <= 0 || w->frame_h <= 0) continue;
         if (sc->shadow_size > 0) {
-            gpu_shadow_bands(w->frame_x, w->frame_y, w->frame_w, w->frame_h,
-                             sc->shadow_size, 1);
-            g_gpu.prev_shadow[i].valid = 1;
-            g_gpu.prev_shadow[i].x = w->frame_x;
-            g_gpu.prev_shadow[i].y = w->frame_y;
-            g_gpu.prev_shadow[i].w = w->frame_w;
-            g_gpu.prev_shadow[i].h = w->frame_h;
-            g_gpu.prev_shadow[i].sh = gpu_clamp_int(sc->shadow_size, 1,
-                                                    WM_THEME_SHADOW_MAX);
+            gpu_win_surf_t* sws = gpu_find_win_surf(w->win_id);
+            if (!sws) {
+                for (int k = 0; k < WM_GPU_MAX_WINDOWS; k++) {
+                    if (!g_gpu.wins[k].used) { sws = &g_gpu.wins[k]; break; }
+                }
+                if (sws) {
+                    memset(sws, 0, sizeof(*sws));
+                    sws->used = 1;
+                    sws->win_id = w->win_id;
+                }
+            }
+            if (sws && !gpu_build_window_shadow(sws, w, sc->shadow_size)) return 0;
         }
         if (sc->titlebar_h > 0 && sc->titlebar_h < sh &&
             w->frame_w <= sw && w->frame_x >= 0 && w->frame_y >= 0 &&
@@ -1498,13 +1510,10 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                            0xFFFFFFFFu, 0u);
     }
 
-    /* Step 4 base: soft shadow underlay (12px Crystal shadow) */
-    if (g_gpu.shadow_surf) {
-        ops->draw_quad_tex(g_gpu.shadow_surf, 0, 0, sw, sh, 0, 0, sw, sh,
-                           0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
-    }
-
-    /* Step 4: Z-order bottom-up windows */
+    /* Step 4: Z-order bottom-up windows.  Each window's shadow is drawn just
+     * before the window itself (from its per-window shadow surface), so the
+     * shadow falls on windows below in z-order instead of being hidden by
+     * them (the old full-screen underlay was under every window). */
     for (int i = 0; i < sc->window_count && i < WM_GPU_MAX_WINDOWS; i++) {
         const wm_gpu_window_t* w = &sc->windows[i];
         if (!w->used) continue;
@@ -1530,6 +1539,12 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
                                      (ba << 24) | 0x00D8E0F0u);
             }
             continue;
+        }
+        if (ws && ws->shadow_surf && ws->shadow_w > 0 && ws->shadow_h > 0) {
+            ops->draw_quad_tex(ws->shadow_surf, 0, 0, ws->shadow_w, ws->shadow_h,
+                               w->frame_x - ws->shadow_sh, w->frame_y - ws->shadow_sh,
+                               ws->shadow_w, ws->shadow_h, 0xFFFFFFFFu,
+                               PDV_DWM_FLAG_ALPHA_BLEND);
         }
         /* Real-time blurred glass frame (titlebar 23px + 2px border) via
          * the driver 4-pass blur pipeline. */

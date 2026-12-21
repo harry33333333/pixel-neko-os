@@ -1266,6 +1266,8 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
                     if (!syscall_settings_allowed(process)) { result = -NEKO_EPERM; break; }
                     int minutes = (int)(int64_t)frame->rsi;
                     result = time_set_tz_offset_min(minutes) == 0 ? 0 : -NEKO_EINVAL;
+                    /* RTC holds local time: rewrite it for the new timezone. */
+                    if (result == 0) pxe_kern_sync_rtc_from_local();
                     break;
                 }
                 case NEKO_TIME_GET_TZ_NAME: {
@@ -1290,6 +1292,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
                         break;
                     }
                     result = time_set_tz_name(kname) == 0 ? 0 : -NEKO_EINVAL;
+                    if (result == 0) pxe_kern_sync_rtc_from_local();
                     break;
                 }
                 case NEKO_TIME_GET_STATUS: {
@@ -1307,6 +1310,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
                     int64_t ms = (int64_t)frame->rsi;
                     if (ms < 946684800000LL) { result = -NEKO_EINVAL; break; }
                     time_set_utc_ms(ms);
+                    pxe_kern_sync_rtc_from_local();
                     result = 0;
                     break;
                 }

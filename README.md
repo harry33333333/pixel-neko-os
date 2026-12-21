@@ -2,16 +2,18 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A452e - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A452f - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A452e**：Realtek RTL8168H / 8111H 千兆网卡修复（XID 0x541 / ERI MAC 读取）、Neko Crystal
-窗口四角圆角恢复（8px 遮罩半径）、控制面板「透明度」方向修正（100% = 完全透明）；另含此前的
-Neko Crystal GPU 合成器完善、窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化、PXE/PDV 开发文档更新。
-网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452e.md)。
+**最新版本 v26A452f**：再修 Realtek 网卡（**RTL8168M**，XID `0x6c0`）；修复 xHCI 在 Intel 600 系
+主板上的 **HID 中断端点错误恢复死循环**（USB Transaction Error / 无效 Stop Endpoint → 命令失败刷屏、
+卡顿）；修正 **BIOS RTC 本地时间**（默认 UTC+8 直接显示 BIOS 时间）；GPU 合成器窗口阴影改为按 z 序
+逐窗口绘制（不再被上层窗口吞掉）。另含此前的 8px 圆角、透明度方向、Neko Crystal 合成器完善、
+窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化、PXE/PDV 开发文档更新。
+网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452f.md)。
 
-### 🆕 v26A452a → v26A452e 更新速览
+### 🆕 v26A452a → v26A452f 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -31,6 +33,14 @@ Neko Crystal GPU 合成器完善、窗口缩放实时预览开关、NV43 3D 修�
   `RX_EARLY_OFF` 配置。修复 **Neko Crystal 窗口四角圆角缺失**：SVGA3D 玻璃遮罩的圆角半径由 8 改为
   16 texel（对应屏幕 8px）、NV43 由 5px 改为 8px，与 Neko Basic/Crystal 的 CPU 圆角一致；控制面板
   「透明度」滑块改为真正的透明度语义（100% = 完全透明，0% = 完全不透明；此前显示的是不透明度）。
+- **v26A452f**：**RTL8168M**（XID `0x6c0`，PCI rev 2B——与 8168H 相同的处理路径，Linux r8169
+ 39f59c72 的同一判定）加入 XID 表；**xHCI**：HID 中断端点返回 USB Transaction Error 后不再发
+  非法的 Stop Endpoint（Context State Error 19）并反复重新 Configure Endpoint——改为 Reset
+  Endpoint + Set TR Dequeue Pointer 并保留端点配置，连续 8 次失败后停用该端点（解决实体机的
+  上万条 `command failed` 日志、卡顿与动画变慢）；**时间**：BIOS/CMOS RTC 视为**本地时间**
+  （默认 UTC+8 时直接显示 BIOS 时间，不再当作 UTC 再加 8 小时），修改时区 / SNTP 校正 / 手动设时后
+  把新本地时间写回 RTC；**GPU 合成器**：窗口阴影改为逐窗口 ARGB 表面并在各自窗口前按 z 序绘制，
+  堆叠时下层窗口不再吞掉上层窗口的边界阴影；清理 Normal TRB 的保留位 bit16。
 
 ---
 
@@ -129,18 +139,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452e.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452f.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A452e.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A452f.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452e.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452f.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -149,8 +159,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452e.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452e：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A452e）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452f：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A452f）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
@@ -159,7 +169,7 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452e.iso
 - [P6 离线安装器与独立引导](docs/P6_INSTALLER.md)
 - [持久化桌面、快捷方式与 Live 只读规则](docs/DESKTOP.md)
 - [ACPI S5 软关机说明](docs/ACPI_S5.md)
-- 发布说明：[v26A452d](docs/release-v26A452e.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
+- 发布说明：[v26A452d](docs/release-v26A452f.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
 - [鸣谢与贡献者（Credits）](docs/CREDITS.md)
 - [第三方开源许可证与版权记录（Third-Party Notices）](docs/THIRD_PARTY_NOTICES.md)
 

@@ -66,6 +66,18 @@ int main(void) {
     time_set_timezone_ex(-300, "America/New_York");
     CHECK(time_get_tz_offset_min() == -300 && strcmp(time_get_tz_name(), "America/New_York") == 0);
 
+    /* BIOS RTC carries LOCAL time: default UTC+8 must show the BIOS time as-is
+     * (the old boot path treated it as UTC and added +8 again). */
+    time_set_timezone_ex(480, "Asia/Shanghai");
+    time_init_local(2026, 12, 21, 16, 30, 0);
+    time_get_local_fields(&y, &mo, &d, &h, &mi, &s);
+    CHECK(y == 2026 && mo == 12 && d == 21 && h == 16 && mi == 30 && s == 0);
+    time_get_utc_fields(&y, &mo, &d, &h, &mi, &s);
+    CHECK(y == 2026 && mo == 12 && d == 21 && h == 8 && mi == 30 && s == 0);
+    time_set_timezone_ex(-300, "America/New_York");
+    time_get_local_fields(&y, &mo, &d, &h, &mi, &s);
+    CHECK(y == 2026 && mo == 12 && d == 21 && h == 3 && mi == 30 && s == 0);
+
     if (failures) { printf("test_time_logic: %d failure(s)\n", failures); return 1; }
     printf("test_time_logic: OK\n");
     return 0;

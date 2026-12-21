@@ -7,15 +7,19 @@
 /*
  * Phase A4: kernel wall clock.
  *
- * The base UTC time is derived from the CMOS RTC at boot and then advanced
- * with the monotonic clock. SNTP (kernel/time/sntp.c) adjusts the base once
- * synchronized (without touching the CMOS RTC). The local timezone is stored
- * in system\PIXEL.pse (default Asia/Shanghai, UTC+8) and applied by
- * time_get_local_*() and pxe_kern_get_rtc().
+ * The CMOS RTC stores LOCAL wall-clock time (BIOS time) in the configured
+ * timezone (default Asia/Shanghai, UTC+8).  At boot the RTC is read directly
+ * as local time and the UTC base is derived by subtracting the timezone
+ * offset (time_init_local).  The base then advances with the monotonic clock.
+ * SNTP corrects the UTC base, and timezone changes / SNTP corrections write
+ * the resulting local time back to the CMOS RTC (pxe_kern_sync_rtc_from_local).
  */
 
 void     time_init(uint16_t year, uint8_t month, uint8_t day,
                    uint8_t hour, uint8_t minute, uint8_t second);
+/* Seed from a LOCAL (BIOS/CMOS RTC) reading: UTC = local - tz offset. */
+void     time_init_local(uint16_t year, uint8_t month, uint8_t day,
+                         uint8_t hour, uint8_t minute, uint8_t second);
 uint64_t time_get_unix_ms(void);
 uint64_t time_get_unix_sec(void);
 /* Corrected UTC calendar fields (independent of timezone). */

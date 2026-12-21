@@ -258,6 +258,10 @@ static const rtl8168_chip_t g_rtl8168_chips[] = {
     /* RTL8168H (XID 0x541 / 0x540) */
     { 0x7CF, 0x541, "RTL8168H/8111H", 0, 1 },
     { 0x7CF, 0x540, "RTL8168H/8111H", 0, 1 },
+    /* RTL8168M (XID 0x6c0, PCI rev 2b): Realtek says its handling is
+     * identical to RTL8168H; Linux r8169 maps it to the same MAC_VER_46
+     * path (upstream 39f59c72 "r8169: add support for RTL8168M"). */
+    { 0x7CF, 0x6C0, "RTL8168M/8111M", 0, 1 },
     /* RTL8168EP */
     { 0x7CF, 0x502, "RTL8168EP/8111EP", 0, 1 },
     { 0x7CF, 0x500, "RTL8168EP/8111EP", 0, 1 },

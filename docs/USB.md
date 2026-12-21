@@ -42,6 +42,20 @@ connected -> debounce (20 ms) -> port reset -> wait clear -> recovery (20 ms) ->
   - Modern Intel chipsets (such as 600-series / H610) are shielded from legacy Panther Point / Lynx Point USB routing register writes (`0xD0-0xDC`), avoiding configuration space corruption.
   - Per-port retry tracking (`port_retry`) allows slow-starting devices to debounce and enumerate reliably across multiple poll cycles.
   - DMA command and event ring buffers are explicitly synchronized (`dma_sync_for_device`) prior to ring pointer registration.
+  - **Interrupt IN error recovery (v26A452f)**: a non-success Transfer Event (USB
+    Transaction Error 4, Stall 6, Babble, TRB error, …) leaves the endpoint
+    **Halted**.  The old code sent *Stop Endpoint* (invalid while Halted → Command
+    Completion 19 *Context State Error*) and then cleared `ep_configured`, so the
+    next poll re-ran *Configure Endpoint*: on real Intel 600-series xHCI (e.g.
+    Maxsun H610M-D) a HID interface whose interrupt transfers returned code 4
+    looped forever — 14,855 `command failed` + 7,428 `intr_in` lines at boot and
+    a laggy desktop.  Now every error uses **Reset Endpoint + Set TR Dequeue
+    Pointer** and keeps the endpoint configured, the ring resumes on the next
+    doorbell; consecutive errors are counted (logged only for the first 3) and
+    after 8 the endpoint is parked (`ep_failed`) — a successful transfer clears
+    the count.  Normal TRBs also no longer set the reserved DW3 bit 16.
+  - `[xHCI] command failed …` diagnostics now include the issued command type,
+    slot and DCI next to the event completion code/type.
 
 Hub status-change endpoints are polled when available, with a bounded
 GET_STATUS fallback. Root and hub-port removal recursively releases child

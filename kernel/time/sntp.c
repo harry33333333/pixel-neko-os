@@ -1,6 +1,6 @@
 /* Phase A4: kernel SNTP client. Uses the existing UDP + DNS stack while the
- * network worker holds g_net_lock. Wall clock is adjusted through neko_time;
- * the CMOS RTC is never written. */
+ * network worker holds g_net_lock. Wall clock is adjusted through neko_time
+ * and the corrected local time is written back to the CMOS RTC. */
 #include "sntp.h"
 #include "net_internal.h"
 #include "neko_time.h"
@@ -8,6 +8,7 @@
 #include "string.h"
 #include "log.h"
 #include "random.h"
+#include "pxe.h"
 
 #define SNTP_PORT                  123u
 #define SNTP_LOCAL_PORT            12345u
@@ -318,6 +319,7 @@ void sntp_on_udp(struct netif* nif, uint32_t src_ip, uint16_t src_port,
     int64_t corrected = t4 + offset;
     if (corrected < 946684800000LL || corrected > 7258118400000LL) return;
     time_set_utc_ms(corrected);
+    pxe_kern_sync_rtc_from_local();
     uint64_t now_ns = cpu_monotonic_ns();
     g_sntp.synced = 1;
     g_sntp.sync_count++;
