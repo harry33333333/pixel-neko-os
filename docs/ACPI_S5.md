@@ -1,6 +1,6 @@
 # ACPI S5 Shutdown
 
-Build version: `26A180a`
+Build version: `v26A452d`
 
 ## Shutdown order
 
@@ -16,6 +16,11 @@ Build version: `26A180a`
 5. If no validated `_S5_` package or PM1 control GAS is available, hardware
    registers are left untouched and the classic safe-to-power-off screen is
    shown.
+
+The yellow "正在关机… / Shutting down..." screen drawn by
+`sys_sound_play_power()` is presented through the GPU back buffer when the
+Neko Crystal Tier 2 compositor owns the scanout (v26A452b), and software
+cursor drawing is supplied by the compositor for that frame as well.
 
 The original blind PM1 `SLP_TYP=7/5/0` guesses and fixed emulator power-off
 ports were removed.

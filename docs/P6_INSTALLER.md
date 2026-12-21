@@ -1,6 +1,6 @@
 # P6 Desktop and Offline Installer
 
-Build version: `26A270a`
+Build version: `26A452d`
 
 ## Boot modes
 
@@ -8,12 +8,13 @@ The ISO exposes the following Limine entries:
 
 1. Live Desktop
 2. Graphical Installer
-3. Safe Graphics Live
+3. Advanced Boot Options → Safe Graphics Fallback (Live Desktop), Safe Mode (Skip PDEVICE Drivers, `nopdv=1`), Full Logging Mode (Live Desktop)
 
-Live, installer, installed-system and Safe Graphics boots all request
-`800x600x16` so the boot progress screen and initial scanout follow one
-compatible path. The kernel still uses EDID or the GOP/VBE firmware mode table
-to populate higher resolutions available inside the Desktop settings.
+Every entry boots through Limine with the same configured initial framebuffer
+(currently `resolution: 1024x768`) so the boot progress screen and initial
+scanout follow one compatible path. The kernel then uses EDID or the GOP/VBE
+firmware mode table to populate the resolutions available inside the Desktop
+settings.
 For fixed-LFB NVIDIA and ATI hardware, confirming a new mode updates the
 installed `boot\limine.conf` and root fallback configuration, then restarts so
 Limine programs the selected real GOP/VBE scanout. VMware remains an immediate

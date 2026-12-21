@@ -1,4 +1,4 @@
-# Pixel Neko OS 26A270a Desktop Storage
+# Pixel Neko OS Desktop (v26A452d)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -68,14 +68,28 @@ Automatic icons use a 72-pixel right margin, 96-pixel column spacing and
 72-pixel row spacing. Existing automatic `PNK_LAYOUT2` entries are normalized
 to these values on load.
 
-## Top-bar clock and wallpaper
+## Top-bar clock, theme and wallpaper
 
 Control Panel can toggle the date and seconds independently. Both are enabled
 by default. The setting is stored in the existing `.pse` reserved flags so old
 configuration slots remain readable.
 
-`Restore Default Wallpaper` clears the custom image and returns the desktop to
-the default Stipple 50% pattern.
+The desktop background and look are driven by the unified `.pth` theme system
+(Tier 0 Classic / Tier 1 Neko Basic / Tier 2 Neko Crystal). The default
+**Neko Basic** theme uses the **Neko Aurora** wallpaper
+(`system/wallpapers/neko_aurora.png`, 1920×1200); wallpapers support Fill, Fit,
+Stretch, Tile and Center (1:1). A solid desktop colour (default grey
+`#A8A8A8`) can be chosen instead. `Restore Default Wallpaper` (or the
+`PXE_CFG_RESTORE_DEFAULT` syscall) clears any custom image and returns the
+desktop colour to that neutral default; the built-in themes specify Neko Aurora
+in their `.pth`. The old 8×8 stipple pattern was removed in v26A450a
+(`pxe_desktop_set_pattern()` is now a compatibility stub returning 0).
+
+Since v26A452d, Control Panel → General also exposes two independent preview
+switches — **Window Drag** and **Window Size** — each choosing between showing
+the live window contents or only the outline (in Neko Crystal the outline is
+the GPU-drawn black/white dashed border). Both are stored in `SYSTEM.PSE` and
+reported through `pxe_basic_sysinfo_t.theme_pad[0]`.
 
 ## Live mode
 

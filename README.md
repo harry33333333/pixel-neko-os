@@ -2,11 +2,28 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A450a - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A452d - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**v26A355a 网络预览：**QEMU e1000 / RTL8139、DHCPv4、DNS、PING 与基础 TCP。详见 [网络说明](docs/NETWORK.md)。
+**最新版本 v26A452d**：Neko Crystal GPU 合成器完善（光标 / 顶栏 / 音量面板 / 关机提示 / 虚线边框）、
+窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化（RTL8168 + 双频 AR9280）、PXE/PDV 开发文档更新。
+网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452d.md)。
+
+### 🆕 v26A452a → v26A452d 更新速览
+
+- **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
+  网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
+  RTL8168/8111 千兆有线与 Qualcomm AR9280 双频 802.11n Wi-Fi（实验性）PDV。
+- **v26A452b**：Neko Crystal Tier 2 修复——软件光标由 GPU 帧绘制、顶栏补回 Neko 彩虹 Logo、
+  音量面板改由 GPU 实时模糊绘制（点击后不再退回 Neko Basic 帧）、关机黄色提示经 GPU 呈现；
+  NV43（GeForce 6600LE）补齐 NV40_3D 缺失的 `SCISSOR_HORIZ/VERT` 编程，3D 自检恢复。
+- **v26A452c**：窗口标题文字与玻璃按钮改为逐窗口 ARGB 表面按 z 序合成（被遮挡窗口的标题不再
+  透到前景窗口上）；顶栏音量 / 网络图标恢复为 Neko Basic 同款像素字形，并区分有线（电脑+网线+
+  地球）与无线（4 格信号条，按 RSSI；未连接均为地球+红叉）、静音（红叉）。
+- **v26A452d**：Neko Crystal 下“仅显示边框”的窗口拖动 / 缩放（及桌面图标拖动）虚线框改由 GPU
+  覆盖层绘制；新增**窗口缩放预览开关**（控制面板 → 常规页，与“窗口拖动”开关并列：显示窗口内容 /
+  仅显示边框）；PXE SDK 与 PDV 驱动开发文档同步到当前实现（含旧版二进制不再兼容的说明与迁移指南）。
 
 ---
 
@@ -55,7 +72,7 @@ Pixel Neko OS 是一款兼具**现代 64 位内核架构（AMD64 / x86-64 长模
   - `files`（文件管理器）：支持多盘符浏览、长文件名、文件夹递归复制、复制/剪切/粘贴/重命名/新建文件夹/删除/属性查看、右键一键打开 CMD 或发送到桌面、磁盘弹出，以及基于 `system\assoc.ini` 与 `pxe_resource_t.ext_assoc` 的动态文件关联和右键“打开方式...”自定义默认程序；与桌面双向共享剪贴板及实时同步，支持独立桌面壳生命周期。
   - `cmd`（命令提示符）：Ring 3 终端与批处理解释器，支持可调窗口尺寸与 500 行回滚缓冲、CJK 等宽双字宽显示、ANSI 16 色、管道 `|` / 重定向 `>` / `>>` / 环境变量、`*.pat` 批处理脚本（`.pat` 关联至 `cmd.pxe`）以及核内只读 `\PROC\` 虚拟文件系统查询。
   - `notepad`（记事本）：完整接入 UTF-8 与拼音输入法（`PXE_KEY_UTF8`），支持中文编辑与滚轮浏览。
-  - `cpanel`（控制面板）：新增 **「个性化」页**——主题卡片列表与 96×60 实时缩略图、桌面背景（图片壁纸/纯色预设/RGB）、视觉效果层级、玻璃颜色与透明度、字体平滑、系统声音方案与试听，以及保存/另存为/删除/恢复默认；未保存修改拦截关闭/切页/切主题。同时保留分辨率/色深、顶栏时钟、系统音量与简体中文/英文界面语言设置；在文件管理器中双击 `.pth` 主题文件即可直接应用。
+  - `cpanel`（控制面板）：新增 **「个性化」页**——主题卡片列表与 96×60 实时缩略图、桌面背景（图片壁纸/纯色预设/RGB）、视觉效果层级、玻璃颜色与透明度、字体平滑、系统声音方案与试听，以及保存/另存为/删除/恢复默认；未保存修改拦截关闭/切页/切主题。同时保留分辨率/色深/刷新率、顶栏时钟、系统音量、界面语言以及 **窗口拖动 / 窗口缩放预览开关**（显示窗口内容 / 仅显示边框）；在文件管理器中双击 `.pth` 主题文件即可直接应用。
   - `player`（媒体播放器）：支持 WAV、FLAC 与 MP3 解码播放与播放列表控制。
   - `vplayer`（视频播放器，Ring 3 SMP）：集成 OpenH264、minimp4 与 0BSD 的 miniaac，支持最高 1080p60 MP4/H.264、单声道或双声道 AAC-LC 与低延迟音画同步。HE-AAC 和多声道 AAC 不在此版本支持范围内。
   - `browser`（Neko Browse v3，Ring 3）：Lexbor DOM + litehtml 布局/绘制 + QuickJS-NG + libcurl/nghttp2/Mbed TLS 的现代浏览器；支持 HTTPS、HTTP/2、现代 CSS、JavaScript/Web API、Cookie/缓存/本地存储与多标签页，详见 [浏览器说明](docs/BROWSER.md)。
@@ -84,7 +101,8 @@ Pixel Neko OS 是一款兼具**现代 64 位内核架构（AMD64 / x86-64 长模
 - **三层渐进渲染管线**：
   - **Tier 0 — Classic（保底基线）**：保留 Mac Platinum 经典外观（20px 菜单栏 + 19px 条纹标题栏 + 点阵字体），用于 8bpp、安全模式、安装器模式与回归对照；无壁纸时为纯色灰背景。
   - **Tier 1 — Neko Basic（系统默认）**：24px 透明顶栏 + 23px 透明玻璃窗口标题栏（顶部 5px 抗锯齿圆角、玻璃珠按钮、ClearType 标题 + 柔和光晕）+ Windows 8 式扁平透明玻璃（真实透出下层窗口、壁纸区域采样离线模糊缓存）+ 柔和投影；纯 CPU 合成，不依赖 GPU 3D，支持 16/32bpp。
-  - **Tier 2 — Neko Crystal（GPU 实时模糊）**：布局、度量、命中区与 Neko Basic 完全一致，仅将玻璃背板升级为 GPU 实时 4-Pass 可分离高斯模糊 + 主题着色 + 竖向晶体高光 + 圆角遮罩，采用 VRAM 双缓冲 + VBlank/Fence 无撕裂呈现；首发支持 **NV43（GeForce 6600LE）** 与 **VMware SVGA 3D**。当 GPU 不支持、3D 自检未通过或运行中发生故障时，自动热降级为 Neko Basic（保留 Crystal 偏好并弹出顶部通知条，当帧回落不黑屏），更换受支持显卡后自动启用。
+- **Tier 2 — Neko Crystal（GPU 实时模糊）**：布局、度量、命中区与 Neko Basic 完全一致，仅将玻璃背板升级为 GPU 实时 4-Pass 可分离高斯模糊 + 主题着色 + 竖向晶体高光 + 圆角遮罩，采用 VRAM 双缓冲 + VBlank/Fence 无撕裂呈现；支持 **NV43（GeForce 6600LE）** 与 **VMware SVGA 3D**。当 GPU 不支持、3D 自检未通过或运行中发生故障时，自动热降级为 Neko Basic（保留 Crystal 偏好并弹出顶部通知条，当帧回落不黑屏），更换受支持显卡后自动启用。v26A452b/c/d 补齐了 Tier 2 下的软件光标（GPU 最后覆盖层）、顶栏 Neko 彩虹 Logo 与 Neko Basic 同款的有线/无线/音量图标、GPU 音量面板、GPU 关机提示，以及 GPU 绘制的拖动 / 缩放虚线边框。
+- **窗口拖动 / 缩放预览开关**：控制面板 → 常规页提供“窗口拖动”与“窗口缩放”两组并列开关，可分别选择 **显示窗口内容（实时预览）** 或 **仅显示边框（Crystal 下由 GPU 覆盖层绘制黑白相间虚线）**；设置持久化到 `SYSTEM.PSE`，并通过 `pxe_set_drag_full_window()` / `pxe_set_resize_full_window()` 与 `pxe_basic_sysinfo_t.theme_pad[0]` 位掩码（`PXE_THEME_PAD_*`）对应用开放。
 - **统一主题体系（`.pth`）**：主题为 UTF-8 INI 文本（`format=1`），统一描述视觉效果层级（`classic` / `basic` / `crystal`）、玻璃颜色与不透明度、桌面背景（壁纸路径/模式或纯色）、字体平滑（`bitmap` / `grayscale` / `cleartype_rgb` / `cleartype_bgr`）以及系统声音方案（`wav` / `beeper` / `silent`、开/关机音路径与音量）。`system/themes/` 为唯一主题目录并自动扫描 `*.pth`（≤ 16 KiB，最多 64 个）；内置 `Neko Crystal.pth`、`Neko Basic.pth`、`Classic.pth` 三个只读主题（`builtin=1`，`author=Virtual_Desktop`），误删可在可写系统盘自动恢复；LiveCD / ISO9660 / 安装器等只读介质直接读取内置副本并禁用保存类操作，不产生写盘报错。`PIXEL.pse` v3 持久化已提交主题快照与主题文件路径，兼容读取 v1/v2 旧配置并生成迁移主题；预览会话永不写盘，进程被强制结束时由内核自动还原。
 - **系统开关机声音**：默认使用纯代码合成的 WAV 音效（`scripts/gen_system_sounds.py`，标准库加法合成 + 包络整形 + 立体声混响，无第三方音频素材）：`system/sounds/startup.wav`（约 3 秒上行大九和弦与玻璃铃音泛音，进入桌面首帧后由后台低优先级工作线程播放）与 `system/sounds/shutdown.wav`（约 2 秒下行终止和弦）。关机/重启时在 `g_shutting_down` 并发隔离下先刷新磁盘，再从内存预载 PCM 播放关机音（≤ 6 秒硬超时，落盘后不再访问磁盘；兼容 8/16/24/32-bit PCM 与浮点 WAV、单声道/立体声及非 44.1/48 kHz 采样率归一化）。无音频硬件或解码失败时自动回退蜂鸣器；蜂鸣器与静音方案仍可在主题中手动选择。
 - **Ring 3 控件现代化**：Neko 主题下 `libpxe` 按钮、面板/凹凸框与滚动条采用 4px 圆角、浅灰细边、柔和渐变与 ClearType 文本；PAL8 画布与 Classic 主题保持原经典 Platinum 外观。
@@ -104,18 +122,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A450a.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452d.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A450a.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A452d.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A450a.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452d.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -123,8 +141,10 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A450a.iso
 ---
 
 ## 📚 详细文档索引
-- [PDV 显卡与声卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)
+- [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452d：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A452d）](docs/NETWORK.md)
+- [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
 - [系统调用安全边界与特权隔离](docs/SECURITY.md)
@@ -132,7 +152,7 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A450a.iso
 - [P6 离线安装器与独立引导](docs/P6_INSTALLER.md)
 - [持久化桌面、快捷方式与 Live 只读规则](docs/DESKTOP.md)
 - [ACPI S5 软关机说明](docs/ACPI_S5.md)
-- [v26A450a 发布说明（Neko Crystal / Neko Basic / Classic 三层主题体系）](docs/release-v26A450a.md)
+- 发布说明：[v26A452d](docs/release-v26A452d.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
 - [鸣谢与贡献者（Credits）](docs/CREDITS.md)
 - [第三方开源许可证与版权记录（Third-Party Notices）](docs/THIRD_PARTY_NOTICES.md)
 

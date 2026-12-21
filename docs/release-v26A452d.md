@@ -117,6 +117,21 @@ LFB。Tier 2 激活后 SVGA3D STDU / NV43 Back RT 扫描的是 **GPU 渲染目�
 - §5.5 网络 PDV 契约保留并纳入基准版本说明（e1000 / rtl8139 / rtl8168 / ar9280 都经
   `PDEVICE\` 的 PDV 装载，无 built-in 伪条目）。
 
+#### 3. README 与配套文档同步（同版补充）
+
+- `README.md` 版本号 26A450a → **26A452d**；新增 v26A452a → v26A452d 更新速览，删除过时的
+  “v26A355a 网络预览”行；Tier 2 段落补充 v26A452b/c/d 修复与窗口拖动/缩放预览开关说明；
+  QEMU / 冒烟测试 ISO 文件名改为 `pixel-neko-os_26A452d.iso`；文档索引补齐网络、浏览器说明与
+  v26A451a … v26A452d 的全部发布说明。
+- `docs/NETWORK.md` 重写为 v26A452d：外置 PDV（e1000 / rtl8139 / rtl8168 / ar9280 实验性）、
+  Wi-Fi 802.11 核心与控制面板网络 / Wi-Fi 页、静态 IPv4 / 代理 / NTP 配置、DHCP 续租、
+  完整套接字与 `pxe_net_ctrl` API；删除“无 Wi-Fi / 无套接字”等过时描述。
+- `docs/DESKTOP.md` 更新到 v26A452d：Neko Aurora 默认壁纸 / 纯色背景 / `.pth` 主题（删除
+  Stipple 50% 的旧描述），补充窗口拖动/缩放预览开关。
+- `docs/P6_INSTALLER.md` 版本行与 Limine 引导项改为当前配置（含 Advanced Boot Options），
+  删除过时的 `800x600x16` 描述；`docs/ACPI_S5.md` 版本行更新并补充 Tier 2 关机提示屏幕；
+  `docs/THIRD_PARTY_NOTICES.md` §5 补充 v26A452a–d 修复均为自有实现的说明。
+
 ---
 
 ### 四、版本与验证
