@@ -110,6 +110,12 @@ typedef struct {
     char clock_text[32];
     int tray_vol_x, tray_vol_y, tray_vol_w, tray_vol_muted, tray_vol_level;
     int tray_net_x, tray_net_y, tray_net_w, tray_net_present, tray_net_link;
+    /* Wired vs wireless tray icon selection (same logic as the CPU menubar):
+     * Ethernet = computer + cable + globe / globe+X, Wi-Fi = signal bars
+     * (connected) or globe + red X (radio off/disconnected). */
+    int tray_net_type;
+    int tray_net_wifi_enabled;
+    int tray_net_wifi_rssi;
     int tray_ime_x, tray_ime_y, tray_ime_w, tray_ime_active;
     int hint_x, hint_y;
     const char* hint_text;

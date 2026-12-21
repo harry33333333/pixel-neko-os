@@ -40,6 +40,7 @@
 #include "log.h"
 #include "string.h"
 #include "ui_cursor_shape.h"
+#include "neko_abi.h"
 
 extern int screen_bpp;
 
@@ -51,6 +52,13 @@ typedef struct {
     int win_id;
     int w, h;
     pdv_gpu_surf_t surf;
+    /* Per-window ARGB titlebar overlay (title text + glass beads).  It is
+     * drawn immediately after this window in the z-order loop: the old
+     * single full-screen ui_surf title layer was drawn on top of every
+     * window, so occluded windows' titles/buttons bled through foreground
+     * windows (e.g. "系统信息" visible over 文件管理). */
+    pdv_gpu_surf_t title_surf;
+    int title_w, title_h;
     uint32_t token;
     int valid;
 } gpu_win_surf_t;
@@ -289,6 +297,9 @@ static void gpu_destroy_fixed(void) {
         for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
             if (g_gpu.wins[i].used && g_gpu.wins[i].surf) {
                 ops->surf_destroy(g_gpu.wins[i].surf);
+            }
+            if (g_gpu.wins[i].used && g_gpu.wins[i].title_surf) {
+                ops->surf_destroy(g_gpu.wins[i].title_surf);
             }
         }
         if (g_gpu.ui_surf) ops->surf_destroy(g_gpu.ui_surf);
@@ -677,6 +688,7 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
             }
             if (!found) {
                 ops->surf_destroy(ws->surf);
+                if (ws->title_surf) ops->surf_destroy(ws->title_surf);
                 memset(ws, 0, sizeof(*ws));
             }
         }
@@ -707,7 +719,11 @@ static int gpu_sync_windows(const wm_gpu_scene_t* sc) {
         if (!recreate && (ws->w != w->client_w || ws->h != w->client_h ||
                           ws->token != w->canvas_token)) {
             if (ws->surf) ops->surf_destroy(ws->surf);
+            if (ws->title_surf) ops->surf_destroy(ws->title_surf);
             ws->surf = 0;
+            ws->title_surf = 0;
+            ws->title_w = 0;
+            ws->title_h = 0;
             ws->valid = 0;
             recreate = 1;
         }
@@ -823,12 +839,7 @@ static void gpu_clear_prev_overlays(void) {
         g_gpu.prev_vol_valid = 0;
     }
     for (int i = 0; i < WM_GPU_MAX_WINDOWS; i++) {
-        if (g_gpu.prev_title[i].valid) {
-            (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_title[i].x,
-                                g_gpu.prev_title[i].y, g_gpu.prev_title[i].w,
-                                g_gpu.prev_title[i].h);
-            g_gpu.prev_title[i].valid = 0;
-        }
+        g_gpu.prev_title[i].valid = 0;
         if (g_gpu.prev_shadow[i].valid) {
             gpu_shadow_bands(g_gpu.prev_shadow[i].x, g_gpu.prev_shadow[i].y,
                              g_gpu.prev_shadow[i].w, g_gpu.prev_shadow[i].h,
@@ -932,6 +943,150 @@ static void gpu_render_title_strip(const wm_gpu_scene_t* sc,
             uint32_t color = active ? 0x001A1A24u : 0x006A6A78u;
             gpu_overlay_text(strip, sw, sw, sh_h, tx, ty, max_w, w->title,
                              color, size, flags, sc->title_glow ? 1 : 0);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Menubar tray icons: pixel-identical to the CPU draw_net_indicator() /      */
+/* draw_volume_icon() shapes (and colours), rendered into the ARGB strip.     */
+/* ------------------------------------------------------------------------- */
+
+static uint32_t gpu_pal_color(int idx) {
+    /* ui_compat.c palette32[0..15] (VGA palette). */
+    static const uint32_t rgb[16] = {
+        0x000000u, 0x000080u, 0x008000u, 0x008080u,
+        0x800000u, 0x800080u, 0x804000u, 0xC0C0C0u,
+        0x808080u, 0x0000FFu, 0x00FF00u, 0x00FFFFu,
+        0xFF0000u, 0xFF00FFu, 0xFFFF00u, 0xFFFFFFu
+    };
+    return 0xFF000000u | rgb[idx & 15];
+}
+
+static void gpu_put_pal(uint32_t* strip, int sw, int sh, int x, int y, int idx) {
+    if (x < 0 || y < 0 || x >= sw || y >= sh) return;
+    strip[(size_t)y * (size_t)sw + (size_t)x] = gpu_pal_color(idx);
+}
+
+static void gpu_net_globe_strip(uint32_t* strip, int sw, int sh,
+                                int cx, int cy, int r) {
+    if (r < 2) return;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d = dx * dx + dy * dy;
+            if (d <= r * r && d >= (r - 1) * (r - 1)) {
+                gpu_put_pal(strip, sw, sh, cx + dx, cy + dy, 1);
+            }
+        }
+    }
+    for (int dx = -r + 1; dx <= r - 1; dx++) {
+        if ((dx & 1) == 0) gpu_put_pal(strip, sw, sh, cx + dx, cy, 1);
+        if (dx == 0) {
+            for (int dy = -r + 1; dy <= r - 1; dy++) {
+                gpu_put_pal(strip, sw, sh, cx, cy + dy, 1);
+            }
+        }
+    }
+}
+
+static void gpu_draw_net_indicator(const wm_gpu_scene_t* sc, uint32_t* strip,
+                                   int sw, int sh) {
+    if (!sc->tray_net_present) return;
+    int icon_x = sc->tray_net_x + (sc->tray_net_w - 20) / 2;
+    int icon_y = sc->tray_net_y;
+
+    if (sc->tray_net_type == NEKO_NET_IFACE_TYPE_WIFI) {
+        if (sc->tray_net_link && sc->tray_net_wifi_enabled) {
+            int level = 1;
+            int32_t rssi = sc->tray_net_wifi_rssi;
+            if (rssi >= -55) level = 4;
+            else if (rssi >= -65) level = 3;
+            else if (rssi >= -78) level = 2;
+            for (int bar = 0; bar < 4; ++bar) {
+                int bh = 4 + bar * 3;
+                int bx = icon_x + bar * 4;
+                int color = (bar < level) ? 10 : 8;
+                for (int yy = 0; yy < bh; ++yy) {
+                    for (int xx = 0; xx < 2; ++xx) {
+                        gpu_put_pal(strip, sw, sh, bx + xx, icon_y + 15 - yy, color);
+                    }
+                }
+            }
+        } else {
+            gpu_net_globe_strip(strip, sw, sh, icon_x + 8, icon_y + 7, 6);
+            for (int i = 0; i < 5; i++) {
+                gpu_put_pal(strip, sw, sh, icon_x + 13 + i, icon_y + 9 + i, 12);
+                gpu_put_pal(strip, sw, sh, icon_x + 17 - i, icon_y + 9 + i, 12);
+            }
+        }
+        return;
+    }
+
+    if (sc->tray_net_link) {
+        /* Wired: computer (left) + link cable + globe (right). */
+        for (int yy = 0; yy < 7; yy++) {
+            for (int xx = 0; xx < 8; xx++) {
+                if (yy == 0 || yy == 6 || xx == 0 || xx == 7) {
+                    gpu_put_pal(strip, sw, sh, icon_x + 1 + xx, icon_y + 4 + yy, 0);
+                }
+            }
+        }
+        for (int xx = 3; xx < 7; xx++) gpu_put_pal(strip, sw, sh, icon_x + xx, icon_y + 11, 0);
+        for (int xx = 4; xx < 6; xx++) gpu_put_pal(strip, sw, sh, icon_x + xx, icon_y + 12, 0);
+        for (int xx = 9; xx <= 11; xx++) gpu_put_pal(strip, sw, sh, icon_x + xx, icon_y + 8, 10);
+        int cx = icon_x + 15, cy = icon_y + 8;
+        for (int dy = -4; dy <= 4; dy++) {
+            for (int dx = -4; dx <= 4; dx++) {
+                int d = dx * dx + dy * dy;
+                if (d <= 16 && d >= 9) gpu_put_pal(strip, sw, sh, cx + dx, cy + dy, 1);
+            }
+        }
+        for (int dx = -3; dx <= 3; dx++) gpu_put_pal(strip, sw, sh, cx + dx, cy, 1);
+        for (int dy = -3; dy <= 3; dy++) gpu_put_pal(strip, sw, sh, cx, cy + dy, 1);
+    } else {
+        /* Globe + red cross: network present but not connected. */
+        gpu_net_globe_strip(strip, sw, sh, icon_x + 8, icon_y + 7, 6);
+        for (int i = 0; i < 5; i++) {
+            gpu_put_pal(strip, sw, sh, icon_x + 13 + i, icon_y + 9 + i, 12);
+            gpu_put_pal(strip, sw, sh, icon_x + 17 - i, icon_y + 9 + i, 12);
+        }
+    }
+}
+
+static void gpu_draw_volume_icon(const wm_gpu_scene_t* sc, uint32_t* strip,
+                                 int sw, int sh) {
+    int x = sc->tray_vol_x, y = sc->tray_vol_y;
+    int muted = sc->tray_vol_muted;
+    int volume = gpu_clamp_int(sc->tray_vol_level, 0, 100);
+    for (int row = 0; row < 5; row++) {
+        for (int column = 0; column <= row; column++) {
+            gpu_put_pal(strip, sw, sh, x + 2 + column, y + 7 + row, 0);
+            gpu_put_pal(strip, sw, sh, x + 2 + column, y + 7 - row, 0);
+        }
+    }
+    for (int row = 3; row < 14; row++) {
+        gpu_put_pal(strip, sw, sh, x + 5, y + row, 0);
+        gpu_put_pal(strip, sw, sh, x + 6, y + row, 0);
+    }
+    if (!muted && volume > 0) {
+        gpu_put_pal(strip, sw, sh, x + 9, y + 7, 0);
+        gpu_put_pal(strip, sw, sh, x + 10, y + 8, 0);
+        gpu_put_pal(strip, sw, sh, x + 10, y + 9, 0);
+        gpu_put_pal(strip, sw, sh, x + 9, y + 10, 0);
+    }
+    if (!muted && volume > 35) {
+        gpu_put_pal(strip, sw, sh, x + 12, y + 5, 0);
+        gpu_put_pal(strip, sw, sh, x + 13, y + 6, 0);
+        gpu_put_pal(strip, sw, sh, x + 14, y + 7, 0);
+        gpu_put_pal(strip, sw, sh, x + 14, y + 8, 0);
+        gpu_put_pal(strip, sw, sh, x + 14, y + 9, 0);
+        gpu_put_pal(strip, sw, sh, x + 13, y + 10, 0);
+        gpu_put_pal(strip, sw, sh, x + 12, y + 11, 0);
+    }
+    if (muted) {
+        for (int offset = 0; offset < 8; offset++) {
+            gpu_put_pal(strip, sw, sh, x + 9 + offset, y + 6 + offset, 4);
+            gpu_put_pal(strip, sw, sh, x + 16 - offset, y + 6 + offset, 4);
         }
     }
 }
@@ -1068,24 +1223,10 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
             gpu_overlay_text(strip, sw, sw, mb_h, sc->clock_x, sc->clock_y, 0,
                              sc->clock_text, 0x001E1E28u, menu_size, mflags, 0);
         }
-        /* Tray: network globe, IME pill, volume speaker (pure integer shapes) */
-        if (sc->tray_net_w > 0) {
-            int cx = sc->tray_net_x + sc->tray_net_w / 2;
-            int cy = sc->tray_net_y + 7;
-            uint32_t col = sc->tray_net_present ?
-                (sc->tray_net_link ? 0xFF2E9E5Bu : 0xFFC08020u) : 0xFF8A8A94u;
-            for (int py = -5; py <= 5; py++) {
-                for (int px = -5; px <= 5; px++) {
-                    int d2 = px * px + py * py;
-                    if (d2 <= 25 && d2 >= 16) {
-                        int ax = cx + px, ay = cy + py;
-                        if (ax >= 0 && ax < sw && ay >= 0 && ay < mb_h) {
-                            gpu_argb_blend_pixel(&strip[ay * sw + ax], col);
-                        }
-                    }
-                }
-            }
-        }
+        /* Tray: wired/wireless network icon, IME pill, volume speaker.
+         * The network and volume glyphs are pixel-identical to the CPU
+         * draw_net_indicator()/draw_volume_icon() used by Neko Basic. */
+        if (sc->tray_net_w > 0) gpu_draw_net_indicator(sc, strip, sw, mb_h);
         if (sc->tray_ime_w > 0) {
             int pill_h = 16;
             int pill_y = (mb_h - pill_h) / 2;
@@ -1118,23 +1259,7 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
                              tag, sc->tray_ime_active ? 0x00FFFFFFu : 0x001E1E28u,
                              12, iflags, 0);
         }
-        if (sc->tray_vol_w > 0) {
-            int vx = sc->tray_vol_x + 1;
-            int vy = sc->tray_vol_y + 2;
-            int level = gpu_clamp_int(sc->tray_vol_level, 0, 100);
-            int bars = sc->tray_vol_muted ? 0 : (1 + (level * 2) / 100);
-            for (int b = 0; b < 3; b++) {
-                int bh = 4 + b * 3;
-                int bx = vx + b * 5;
-                int by = vy + 12 - bh;
-                uint32_t col = (b < bars) ? 0xFF1E1E28u : 0x55808090u;
-                if (sc->tray_vol_muted) col = 0x88808090u;
-                gpu_overlay_rect(strip, sw, sw, mb_h, bx, by, 3, bh, col);
-            }
-            if (sc->tray_vol_muted) {
-                gpu_overlay_rect(strip, sw, sw, mb_h, vx, vy + 5, 16, 2, 0xFFC04040u);
-            }
-        }
+        if (sc->tray_vol_w > 0) gpu_draw_volume_icon(sc, strip, sw, mb_h);
         if (!ops->surf_upload_rect(g_gpu.ui_surf, 0, 0, strip, sw * 4, sw, mb_h)) {
             return 0;
         }
@@ -1192,35 +1317,43 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
         if (sc->titlebar_h > 0 && sc->titlebar_h < sh &&
             w->frame_w <= sw && w->frame_x >= 0 && w->frame_y >= 0 &&
             w->frame_x + w->frame_w <= sw && w->frame_y + sc->titlebar_h <= sh) {
-            /* A dropdown popup owns the pixels in its rectangle; never draw a
-             * window titlebar/beads overlay over an open popup panel. */
-            int covered_by_popup = 0;
-            for (int p = 0; p < sc->popup_count && p < WM_GPU_MAX_POPUPS; p++) {
-                const wm_gpu_popup_t* pop = &sc->popups[p];
-                if (pop->w <= 0 || pop->h <= 0) continue;
-                if (w->frame_x < pop->x + pop->w &&
-                    w->frame_x + w->frame_w > pop->x &&
-                    w->frame_y < pop->y + pop->h &&
-                    w->frame_y + sc->titlebar_h > pop->y) {
-                    covered_by_popup = 1;
-                    break;
-                }
-            }
-            if (covered_by_popup) continue;
             size_t bytes = (size_t)w->frame_w * (size_t)sc->titlebar_h * 4u;
             if (bytes <= g_gpu.strip_cap) {
-                gpu_render_title_strip(sc, w, (uint32_t*)g_gpu.strip,
-                                       w->frame_w, sc->titlebar_h);
-                if (!ops->surf_upload_rect(g_gpu.ui_surf, w->frame_x, w->frame_y,
-                                           g_gpu.strip, w->frame_w * 4,
-                                           w->frame_w, sc->titlebar_h)) {
-                    return 0;
+                /* Titlebar overlays live on a per-window ARGB surface and are
+                 * composited in z-order right after their own window (see
+                 * gpu_draw_frame), never on the top-most full-screen layer. */
+                gpu_win_surf_t* ws = gpu_find_win_surf(w->win_id);
+                if (!ws) {
+                    for (int k = 0; k < WM_GPU_MAX_WINDOWS; k++) {
+                        if (!g_gpu.wins[k].used) { ws = &g_gpu.wins[k]; break; }
+                    }
+                    if (ws) {
+                        memset(ws, 0, sizeof(*ws));
+                        ws->used = 1;
+                        ws->win_id = w->win_id;
+                    }
                 }
-                g_gpu.prev_title[i].valid = 1;
-                g_gpu.prev_title[i].x = w->frame_x;
-                g_gpu.prev_title[i].y = w->frame_y;
-                g_gpu.prev_title[i].w = w->frame_w;
-                g_gpu.prev_title[i].h = sc->titlebar_h;
+                if (ws) {
+                    if (!ws->title_surf || ws->title_w != w->frame_w ||
+                        ws->title_h != sc->titlebar_h) {
+                        if (ws->title_surf) ops->surf_destroy(ws->title_surf);
+                        ws->title_surf = 0;
+                        ws->title_w = 0;
+                        ws->title_h = 0;
+                        ws->title_surf = ops->surf_create(w->frame_w, sc->titlebar_h,
+                                                          PDV_DWM_FMT_ARGB8888);
+                        if (!ws->title_surf) return 0;
+                        ws->title_w = w->frame_w;
+                        ws->title_h = sc->titlebar_h;
+                    }
+                    gpu_render_title_strip(sc, w, (uint32_t*)g_gpu.strip,
+                                           w->frame_w, sc->titlebar_h);
+                    if (!ops->surf_upload_rect(ws->title_surf, 0, 0, g_gpu.strip,
+                                               w->frame_w * 4, w->frame_w,
+                                               sc->titlebar_h)) {
+                        return 0;
+                    }
+                }
             }
         }
     }
@@ -1380,6 +1513,15 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
             ops->draw_quad_solid(w->frame_x, w->frame_y + w->frame_h - 1,
                                  w->frame_w, 1,
                                  (ba << 24) | 0x00D8E0F0u);
+        }
+        /* Titlebar text + glass beads belong to this window only and are
+         * drawn here in z-order (after its glass/client), so lower windows'
+         * titles can never leak over a window stacked above them. */
+        if (ws && ws->title_surf && ws->title_w == w->frame_w &&
+            ws->title_h == sc->titlebar_h) {
+            ops->draw_quad_tex(ws->title_surf, 0, 0, ws->title_w, ws->title_h,
+                               w->frame_x, w->frame_y, ws->title_w, ws->title_h,
+                               0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
         }
     }
 

@@ -3544,6 +3544,9 @@ static void wm_gpu_fill_menubar_scene(wm_gpu_scene_t* sc) {
     sc->tray_net_w = nw;
     sc->tray_net_present = ni.present ? 1 : 0;
     sc->tray_net_link = ni.link_up ? 1 : 0;
+    sc->tray_net_type = ni.type;
+    sc->tray_net_wifi_enabled = ni.wifi_enabled ? 1 : 0;
+    sc->tray_net_wifi_rssi = ni.wifi_rssi;
 
     int ix = 0, iw = 0;
     notification_ime_span(&ix, &iw);
