@@ -56,7 +56,9 @@ typedef struct per_cpu {
 
     /* Deferred previous-thread pointer finalized after RSP switches to next thread (+160) */
     void* prev_switch_thread;          /* +160 */
-    /* Per-CPU paranoid SYSRET NMI self-test request (+168) */
+    /* Per-CPU paranoid SYSRET NMI self-test request (+168).  In the SYSRET
+     * user-GS window this is reached via the KERNEL_GS_BASE pointer, never
+     * through [gs:...]. */
     uint64_t nmi_test_pending;         /* +168 */
 
     uint64_t _reserved[2];          /* pad to 192 bytes (3 cache lines) */

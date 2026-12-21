@@ -119,28 +119,26 @@ syscall_entry:
     swapgs
 
     ; Exercise the narrow kernel-CPL/user-GS window before SYSRET.
-    cmp qword [gs:168], 0
-    je .nmi_test_done
-    mov qword [gs:168], 0
-    ; KERNEL_GS_BASE holds this CPU's per_cpu pointer while GS_BASE is user.
-    ; Remember nmi_count so the test can detect whether the hardware NMI was
-    ; actually delivered (rather than relying on a fixed pause loop).
+    ; GS_BASE is now the user GS base.  KERNEL_GS_BASE holds this CPU's
+    ; per_cpu pointer, so access the pending flag through that pointer.
     mov ecx, 0xC0000102
     rdmsr
     shl rdx, 32
     or rax, rdx
-    mov rbx, [rax + 56]
+    cmp qword [rax + 168], 0
+    je .nmi_test_done
+    mov qword [rax + 168], 0
+    ; Remember nmi_count so the test can detect whether the hardware NMI was
+    ; actually delivered rather than relying on a fixed pause loop.
+    mov rbx, rax
+    mov r12, [rbx + 56]
     call lapic_send_nmi_self
     mov ecx, 65536
 .nmi_test_delay:
     pause
     loop .nmi_test_delay
-    mov ecx, 0xC0000102
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    mov rcx, [rax + 56]
-    cmp rcx, rbx
+    mov rcx, [rbx + 56]
+    cmp rcx, r12
     jne .nmi_test_done
     ; Some firmware/APIC combinations drop a self-NMI.  Vector 2 goes through
     ; the same paranoid nmi_entry/IST2 path, so at least exercise the GS

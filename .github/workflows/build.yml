@@ -103,6 +103,13 @@ jobs:
           iso="pixel-neko-os_${{ steps.build.outputs.version }}-net-smoke-test.iso"
           python3 scripts/qemu_network_smoke.py "$iso" e1000
           python3 scripts/qemu_network_smoke.py "$iso" rtl8139
+      - name: Upload kernel symbol map
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-symbols-${{ steps.build.outputs.version }}
+          path: kernel-symbols.txt
+          if-no-files-found: ignore
       - name: Upload cloud logs
         if: always()
         uses: actions/upload-artifact@v4
