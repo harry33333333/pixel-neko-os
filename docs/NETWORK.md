@@ -1,4 +1,4 @@
-# 网络（v26A453a）
+# 网络（v26A453b）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -20,8 +20,12 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   （OCP 地址 `0xA400 + reg×2`）；旧芯片继续走 `MAC0..5` 与 PHYAR；
 - `ar9280.pdv`：Qualcomm Atheros AR9280（`168C:002A`）PCIe **双频（2.4 GHz + 5 GHz）802.11n SoftMAC**。
   v26A453a 起完成 PCIe/RTC/PLL 建立、MAC/BB/RF 初始化值、RX/TX 增益表、合成器与 AGC 校准，并建立
-  64 项 DMA RX 环；`poll()` 把收到的信标/探测响应交给内核 802.11 核心，因此被动扫描可以在真实
-  硬件上列出周围网络（不再恒为 0 个）。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
+  64 项 DMA RX 环；v26A453b 进一步修复 `ar9280_rx_process()` 误把未加密信标触发的
+  `AR_RXS8_KEY_MISS` 当作坏帧丢弃的缺陷，补齐 AR5416/AR9280 EEPROM（真实 MAC、板载天线开关
+  `AR_PHY_SWITCH_COM/CHAIN`、链掩码与前端参数）读取、`AR_PHY_CCA` 噪声底加载与
+  `AR_PHY_AGC_CONTROL_NF` 校准、正确的 PHY 激活顺序与 RXEOL 恢复，并在 `net/wifi/mlme.c` 中改为
+  信道切换完成后再开始 180 ms 被动驻留计时。`poll()` 把收到的信标/探测响应交给内核 802.11 核心，
+  因此被动扫描可以在真实硬件上列出周围网络。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
   TX / 加密 / 数据面尚未实现，**仍属于实验性 Wi-Fi 支持**。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /

@@ -41,6 +41,14 @@
 #define NV43_3D_INST          0x1210U
 #define NV43_3D_CLASS_WORD    0x02084097U
 #define NV43_SUB_3D           7U
+/* Methods 0x0180..0x01FC take RAMHT object handles (looked up by PFIFO puller)
+ * and PGRAPH validates the DMA object class (0x003D = NV_DMA_IN_MEMORY RW). */
+#define NV43_HANDLE_3D_DMA    0x80000021U
+#define NV43_3D_DMA_INST      0x1214U
+#define NV43_3D_DMA_CLASS_RW  0x0000303DU
+
+_Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
+               "NV43 PRAMIN mapping must include the 3D VRAM DMA descriptor");
 
 /* NV40_3D (class 0x4097) method addresses.  All fit the 13 bit method field
  * of the NV4x pushbuffer packet header used by NV43_PACKET(). */
@@ -475,6 +483,8 @@ static void nv43_3d_layout_clear(void) {
  * CPU LFB as it already did before Phase 5. */
 static void nv43_3d_fault(const char* reason) {
     if (g_nv43_3d.faulted) return;
+    uint32_t pf_intr = g_regs ? nv43_read(NV43_PFIFO_INTR) : 0U;
+    uint32_t pf_cache = g_regs ? nv43_read(NV43_PFIFO_CACHE_STATUS) : 0U;
     uint32_t pg_intr = g_regs ? nv43_read(NV43_PGRAPH_INTR) : 0U;
     uint32_t pg_nstatus = g_regs ? nv43_read(0x400104U) : 0U;
     uint32_t pg_nsource = g_regs ? nv43_read(0x400108U) : 0U;
@@ -486,26 +496,26 @@ static void nv43_3d_fault(const char* reason) {
         ? (nv43_read(0x400160U + pg_subc * 4U) & 0xFFFFU) : 0U;
     g_nv43_3d.faulted = 1;
     g_nv43_3d.active = 0;
+    g_nv43_3d.obj_ready = 0;
     g_nv43_3d.draws_pending = 0;
     g_nv43_3d.frame_open = 0;
     nv43_3d_layout_clear();
-    /* The 3D submission shares the 2D pushbuffer ring.  Once this command
-     * stream is abandoned, discard its pending marker so the next 2D wait
-     * does not mistake the orphaned 3D ring state for a live 2D timeout. */
-    g_nv43.pending = 0;
-    /* Acknowledge any pending PFIFO/PGRAPH interrupt so the 2D submit path is
-     * not permanently blocked by a stale interrupt bit. */
+    /* Acknowledge any pending PFIFO/PGRAPH interrupt, then reset and rebind
+     * the shared PFIFO+PGRAPH engines cleanly for 2D so a stalled 3D puller
+     * (e.g. CACHE_ERROR) never leaves subsequent 2D waits wedged. */
     if (g_regs) {
         nv43_write(NV43_PFIFO_INTR, 0xFFFFFFFFU);
         nv43_write(NV43_PGRAPH_INTR, 0xFFFFFFFFU);
     }
+    g_nv43.pending = 0;
+    nv43_recover_2d_engine();
     nv43_3d_restore_scanout();
     nv43_3d_status_text();
-    klog_info("[NV43] 3D DWM disabled (%s); PGRAPH intr=%08x nstatus=%08x "
-              "nsource=%08x class=%04x subc=%u mthd=%04x data=%08x; "
-              "2D/scanout/cursor preserved",
-              reason, pg_intr, pg_nstatus, pg_nsource, pg_class, pg_subc,
-              pg_mthd, pg_data);
+    klog_info("[NV43] 3D DWM disabled (%s); PFIFO intr=%08x cache=%08x "
+              "PGRAPH intr=%08x nstatus=%08x nsource=%08x class=%04x "
+              "subc=%u mthd=%04x data=%08x; 2D/scanout/cursor preserved",
+              reason, pf_intr, pf_cache, pg_intr, pg_nstatus, pg_nsource,
+              pg_class, pg_subc, pg_mthd, pg_data);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -696,22 +706,38 @@ static int nv43_3d_init_object(void) {
     if (!g_nv43.pramin) return 0;
     uint32_t h = NV43_HANDLE_3D;
     uint32_t hash = (h ^ (h >> 9) ^ (h >> 18) ^ (h >> 27)) & 0x1FFU;
-    /* Never stomp a 2D object's RAMHT slot. */
-    if (pdv_mmio_read32(g_nv43.pramin + hash * 2U) != 0U) {
-        klog_info("[NV43] 3D: RAMHT slot 0x%x busy (%08x)", hash,
-                  pdv_mmio_read32(g_nv43.pramin + hash * 2U));
+    uint32_t dh = NV43_HANDLE_3D_DMA;
+    uint32_t dhash = (dh ^ (dh >> 9) ^ (dh >> 18) ^ (dh >> 27)) & 0x1FFU;
+    /* Never stomp a 2D object's RAMHT slot or collide with our own DMA slot. */
+    if (hash == dhash ||
+        pdv_mmio_read32(g_nv43.pramin + hash * 2U) != 0U ||
+        pdv_mmio_read32(g_nv43.pramin + dhash * 2U) != 0U) {
+        klog_info("[NV43] 3D: RAMHT slot 0x%x/0x%x busy (%08x/%08x)", hash, dhash,
+                  pdv_mmio_read32(g_nv43.pramin + hash * 2U),
+                  pdv_mmio_read32(g_nv43.pramin + dhash * 2U));
         return 0;
     }
+    /* Register a class-0x003D (RW) VRAM DMA object in PRAMIN and RAMHT so
+     * PFIFO puller resolves methods 0x0180..0x01FC cleanly on real NV43. */
+    nv43_instance_word(NV43_3D_DMA_INST, 0, NV43_3D_DMA_CLASS_RW);
+    nv43_instance_word(NV43_3D_DMA_INST, 1,
+                       g_nv43.work_off + NV43_SCRATCH_BYTES - 1U);
+    nv43_instance_word(NV43_3D_DMA_INST, 2, 2U);
+    nv43_instance_word(NV43_3D_DMA_INST, 3, 0U);
+    pdv_mmio_write32(g_nv43.pramin + dhash * 2U, NV43_HANDLE_3D_DMA);
+    pdv_mmio_write32(g_nv43.pramin + dhash * 2U + 1U, NV43_3D_DMA_INST);
+
     pdv_mmio_write32(g_nv43.pramin + hash * 2U, NV43_HANDLE_3D);
     pdv_mmio_write32(g_nv43.pramin + hash * 2U + 1U, 0x00100000U | NV43_3D_INST);
     nv43_instance_word(NV43_3D_INST, 0, NV43_3D_CLASS_WORD);
     nv43_instance_word(NV43_3D_INST, 1, 0U);
-    nv43_instance_word(NV43_3D_INST, 2, NV43_DMA_VRAM_INST);
-    nv43_instance_word(NV43_3D_INST, 3, NV43_DMA_VRAM_INST);
+    nv43_instance_word(NV43_3D_INST, 2, NV43_3D_DMA_INST);
+    nv43_instance_word(NV43_3D_INST, 3, NV43_3D_DMA_INST);
     nv43_instance_word(NV43_3D_INST, 4, 0U);
     nv43_instance_word(NV43_3D_INST, 5, 0U);
-    klog_info("[NV43] 3D: NV40_3D object ready handle=%08x inst=0x%x class=%08x sub=%u",
-              NV43_HANDLE_3D, NV43_3D_INST, NV43_3D_CLASS_WORD, NV43_SUB_3D);
+    klog_info("[NV43] 3D: NV40_3D object ready handle=%08x inst=0x%x dma=%08x->0x%x class=%08x sub=%u",
+              NV43_HANDLE_3D, NV43_3D_INST, NV43_HANDLE_3D_DMA, NV43_3D_DMA_INST,
+              NV43_3D_CLASS_WORD, NV43_SUB_3D);
     return 1;
 }
 
@@ -727,7 +753,8 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_RT_HORIZ, 3U), w << 16, h << 16, rt_format,
             NV43_3D_P(NV43_3D_M_VIEWPORT_HORIZ, 2U), w << 16, h << 16,
-            NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 4U), 0U, 0U,
+            NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 1U), 0U,
+            NV43_3D_P(NV43_3D_M_VIEWPORT_CLIP_HORIZ, 2U),
             (w - 1U) << 16, (h - 1U) << 16,
             /* NV40 3D has no scissor-enable bit: SCISSOR_HORIZ/VERT always
              * clip the rasteriser.  The object is created without nouveau's
@@ -831,14 +858,14 @@ static int nv43_3d_emit_static(void) {
         !nv43_3d_upload_glass_atlas(g_nv43_3d.atlas_off + NV43_3D_AT_GLASS_TEX))
         return 0;
 
-    /* Select the NV40_3D object on subchannel 7 and bind every DMA slot to
-     * the VRAM instance descriptor built by nv43_init_objects(). */
+    /* Select the NV40_3D object on subchannel 7 and bind every DMA slot via
+     * its RAMHT handle (methods 0x0180..0x01FC are translated by PFIFO). */
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(0x0000U, 1U), NV43_HANDLE_3D,
-            NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 3U), NV43_DMA_VRAM_INST,
-            NV43_DMA_VRAM_INST, NV43_DMA_VRAM_INST,
-            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 3U), NV43_DMA_VRAM_INST,
-            NV43_DMA_VRAM_INST, NV43_DMA_VRAM_INST))
+            NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 3U), NV43_HANDLE_3D_DMA,
+            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 3U), NV43_HANDLE_3D_DMA,
+            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA))
         return 0;
 
     uint32_t f0 = nv43_f32_from_i32(0);
@@ -1305,7 +1332,7 @@ static uint32_t nv43_3d_get_caps(void) {
 
 static int nv43_3d_has_faulted(void) { return g_nv43_3d.faulted ? 1 : 0; }
 
-static pdv_gpu_surf_t nv43_3d_surf_create(int w, int h, uint32_t format) {
+static pdv_gpu_surf_t nv43_3d_surf_create_locked(int w, int h, uint32_t format) {
     if (g_nv43_3d.faulted || !g_nv43_3d.layout_ready) return 0U;
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0U;
     if (format != PDV_DWM_FMT_XRGB8888 && format != PDV_DWM_FMT_ARGB8888) return 0U;
@@ -1355,7 +1382,7 @@ static pdv_gpu_surf_t nv43_3d_surf_create(int w, int h, uint32_t format) {
     return (pdv_gpu_surf_t)(slot + 1);
 }
 
-static void nv43_3d_surf_destroy(pdv_gpu_surf_t s) {
+static void nv43_3d_surf_destroy_locked(pdv_gpu_surf_t s) {
     if (!s || s > NV43_3D_SURF_MAX) return;
     nv43_3d_surf_t* e = &g_nv43_3d.surf[s - 1U];
     if (!e->used) return;
@@ -1374,9 +1401,9 @@ static void nv43_3d_surf_destroy(pdv_gpu_surf_t s) {
 }
 
 /* CPU write-combining row copy + memory barrier (plan 7.4-4 step 1). */
-static int nv43_3d_surf_upload_rect(pdv_gpu_surf_t s, int dx, int dy,
-                                    const void* src_pixels, int src_pitch,
-                                    int w, int h) {
+static int nv43_3d_surf_upload_rect_locked(pdv_gpu_surf_t s, int dx, int dy,
+                                           const void* src_pixels, int src_pitch,
+                                           int w, int h) {
     if (g_nv43_3d.faulted || !s || s > NV43_3D_SURF_MAX) return 0;
     nv43_3d_surf_t* e = &g_nv43_3d.surf[s - 1U];
     if (!e->used || !src_pixels || src_pitch <= 0 || w <= 0 || h <= 0) return 0;
@@ -1403,37 +1430,78 @@ static int nv43_3d_surf_upload_rect(pdv_gpu_surf_t s, int dx, int dy,
     return 1;
 }
 
+static pdv_gpu_surf_t nv43_3d_surf_create(int w, int h, uint32_t format) {
+    nv43_lock();
+    pdv_gpu_surf_t s = nv43_3d_surf_create_locked(w, h, format);
+    nv43_unlock();
+    return s;
+}
+
+static void nv43_3d_surf_destroy(pdv_gpu_surf_t s) {
+    nv43_lock();
+    nv43_3d_surf_destroy_locked(s);
+    nv43_unlock();
+}
+
+static int nv43_3d_surf_upload_rect(pdv_gpu_surf_t s, int dx, int dy,
+                                    const void* src_pixels, int src_pitch,
+                                    int w, int h) {
+    nv43_lock();
+    int r = nv43_3d_surf_upload_rect_locked(s, dx, dy, src_pixels, src_pitch, w, h);
+    nv43_unlock();
+    return r;
+}
+
 static int nv43_3d_frame_begin(void) {
-    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.layout_ready) return 0;
-    if (g_nv43_3d.frame_open) return 0; /* previous frame was never presented */
+    nv43_lock();
+    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.layout_ready) {
+        nv43_unlock();
+        return 0;
+    }
+    if (g_nv43_3d.frame_open) {
+        nv43_unlock();
+        return 0; /* previous frame was never presented */
+    }
     if (!(g_nv43_3d.flags & NV43_3D_F_STATIC)) {
-        if (!nv43_3d_emit_static()) return 0;
+        if (!nv43_3d_emit_static()) {
+            nv43_unlock();
+            return 0;
+        }
     }
     if (!nv43_3d_emit_rt(g_nv43_3d.back_off, g_nv43_3d.mode_w, g_nv43_3d.mode_h,
-                         g_nv43_3d.mode_pitch, PDV_DWM_FMT_XRGB8888))
+                         g_nv43_3d.mode_pitch, PDV_DWM_FMT_XRGB8888)) {
+        nv43_unlock();
         return 0;
+    }
     g_nv43_3d.vert_slot = 0;
     g_nv43_3d.frame_open = 1;
+    nv43_unlock();
     return 1;
 }
 
 static void nv43_3d_draw_quad_solid(int x, int y, int w, int h, uint32_t argb) {
-    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) return;
-    (void)nv43_3d_draw_solid_impl(x, y, w, h, argb);
+    nv43_lock();
+    if (g_nv43_3d.active && !g_nv43_3d.faulted && g_nv43_3d.frame_open)
+        (void)nv43_3d_draw_solid_impl(x, y, w, h, argb);
+    nv43_unlock();
 }
 
 static void nv43_3d_draw_quad_tex(pdv_gpu_surf_t src, int sx, int sy, int sw, int sh,
                                   int dx, int dy, int dw, int dh,
                                   uint32_t tint_argb, uint32_t flags) {
-    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) return;
-    if (!src || src > NV43_3D_SURF_MAX) return;
-    nv43_3d_surf_t* e = &g_nv43_3d.surf[src - 1U];
-    if (!e->used || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
-    uint32_t filter = (flags & PDV_DWM_FLAG_BILINEAR) ? NV43_3D_TEXFILTER_LINEAR
-                                                      : NV43_3D_TEXFILTER_NEAREST;
-    int blend = (flags & PDV_DWM_FLAG_ALPHA_BLEND) ? 1 : 0;
-    (void)nv43_3d_draw_tex_impl(e->off, e->w, e->h, e->pitch, filter,
-                                sx, sy, sw, sh, dx, dy, dw, dh, tint_argb, blend);
+    nv43_lock();
+    if (g_nv43_3d.active && !g_nv43_3d.faulted && g_nv43_3d.frame_open &&
+        src && src <= NV43_3D_SURF_MAX) {
+        nv43_3d_surf_t* e = &g_nv43_3d.surf[src - 1U];
+        if (e->used && sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+            uint32_t filter = (flags & PDV_DWM_FLAG_BILINEAR) ? NV43_3D_TEXFILTER_LINEAR
+                                                              : NV43_3D_TEXFILTER_NEAREST;
+            int blend = (flags & PDV_DWM_FLAG_ALPHA_BLEND) ? 1 : 0;
+            (void)nv43_3d_draw_tex_impl(e->off, e->w, e->h, e->pitch, filter,
+                                        sx, sy, sw, sh, dx, dy, dw, dh, tint_argb, blend);
+        }
+    }
+    nv43_unlock();
 }
 
 /* Real-time crystal glass (plan 7.4-3): Back RT -> 1/2 downsample -> H blur ->
@@ -1445,14 +1513,23 @@ static void nv43_3d_draw_quad_tex(pdv_gpu_surf_t src, int sx, int sy, int sw, in
 static void nv43_3d_draw_crystal_glass(int x, int y, int w, int h,
                                        int corner_radius, uint32_t tint_argb,
                                        uint8_t blur_radius, uint8_t highlight_alpha) {
-    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) return;
-    (void)nv43_3d_glass_impl(x, y, w, h, corner_radius, tint_argb,
-                             highlight_alpha, blur_radius);
+    nv43_lock();
+    if (g_nv43_3d.active && !g_nv43_3d.faulted && g_nv43_3d.frame_open)
+        (void)nv43_3d_glass_impl(x, y, w, h, corner_radius, tint_argb,
+                                 highlight_alpha, blur_radius);
+    nv43_unlock();
 }
 
 static int nv43_3d_frame_present(int wait_vblank) {
-    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) return 0;
-    if (!nv43_3d_wait_idle()) return 0;
+    nv43_lock();
+    if (!g_nv43_3d.active || g_nv43_3d.faulted || !g_nv43_3d.frame_open) {
+        nv43_unlock();
+        return 0;
+    }
+    if (!nv43_3d_wait_idle()) {
+        nv43_unlock();
+        return 0;
+    }
     g_kapi->fb_flush();
     if (wait_vblank) nvidia_wait_vblank();
     /* Single 32-bit CRTC start write flips the scanout to the freshly
@@ -1470,6 +1547,7 @@ static int nv43_3d_frame_present(int wait_vblank) {
     }
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
+    nv43_unlock();
     return 1;
 }
 
@@ -1529,15 +1607,15 @@ static int nv43_3d_selftest_fail(int stage, int x, int y, uint32_t got, uint32_t
 
 static int nv43_3d_selftest(void) {
     if (!g_nv43_3d.layout_ready) return 0;
-    pdv_gpu_surf_t rt = nv43_3d_surf_create(NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
-                                            PDV_DWM_FMT_ARGB8888);
-    pdv_gpu_surf_t tex = nv43_3d_surf_create(NV43_3D_SELF_TEX, NV43_3D_SELF_TEX,
-                                             PDV_DWM_FMT_ARGB8888);
+    pdv_gpu_surf_t rt = nv43_3d_surf_create_locked(NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
+                                                   PDV_DWM_FMT_ARGB8888);
+    pdv_gpu_surf_t tex = nv43_3d_surf_create_locked(NV43_3D_SELF_TEX, NV43_3D_SELF_TEX,
+                                                    PDV_DWM_FMT_ARGB8888);
     if (!rt || !tex) {
         klog_info("[NV43] 3D DWM self-test FAIL: surface allocation");
         nv43_3d_fault("self-test surface allocation failed");
-        if (rt) nv43_3d_surf_destroy(rt);
-        if (tex) nv43_3d_surf_destroy(tex);
+        if (rt) nv43_3d_surf_destroy_locked(rt);
+        if (tex) nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     /* Seed the 16x16 source surface one row at a time (keeps the kernel
@@ -1547,8 +1625,8 @@ static int nv43_3d_selftest(void) {
         uint32_t row[NV43_3D_SELF_TEX];
         for (int x = 0; x < NV43_3D_SELF_TEX; ++x)
             row[x] = nv43_3d_self_tex_pixel(x, y);
-        ok = nv43_3d_surf_upload_rect(tex, 0, y, row, NV43_3D_SELF_TEX * 4,
-                                      NV43_3D_SELF_TEX, 1);
+        ok = nv43_3d_surf_upload_rect_locked(tex, 0, y, row, NV43_3D_SELF_TEX * 4,
+                                             NV43_3D_SELF_TEX, 1);
     }
     nv43_3d_surf_t* rte = &g_nv43_3d.surf[rt - 1U];
     uint32_t stride = rte->pitch >> 2;
@@ -1572,8 +1650,8 @@ static int nv43_3d_selftest(void) {
     if (!ok || g_nv43_3d.faulted) {
         klog_info("[NV43] 3D DWM self-test FAIL: command stream");
         if (!g_nv43_3d.faulted) nv43_3d_fault("self-test command stream failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     g_kapi->fb_flush();
@@ -1584,8 +1662,8 @@ static int nv43_3d_selftest(void) {
     if (!px) {
         klog_info("[NV43] 3D DWM self-test FAIL: readback mapping");
         nv43_3d_fault("self-test readback mapping failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     for (int y = 0; y < NV43_3D_SELF_SIZE; ++y) {
@@ -1607,8 +1685,8 @@ static int nv43_3d_selftest(void) {
     if (ok) ok = nv43_3d_rt_readback(rte, &px);
     if (!ok) {
         if (!g_nv43_3d.faulted) nv43_3d_fault("self-test blur command stream failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     for (int y = 0; y < NV43_3D_SELF_SIZE; ++y)
@@ -1624,8 +1702,8 @@ static int nv43_3d_selftest(void) {
                             NV43_BLUR_REF_RADIUS) ||
         !nv43_3d_rt_readback(rte, &px)) {
         if (!g_nv43_3d.faulted) nv43_3d_fault("self-test tint command stream failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     for (int y = 0; y < NV43_3D_SELF_SIZE; ++y)
@@ -1644,8 +1722,8 @@ static int nv43_3d_selftest(void) {
                             NV43_BLUR_REF_RADIUS) ||
         !nv43_3d_rt_readback(rte, &px)) {
         if (!g_nv43_3d.faulted) nv43_3d_fault("self-test highlight command stream failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     for (int x = 4; x < 28; ++x) {
@@ -1667,8 +1745,8 @@ static int nv43_3d_selftest(void) {
                             NV43_BLUR_REF_RADIUS) ||
         !nv43_3d_rt_readback(rte, &px)) {
         if (!g_nv43_3d.faulted) nv43_3d_fault("self-test corner command stream failed");
-        nv43_3d_surf_destroy(rt);
-        nv43_3d_surf_destroy(tex);
+        nv43_3d_surf_destroy_locked(rt);
+        nv43_3d_surf_destroy_locked(tex);
         return 0;
     }
     static const struct { uint8_t x, y; uint32_t want; } corner_checks[] = {
@@ -1685,8 +1763,8 @@ static int nv43_3d_selftest(void) {
                                          got, corner_checks[i].want);
     }
 
-    nv43_3d_surf_destroy(rt);
-    nv43_3d_surf_destroy(tex);
+    nv43_3d_surf_destroy_locked(rt);
+    nv43_3d_surf_destroy_locked(tex);
     return 1;
 }
 
@@ -1742,39 +1820,52 @@ static int nv43_3d_layout(int w, int h, uint32_t pitch, uint32_t limit) {
  * change rebuilds the RT / blur / atlas partition and drops every old surface
  * handle; a sticky fault is never retried at the next modeset. */
 static void nv43_3d_configure(const pdv_fb_surface_t* surf) {
+    nv43_lock();
     nv43_3d_layout_clear();
     g_nv43_3d.active = 0;
-    if (!g_nv43.eligible || !surf) return;
+    if (!g_nv43.eligible || !surf) { nv43_unlock(); return; }
     if (g_nv43_3d.faulted) {
         nv43_3d_status_text();
+        nv43_unlock();
         return;
     }
     if (!g_nv43.engine_ready || !g_nv43.work_off || !g_nv43.scratch ||
-        !g_nv43.ring || !g_nv43.user || !g_nv43.pramin)
+        !g_nv43.ring || !g_nv43.user || !g_nv43.pramin) {
+        nv43_unlock();
         return;
-    if (surf->bpp != 32 || surf->width < 64U || surf->height < 64U) return;
-    if (surf->framebuffer_phys < g_bar1) return;
+    }
+    if (surf->bpp != 32 || surf->width < 64U || surf->height < 64U) {
+        nv43_unlock();
+        return;
+    }
+    if (surf->framebuffer_phys < g_bar1) {
+        nv43_unlock();
+        return;
+    }
     /* The DWM Front FB is VRAM offset 0, which must also be the kernel's 2D
      * LFB so a runtime fault can simply restore the scanout to 0 and the
      * CPU/2D Neko Basic compositor stays visible. */
     if (surf->framebuffer_phys - g_bar1 != NV43_3D_FRONT_OFF) {
         klog_info("[NV43] 3D DWM off: LFB not at VRAM offset 0 (0x%x)",
                   (unsigned int)(surf->framebuffer_phys - g_bar1));
+        nv43_unlock();
         return;
     }
     if (!nv43_3d_layout((int)surf->width, (int)surf->height, surf->pitch,
                         g_nv43.work_off)) {
         klog_info("[NV43] 3D DWM off: VRAM layout does not fit (work_off=0x%x)",
                   g_nv43.work_off);
+        nv43_unlock();
         return;
     }
     if (!g_nv43_3d.obj_ready && !nv43_3d_init_object()) {
         nv43_3d_fault("NV40_3D object registration failed");
+        nv43_unlock();
         return;
     }
     g_nv43_3d.obj_ready = 1;
     if (!g_nv43_3d.selftest_done) {
-        if (!nv43_3d_selftest()) return;
+        if (!nv43_3d_selftest()) { nv43_unlock(); return; }
         g_nv43_3d.selftest_done = 1;
         g_nv43_3d.blur_ready = 1;
         klog_info("[NV43] 3D DWM self-test PASS (solid/tex/blur/crystal_glass)");
@@ -1789,4 +1880,5 @@ static void nv43_3d_configure(const pdv_fb_surface_t* surf) {
               g_nv43_3d.blur_pitch, g_nv43_3d.atlas_off, g_nv43_3d.heap_start,
               g_nv43_3d.heap_end, g_nv43_3d.mode_w, g_nv43_3d.mode_h,
               nv43_3d_get_caps());
+    nv43_unlock();
 }

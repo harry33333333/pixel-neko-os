@@ -1,5 +1,18 @@
 /* Included by nvg7x.c after its MMIO and CRTC helpers. The NV43 driver
- * owns PFIFO channel 0; LFB drawing calls are serialized by their caller. */
+ * owns PFIFO channel 0; SMP callers (compositor vs modeset) are serialized
+ * by g_nv43_lock. */
+static volatile int g_nv43_lock;
+
+static void nv43_lock(void) {
+    while (__atomic_test_and_set(&g_nv43_lock, __ATOMIC_ACQUIRE)) {
+        __asm__ __volatile__("pause");
+    }
+}
+
+static void nv43_unlock(void) {
+    __atomic_clear(&g_nv43_lock, __ATOMIC_RELEASE);
+}
+
 static uint32_t nv43_read(uint32_t reg) {
     return pdv_mmio_read32(g_regs + reg);
 }
@@ -21,8 +34,10 @@ static void nv43_update_status(void) {
 }
 
 static void nv43_2d_fault(const char* reason) {
+    if (g_nv43.faulted) return;
     uint32_t get = pdv_mmio_read32(g_nv43.user + NV43_USER_GET);
     uint32_t stat = nv43_read(NV43_PGRAPH_STATUS);
+    uint32_t cache = nv43_read(NV43_PFIFO_CACHE_STATUS);
     uint32_t graph_irq = nv43_read(NV43_PGRAPH_INTR);
     uint32_t fifo_irq = nv43_read(NV43_PFIFO_INTR);
 
@@ -40,8 +55,8 @@ static void nv43_2d_fault(const char* reason) {
     g_nv43.pending = 0;
     g_nv43.faulted = 1; /* Do not retry a failed engine at every modeset. */
     nv43_update_status();
-    klog_info("[NV43] 2D disabled (%s): GET=%08x PUT=%08x PGRAPH=%08x IRQ=%08x/%08x",
-              reason, get, g_nv43.put * 4U, stat, graph_irq, fifo_irq);
+    klog_info("[NV43] 2D disabled (%s): GET=%08x PUT=%08x CACHE=%08x PGRAPH=%08x IRQ=%08x/%08x",
+              reason, get, g_nv43.put * 4U, cache, stat, graph_irq, fifo_irq);
 }
 
 static int nv43_wait_idle(void) {
@@ -398,12 +413,46 @@ static void nv43_init_engines(void) {
         nv43_write(fifo[i][0], fifo[i][1]);
     for (unsigned int i = 0; i < NV43_CMD_PAD; ++i) pdv_mmio_write32(g_nv43.ring + i, 0);
     g_nv43.put = NV43_CMD_PAD; /* GET starts at 0 and reads the initialized NOPs. */
+    g_nv43.pending = 0;
     (void)pdv_mmio_read32(g_nv43.ring);
     nv43_write(NV43_PFIFO_DMA_PUSH, 1U);
     nv43_write(NV43_PFIFO_PUSH, 1U);
     nv43_write(NV43_PFIFO_PULL, 1U);
     nv43_write(0x3254U, 1U);
     nv43_write(NV43_PFIFO_CACHES, 1U);
+}
+
+static int nv43_bind_2d_objects(void) {
+    return NV43_SUBMIT(NV43_PACKET(NV43_SUB_SURF, 0, 1U), NV43_HANDLE_SURF,
+                       NV43_PACKET(NV43_SUB_CLIP, 0, 1U), NV43_HANDLE_CLIP,
+                       NV43_PACKET(NV43_SUB_CLIP, 0x0300U, 2U), 0, 0x7FFF7FFFU,
+                       NV43_PACKET(NV43_SUB_GDI, 0, 1U), NV43_HANDLE_GDI,
+                       NV43_PACKET(NV43_SUB_GDI, 0x0198U, 1U), NV43_HANDLE_SURF,
+                       NV43_PACKET(NV43_SUB_GDI, 0x02FCU, 1U), 3U, /* SRCCOPY */
+                       NV43_PACKET(NV43_SUB_BLT, 0, 1U), NV43_HANDLE_BLT,
+                       NV43_PACKET(NV43_SUB_BLT, 0x0188U, 1U), NV43_HANDLE_CLIP,
+                       NV43_PACKET(NV43_SUB_BLT, 0x019CU, 1U), NV43_HANDLE_SURF,
+                       NV43_PACKET(NV43_SUB_BLT, 0x02FCU, 1U), 3U);
+}
+
+/* Re-initialize PFIFO + PGRAPH for 2D after a 3D fault so a stalled 3D
+ * puller / CACHE1 error never leaves the shared 2D pushbuffer wedged. */
+static void nv43_recover_2d_engine(void) {
+    if (!g_regs || !g_nv43.engine_ready || g_nv43.faulted ||
+        !g_nv43.pramin || !g_nv43.ring || !g_nv43.user) return;
+    uint32_t old_off = g_nv43.surface_off;
+    uint32_t old_pitch = g_nv43.surface_pitch;
+    uint32_t old_fmt = g_nv43.surface_format;
+    int old_bpp = g_nv43.mode_bpp;
+    nv43_init_engines();
+    g_nv43.surface_off = 0xFFFFFFFFU;
+    g_nv43.surface_pitch = 0;
+    g_nv43.surface_format = 0;
+    if (!nv43_bind_2d_objects()) return;
+    if (old_bpp && old_pitch) {
+        (void)nv43_set_surface(old_off, old_pitch, old_fmt);
+        (void)nv43_set_gdi_format(old_bpp);
+    }
 }
 
 static int nv43_start_2d(void) {
@@ -413,16 +462,7 @@ static int nv43_start_2d(void) {
         g_nv43.user = g_kapi->mmio_map_uc(g_bar0 + NV43_USER, 0x1000U);
     if (!g_nv43.pramin || !g_nv43.user) return 0;
     nv43_init_engines();
-    if (!NV43_SUBMIT(NV43_PACKET(NV43_SUB_SURF, 0, 1U), NV43_HANDLE_SURF,
-                     NV43_PACKET(NV43_SUB_CLIP, 0, 1U), NV43_HANDLE_CLIP,
-                     NV43_PACKET(NV43_SUB_CLIP, 0x0300U, 2U), 0, 0x7FFF7FFFU,
-                     NV43_PACKET(NV43_SUB_GDI, 0, 1U), NV43_HANDLE_GDI,
-                     NV43_PACKET(NV43_SUB_GDI, 0x0198U, 1U), NV43_HANDLE_SURF,
-                     NV43_PACKET(NV43_SUB_GDI, 0x02FCU, 1U), 3U, /* SRCCOPY */
-                     NV43_PACKET(NV43_SUB_BLT, 0, 1U), NV43_HANDLE_BLT,
-                     NV43_PACKET(NV43_SUB_BLT, 0x0188U, 1U), NV43_HANDLE_CLIP,
-                     NV43_PACKET(NV43_SUB_BLT, 0x019CU, 1U), NV43_HANDLE_SURF,
-                     NV43_PACKET(NV43_SUB_BLT, 0x02FCU, 1U), 3U) ||
+    if (!nv43_bind_2d_objects() ||
         !nv43_selftest(16) || !nv43_selftest(32)) {
         if (!g_nv43.faulted) nv43_2d_fault("off-screen pixel readback failed");
         return 0;
@@ -445,8 +485,12 @@ static int nv43_surface_bpp(const pdv_fb_surface_t* surf) {
 
 static void nv43_configure_mode(const pdv_fb_surface_t* surf) {
     if (!g_nv43.eligible) return;
+    nv43_lock();
     g_nv43.mode_bpp = 0;
-    if (!nv43_prepare_vram(surf)) return;
+    if (!nv43_prepare_vram(surf)) {
+        nv43_unlock();
+        return;
+    }
     nv43_init_cursor();
     uint64_t off = surf->framebuffer_phys - g_bar1;
     int bpp = nv43_surface_bpp(surf);
@@ -461,6 +505,7 @@ static void nv43_configure_mode(const pdv_fb_surface_t* surf) {
         g_nv43.mode_bpp = bpp;
     }
     nv43_update_status();
+    nv43_unlock();
 }
 
 static int nv43_draw_layout_matches(const pdv_fb_surface_t* surf, int w, int h, int bpp) {

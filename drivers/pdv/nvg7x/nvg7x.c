@@ -1052,7 +1052,9 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
     }
 
     if (g_nv43.eligible) {
+        nv43_lock();
         (void)nv43_wait_idle();
+        nv43_unlock();
         g_kapi->fb_flush();
     }
     nvidia_mode_state_t saved;
@@ -1437,7 +1439,9 @@ static int nvidia_g7x_flip_scanout(uint64_t fb_offset_bytes) {
     if (g_nv43.eligible) {
         if (!nv43_scanout_allowed(fb_offset_bytes,
                                   (uint64_t)g_cur_pitch * (uint32_t)g_cur_h)) return 0;
+        nv43_lock();
         (void)nv43_wait_idle();
+        nv43_unlock();
         g_kapi->fb_flush();
     }
     nvidia_pcrtc_write(NV_CRTC_START_REG, (unsigned int)fb_offset_bytes);
@@ -1873,12 +1877,17 @@ static void nvidia_g7x_fill_rect(int x, int y, int width, int height,
         if (!nv43_clip_axis(&sx, &x, &width, sw) ||
             !nv43_clip_axis(&sy, &y, &height, sh)) return;
         /* GDI accepts XRGB only. Preserve nonzero high bytes via CPU. */
+        nv43_lock();
         if (nv43_draw_layout_matches(&surf, sw, sh, sbpp) &&
             (sbpp == 16 || !(color & 0xFF000000U)) &&
             nv43_set_surface(g_nv43.surface_off, surf.pitch,
                              sbpp == 16 ? NV43_SURF_RGB565 : NV43_SURF_XRGB8888) &&
-            nv43_emit_fill(x, y, width, height, sbpp == 16 ? (uint16_t)color : color)) return;
+            nv43_emit_fill(x, y, width, height, sbpp == 16 ? (uint16_t)color : color)) {
+            nv43_unlock();
+            return;
+        }
         (void)nv43_wait_idle();
+        nv43_unlock();
     } else {
         if (x < 0) { width += x; x = 0; }
         if (y < 0) { height += y; y = 0; }
@@ -1929,11 +1938,16 @@ static void nvidia_g7x_screen_blt(int sx, int sy, int dx, int dy,
         sbpp = (int)surf.bpp;
         if (!nv43_clip_axis(&sx, &dx, &width, sw) ||
             !nv43_clip_axis(&sy, &dy, &height, sh)) return;
+        nv43_lock();
         if (nv43_draw_layout_matches(&surf, sw, sh, sbpp) &&
             nv43_set_surface(g_nv43.surface_off, surf.pitch,
                              sbpp == 16 ? NV43_SURF_RGB565 : NV43_SURF_ARGB8888) &&
-            nv43_emit_blt(sx, sy, dx, dy, width, height)) return;
+            nv43_emit_blt(sx, sy, dx, dy, width, height)) {
+            nv43_unlock();
+            return;
+        }
         (void)nv43_wait_idle();
+        nv43_unlock();
     } else {
         if (sx < 0) { width += sx; dx -= sx; sx = 0; }
         if (sy < 0) { height += sy; dy -= sy; sy = 0; }
@@ -1972,7 +1986,9 @@ static void nvidia_g7x_screen_blt(int sx, int sy, int dx, int dy,
 }
 
 static void nvidia_g7x_sync(void) {
+    nv43_lock();
     (void)nv43_wait_idle();
+    nv43_unlock();
     g_kapi->fb_flush();
 }
 

@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453a)
+# Pixel Neko OS Desktop (v26A453b)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -106,21 +106,23 @@ below every window, so a window stacked on top of another window hid the
 lower window's boundary shadow. The per-window shadow uses the same
 `wm_theme_shadow_*` alpha tables as the CPU compositor (also for Neko Crystal).
 
-**NV43 (GeForce 6600LE) 3D validation and refresh (v26A453a)** — the NV40_3D
-pushbuffer had been emitting two method offsets that do not exist on NV43:
-`NORMALIZE_ENABLE` (an NV30/NV35 method at `0x37c`) and `0x1da4` (an NV20
-method). A real 6600LE responded with a PGRAPH illegal-method interrupt; the
-stalled pushbuffer then also made the 2D-idle check time out, disabling 2D
-acceleration and leaving the desktop with inconsistent screen refreshes.
-The driver now emits only NV40-valid methods, and the host test
-`scripts/test_nv43.c` asserts every emitted method against an explicit
-NV40_3D whitelist. NV43 3D DWM self-test and 2D fallback remain independently
-gated. In addition, the WM forces one full composite for the first window
-present following a mouse-button edge, so the visual result of a click is
-never left on the incremental/direct-scanout path. The NVIDIA driver
-descriptor is now named `NVIDIA PCIe GPU` so Pascal
-GP106 boards that use the shared GOP/VBE BAR1 scanout path are not reported as
-"G7x" in `[DRV ] probing/active` logs.
+**NV43 (GeForce 6600LE) 3D validation and 2D fault isolation (v26A453a–v26A453b)** —
+v26A453a removed invalid NV20/NV30 method offsets (`0x37c`, `0x1da4`) and added
+PGRAPH fault diagnostics; v26A453b fixes the real hardware fault caught on 6600LE:
+`DMA_*` methods (`0x0180..0x019C`) are translated by PFIFO via RAMHT, so passing
+the raw PRAMIN address `0x1200` caused `PFIFO_INTR` (`CACHE_ERROR`) and wedged
+the shared CACHE1 puller, which later triggered 2D `idle timeout` during modeset.
+`nv43_3d.inc` now registers a dedicated class-`0x003D` (`NV_DMA_IN_MEMORY`) RW
+VRAM DMA object in PRAMIN/RAMHT (`0x80000021 -> 0x1214`), splits
+`VIEWPORT_TX_ORIGIN`/`VIEWPORT_CLIP_HORIZ` to skip the `0x02BC` gap, and fixes
+missing `NV40_FP_OUT_REG(1/2/3)` destination fields in `fp_blur_separable` and
+`fp_crystal_glass`. On any 3D fault, `nv43_3d_fault()` cleanly resets and rebinds
+PFIFO+PGRAPH for 2D, and a lightweight spinlock serializes SMP 2D/3D/modeset
+callers. The host test `scripts/test_nv43.c` now models RAMHT lookup on
+`0x0180..0x01FC`, verifies DMA class `0x003D`, and checks every FP30 output
+register. In addition, the WM forces one full composite for the first window
+present following a mouse-button edge, and the NVIDIA driver descriptor is named
+`NVIDIA PCIe GPU`.
 
 ## Live mode
 

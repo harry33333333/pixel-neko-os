@@ -403,10 +403,14 @@ static void mlme_scan_start_channel(wifi_dev_t* dev, uint64_t now) {
     uint16_t ch = m->scan_channels[m->scan_channel_index];
     m->scan_channel = ch;
     m->scan_probe_sent = 0;
-    m->scan_phase_start_ns = now;
-    m->scan_deadline_ns = now + (uint64_t)WIFI_SCAN_DWELL_MS * NET_MS;
     if (dev->set_channel) (void)dev->set_channel(dev, ch);
     dev->channel = ch;
+    /* Start the dwell timer after the radio has finished tuning/calibrating
+     * so hardware channel-reset time does not eat into passive beacon dwell. */
+    uint64_t settled = cpu_monotonic_ns();
+    if (settled < now) settled = now;
+    m->scan_phase_start_ns = settled;
+    m->scan_deadline_ns = settled + (uint64_t)WIFI_SCAN_DWELL_MS * NET_MS;
 }
 
 static void mlme_autoconnect_from_results(wifi_dev_t* dev);

@@ -222,8 +222,10 @@ static int emu_valid_3d_method(uint32_t method) {
         break;
     }
     /* Multi-dword method blocks used by the driver. */
-    if (method >= 0x02B8U && method <= 0x02C4U && ((method - 0x02B8U) & 3U) == 0U)
-        return 1; /* VIEWPORT_TX_ORIGIN, CLIP_MODE, CLIP_HORIZ/VERT */
+    if (method == NV43_3D_M_VIEWPORT_TX_ORIGIN ||
+        method == NV43_3D_M_VIEWPORT_CLIP_HORIZ ||
+        method == NV43_3D_M_VIEWPORT_CLIP_HORIZ + 4U)
+        return 1; /* VIEWPORT_TX_ORIGIN, CLIP_HORIZ/VERT (no gap 0x02BC) */
     if (method >= 0x0A20U && method <= 0x0A3CU)
         return 1; /* VIEWPORT_TRANSLATE (8 floats) */
     if (method >= 0x0B80U && method <= 0x0B8CU)
@@ -421,6 +423,14 @@ static void emu_draw_quad(void) {
     }
 }
 
+static uint32_t emu_ramht_lookup(uint32_t handle, uint32_t* out_engine) {
+    uint32_t hash = (handle ^ (handle >> 9) ^ (handle >> 18) ^ (handle >> 27)) & 0x1FFU;
+    assert(pramin[hash * 2U] == handle);
+    uint32_t val = pramin[hash * 2U + 1U];
+    if (out_engine) *out_engine = (val >> 20) & 3U;
+    return val & 0xFFFFU;
+}
+
 static void emu_process(uint32_t from, uint32_t to) {
     const uint32_t* ring = (const uint32_t*)(const void*)g_nv43.ring;
     if (!ring || to > NV43_CMD_WORDS) return;
@@ -435,6 +445,9 @@ static void emu_process(uint32_t from, uint32_t to) {
         if (i + 1U + count > to) break;
         if (sub == NV43_SUB_3D) {
             if (method == 0U && count == 1U) {
+                uint32_t engine = 0;
+                uint32_t inst = emu_ramht_lookup(ring[i + 1U], &engine);
+                assert(engine == 1U && inst == NV43_3D_INST);
                 emu.obj_binds++;
                 emu.obj_bound = (ring[i + 1U] == NV43_HANDLE_3D);
             } else if (emu.obj_bound) {
@@ -448,8 +461,20 @@ static void emu_process(uint32_t from, uint32_t to) {
                     emu.vp_upload_slot++;
                 } else {
                     for (uint32_t k = 0; k < count; ++k) {
-                        assert(emu_valid_3d_method(method + 4U * k));
-                        emu_method(method + 4U * k, ring[i + 1U + k]);
+                        uint32_t m = method + 4U * k;
+                        uint32_t v = ring[i + 1U + k];
+                        assert(emu_valid_3d_method(m));
+                        if (m >= 0x0180U && m < 0x0200U) {
+                            /* PFIFO puller translates handles in 0x0180..0x01FC
+                             * via RAMHT and PGRAPH validates DMA class 0x003D. */
+                            uint32_t engine = 0;
+                            uint32_t inst = emu_ramht_lookup(v, &engine);
+                            assert(engine == 0U && inst >= 0x1000U);
+                            uint32_t w0 = pramin[(inst - 0x1000U) * 4U];
+                            assert((w0 & 0xFFFU) == 0x03DU);
+                            v = inst;
+                        }
+                        emu_method(m, v);
                     }
                 }
                 if (method == NV43_3D_M_VB_VERTEX_BATCH &&
@@ -909,9 +934,11 @@ static void test_3d_shader_microcode(void) {
                                            NV43_BLUR_W1_F32, NV43_BLUR_W2_F32,
                                            NV43_BLUR_W2_F32};
     unsigned int tex_insns = 0, mad_insns = 0;
+    static const uint32_t blur_dst[10] = {0, 0, 1, 0, 1, 0, 1, 0, 1, 0};
     for (int i = 0; i < 10; ++i) {
         uint32_t w0 = fp_logic(nv43_fp_blur_separable, blur_insn_at[i]);
-        uint32_t op = w0 >> 24;
+        uint32_t op = (w0 >> 24) & 0x3FU;
+        assert(((w0 >> 1) & 0x3FU) == blur_dst[i]);
         assert(op == NV40_FP_OP_TEX || op == NV40_FP_OP_MUL || op == NV40_FP_OP_MAD);
         if (op == NV40_FP_OP_TEX) {
             tex_insns++;
@@ -935,12 +962,15 @@ static void test_3d_shader_microcode(void) {
         NV40_FP_OP_MAD, NV40_FP_OP_MOV, NV40_FP_OP_MAD, NV40_FP_OP_MOV,
         NV40_FP_OP_MOV,
     };
+    static const uint32_t glass_dst[9] = {0, 1, 2, 3, 0, 2, 0, 0, 0};
     for (int i = 0; i < 9; ++i) {
         uint32_t w0 = fp_logic(nv43_fp_crystal_glass, (uint32_t)i * 4U);
-        assert((w0 >> 24) == glass_op[i]);
+        assert(((w0 >> 24) & 0x3FU) == glass_op[i]);
+        assert(((w0 >> 1) & 0x3FU) == glass_dst[i]);
         if (i == 8) {
             assert(w0 & NV40_FP_END_BIT);
             assert(w0 & NV40_FP_OUT_REG_HALF);
+            assert(w0 & NV40_FP_SATURATE);
         } else {
             assert((w0 & NV40_FP_END_BIT) == 0);
         }
@@ -1166,30 +1196,39 @@ static void test_3d_object_and_selftest(void) {
            ops->frame_begin && ops->draw_quad_solid && ops->draw_quad_tex &&
            ops->draw_crystal_glass && ops->frame_present);
 
-    /* NV40_3D object registration: RAMHT entry + PRAMIN instance words. */
+    /* NV40_3D object + 3D DMA object registration: RAMHT entries + PRAMIN. */
     uint32_t h = NV43_HANDLE_3D;
     uint32_t hash = (h ^ (h >> 9) ^ (h >> 18) ^ (h >> 27)) & 0x1FFU;
     assert(pramin[hash * 2U] == NV43_HANDLE_3D);
     assert(pramin[hash * 2U + 1U] == (0x00100000U | NV43_3D_INST));
+    uint32_t dh = NV43_HANDLE_3D_DMA;
+    uint32_t dhash = (dh ^ (dh >> 9) ^ (dh >> 18) ^ (dh >> 27)) & 0x1FFU;
+    assert(dhash != hash);
+    assert(pramin[dhash * 2U] == NV43_HANDLE_3D_DMA);
+    assert(pramin[dhash * 2U + 1U] == NV43_3D_DMA_INST);
+    uint32_t dbase = (NV43_3D_DMA_INST - 0x1000U) * 4U;
+    assert(pramin[dbase + 0U] == NV43_3D_DMA_CLASS_RW);
+    assert(pramin[dbase + 2U] == 2U);
     uint32_t base = (NV43_3D_INST - 0x1000U) * 4U;
     assert(pramin[base + 0U] == 0x02084097U);
     assert(pramin[base + 1U] == 0U);
-    assert(pramin[base + 2U] == NV43_DMA_VRAM_INST);
-    assert(pramin[base + 3U] == NV43_DMA_VRAM_INST);
+    assert(pramin[base + 2U] == NV43_3D_DMA_INST);
+    assert(pramin[base + 3U] == NV43_3D_DMA_INST);
     assert(pramin[base + 4U] == 0U && pramin[base + 5U] == 0U);
     /* The 2D objects must be untouched by the 3D registration. */
     uint32_t h2d = NV43_HANDLE_SURF;
     uint32_t hash2d = (h2d ^ (h2d >> 9) ^ (h2d >> 18) ^ (h2d >> 27)) & 0x1FFU;
     assert(pramin[hash2d * 2U] == NV43_HANDLE_SURF);
 
-    /* Command stream: object bound on subchannel 7, all DMA slots on VRAM. */
+    /* Command stream: object bound on subchannel 7, all DMA slots resolved
+     * from NV43_HANDLE_3D_DMA -> NV43_3D_DMA_INST (class 0x003D). */
     assert(emu.obj_bound && emu.obj_binds >= 1);
-    assert(emu.dma_notify == NV43_DMA_VRAM_INST);
-    assert(emu.dma_tex0 == NV43_DMA_VRAM_INST);
-    assert(emu.dma_tex1 == NV43_DMA_VRAM_INST);
-    assert(emu.dma_col0 == NV43_DMA_VRAM_INST);
-    assert(emu.dma_zeta == NV43_DMA_VRAM_INST);
-    assert(emu.dma_vtx0 == NV43_DMA_VRAM_INST);
+    assert(emu.dma_notify == NV43_3D_DMA_INST);
+    assert(emu.dma_tex0 == NV43_3D_DMA_INST);
+    assert(emu.dma_tex1 == NV43_3D_DMA_INST);
+    assert(emu.dma_col0 == NV43_3D_DMA_INST);
+    assert(emu.dma_zeta == NV43_3D_DMA_INST);
+    assert(emu.dma_vtx0 == NV43_3D_DMA_INST);
     /* Pass-through vertex program: 8 attributes -> HPOS/COL0/COL1/TEX0..TEX4 */
     assert(emu.vp_words[0][0] == 0x401F9C6CU);
     assert(emu.vp_words[0][3] == (0x6041FF80U | (0U << 2)));   /* o0  HPOS   a0 */

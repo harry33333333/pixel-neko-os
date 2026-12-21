@@ -55,7 +55,9 @@
 #define NV40_FP_OUT_Z            (1U << 11)
 #define NV40_FP_OUT_W            (1U << 12)
 #define NV40_FP_OUTMASK_ALL      (0xFU << 9)
+#define NV40_FP_OUT_REG(r)       (((uint32_t)(r)) << 1)
 #define NV40_FP_OUT_REG_HALF     0x00000080U /* result.color / half register */
+#define NV40_FP_SATURATE         0x80000000U
 
 #define NV40_FP_INPUT_COL0       0x1U  /* fragment primary color   */
 #define NV40_FP_INPUT_COL1       0x2U  /* fragment secondary color */
@@ -148,6 +150,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
     NV40_FP_CONST4(NV43_BLUR_W0_F32),
     /* TEX r1, f[TEX1] : +1.3846 tap */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(1) |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(1)) | NV40_FP_TEX_UNIT(0U),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
@@ -159,6 +162,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
     NV40_FP_CONST4(NV43_BLUR_W1_F32),
     /* TEX r1, f[TEX2] : -1.3846 tap */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(1) |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(2)) | NV40_FP_TEX_UNIT(0U),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
@@ -170,6 +174,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
     NV40_FP_CONST4(NV43_BLUR_W1_F32),
     /* TEX r1, f[TEX3] : +3.2308 tap */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(1) |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(3)) | NV40_FP_TEX_UNIT(0U),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
@@ -181,6 +186,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
     NV40_FP_CONST4(NV43_BLUR_W2_F32),
     /* TEX r1, f[TEX4] : -3.2308 tap */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(1) |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(4)) | NV40_FP_TEX_UNIT(0U),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
@@ -208,16 +214,19 @@ static const uint32_t nv43_fp_crystal_glass[36] = {
                NV40_FP_NONE_SRC),
     /* TEX r1, f[TEX1], tex1 : crystal atlas (r = highlight, a = corner mask) */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(1) |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(1)) | NV40_FP_TEX_UNIT(1U),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
     /* MOV r2, f[COL0].wwww : tint_a broadcast */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(2) |
                    NV40_FP_INPUT(NV40_FP_INPUT_COL0),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_WWWW, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
     /* ADD r3, f[COL0], -r0 : tint - blur */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_ADD) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(3) |
                    NV40_FP_INPUT(NV40_FP_INPUT_COL0),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID,
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID | NV40_FP_NEGATE,
@@ -229,6 +238,7 @@ static const uint32_t nv43_fp_crystal_glass[36] = {
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID),
     /* MOV r2, f[COL1].xxxx : hl_a broadcast */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUTMASK_ALL |
+                   NV40_FP_OUT_REG(2) |
                    NV40_FP_INPUT(NV40_FP_INPUT_COL1),
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_XXXX, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
@@ -241,9 +251,9 @@ static const uint32_t nv43_fp_crystal_glass[36] = {
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUT_W,
                NV40_FP_SRC_TEMP(1) | NV40_FP_SWZ_WWWW, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
-    /* MOVR_END result.color = r0 */
+    /* MOVR_END_SAT result.color = saturate(r0) */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUTMASK_ALL |
-                   NV40_FP_OUT_REG_HALF | NV40_FP_END_BIT,
+                   NV40_FP_OUT_REG_HALF | NV40_FP_SATURATE | NV40_FP_END_BIT,
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
 };
