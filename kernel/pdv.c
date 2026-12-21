@@ -23,6 +23,8 @@
 #include "usb_core.h"
 #include "vfs.h"
 #include "vmm.h"
+#include "net.h"
+#include "wifi.h"
 
 /* Ensure 1:1 binary layout compatibility between DDK structs and kernel structs */
 _Static_assert(sizeof(pdv_pci_bar_t) == sizeof(pci_bar_t), "pdv_pci_bar_t ABI mismatch");
@@ -33,6 +35,21 @@ _Static_assert(sizeof(pdv_blkdev_t) == sizeof(blkdev_t), "pdv_blkdev_t ABI misma
 _Static_assert(sizeof(pdv_driver_descriptor_t) == sizeof(driver_descriptor_t), "pdv_driver_descriptor_t ABI mismatch");
 _Static_assert(sizeof(pdv_display_timing_t) == sizeof(display_timing_t),
                "pdv_display_timing_t ABI mismatch");
+/* Network PDV ABI: the DDK structs must stay byte-for-byte identical to the
+ * kernel's netif_t / wifi_dev_t because the stack calls the callbacks and
+ * writes link state directly through the PDV-owned storage. */
+_Static_assert(sizeof(pdv_netif_t) == sizeof(netif_t), "pdv_netif_t ABI mismatch");
+_Static_assert(sizeof(pdv_wifi_caps_t) == sizeof(wifi_caps_t),
+               "pdv_wifi_caps_t ABI mismatch");
+_Static_assert(sizeof(pdv_wifi_dev_t) == sizeof(wifi_dev_t), "pdv_wifi_dev_t ABI mismatch");
+_Static_assert(offsetof(pdv_netif_t, send) == offsetof(netif_t, send),
+               "pdv_netif_t send offset mismatch");
+_Static_assert(offsetof(pdv_netif_t, poll) == offsetof(netif_t, poll),
+               "pdv_netif_t poll offset mismatch");
+_Static_assert(offsetof(pdv_wifi_dev_t, tx) == offsetof(wifi_dev_t, tx),
+               "pdv_wifi_dev_t tx offset mismatch");
+_Static_assert(offsetof(pdv_wifi_dev_t, poll) == offsetof(wifi_dev_t, poll),
+               "pdv_wifi_dev_t poll offset mismatch");
 
 extern unsigned char* lfb;
 extern int screen_w;
@@ -339,6 +356,36 @@ static int ddi_pci_register_irq(const pdv_pci_device_t* dev,
     return irq_register_pci_handler(dev->irq_line, handler, ctx);
 }
 
+/* --------------------------------------------------------------------------
+ * Network PDV wrappers (PDV_CLASS_NETWORK)
+ * -------------------------------------------------------------------------- */
+static int ddi_net_register_netif(pdv_netif_t* nif) {
+    if (!nif || !nif->send) return -1;
+    return net_register_netif((netif_t*)nif);
+}
+
+static void ddi_net_unregister_netif(pdv_netif_t* nif) {
+    if (nif) net_unregister_netif((netif_t*)nif);
+}
+
+static void ddi_net_receive(pdv_netif_t* nif, const void* frame, size_t len) {
+    if (nif && frame && len) net_receive((netif_t*)nif, frame, len);
+}
+
+static int ddi_wifi_register_device(pdv_wifi_dev_t* dev) {
+    if (!dev || !dev->tx) return -1;
+    return wifi_add_device((wifi_dev_t*)dev);
+}
+
+static void ddi_wifi_unregister_device(pdv_wifi_dev_t* dev) {
+    if (dev) wifi_remove_device((wifi_dev_t*)dev);
+}
+
+static void ddi_wifi_receive(pdv_wifi_dev_t* dev, const void* frame, size_t len,
+                             int8_t rssi) {
+    if (dev && frame && len) ieee80211_rx((wifi_dev_t*)dev, (const uint8_t*)frame, len, rssi);
+}
+
 static const pdv_kernel_api_t g_pdv_kernel_api = {
     .ddk_version              = PDV_DDK_VERSION_1_0,
     .log_printf               = log_printf,
@@ -397,6 +444,12 @@ static const pdv_kernel_api_t g_pdv_kernel_api = {
     .display_get_mode_timing    = ddi_display_get_mode_timing,
     .display_get_mode_timing_ex = ddi_display_get_mode_timing_ex,
     .monotonic_ns               = cpu_monotonic_ns,
+    .register_netif             = ddi_net_register_netif,
+    .unregister_netif           = ddi_net_unregister_netif,
+    .net_receive                = ddi_net_receive,
+    .wifi_register_device       = ddi_wifi_register_device,
+    .wifi_unregister_device     = ddi_wifi_unregister_device,
+    .wifi_receive               = ddi_wifi_receive,
 };
 
 /* --------------------------------------------------------------------------
@@ -1106,4 +1159,3 @@ const pdv_module_info_t* pdv_get_loaded_info(int index) {
     if (index < 0 || index >= g_loaded_pdv_count) return NULL;
     return &g_loaded_pdvs[index];
 }
-

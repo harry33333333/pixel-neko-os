@@ -16,8 +16,8 @@
  * manipulation below.
  *
  * Device classification (plan section 7.5):
- *   - no SVGA_CAP_3D / FIFO not ready / 3D_HWVERSION < WS65_B1  -> "VMware SVGA II"
- *   - caps + WS65_B1 + offscreen render/readback self-test PASS -> "VMware SVGA 3D"
+ *   - no SVGA_CAP_3D / FIFO not ready / 3D_HWVERSION < WS8_B1  -> "VMware SVGA II"
+ *   - caps + WS8_B1 + offscreen render/readback self-test PASS -> "VMware SVGA 3D"
  *   - self-test failure or runtime FIFO/Fence timeout           -> "VMware SVGA II (3D Fallback)"
  * The 2D / STDU framebuffer path is never touched by a 3D fault.
  *
@@ -1509,15 +1509,24 @@ static int svga3d_bind_rt(uint32_t sid, int w, int h) {
     words[6] = (uint32_t)h;
     if (!svga3d_submit(words, 7U)) return 0;
 
-    /* Orthographic pixel-to-NDC transform for D3D9 rasterization rules: pixel
-     * centers sit at half-integer coordinates, so the integer vertex
-     * coordinates emitted by svga3d_build_vb() are pixel *edges*:
-     *   ndc_x = (2*x)/w - 1      ndc_y = 1 - (2*y)/h
-     * which maps the quad [x0,x1) x [y0,y1) onto exactly those pixels. */
+    /* Orthographic pixel-to-NDC transform for the legacy SVGA3D/D3D9
+     * rasterizer.  Unlike D3D11, the SVGA3D device evaluates attributes at
+     * *integer* pixel centres: Mesa's svga driver documents "the svga/d3d9
+     * convention is that pixel centers are at integer coordinates" and biases
+     * GL screen-space vertices by (-0.5,-0.5) to compensate.  The integer
+     * coordinates emitted by svga3d_build_vb() are vertex indices, so the
+     * projection has to put vertex x on screen pixel coordinate (x - 0.5):
+     *   ndc_x = 2x/w - (w+1)/w      ndc_y = (h+1)/h - 2y/h
+     * With the pixel-edge mapping (2x/w - 1) every attribute fetch lands half
+     * a pixel/texel to the right and below.  Self-test stages 1 and 2 still
+     * pass (their samples are far from the geometric boundaries) but stage 3
+     * reads a half-texel-shifted blur edge.  v26A451c reverted this half-pixel
+     * shift on the false premise that SVGA3D used half-integer centres, which
+     * is the root cause of the stage3 "blur not applied" fallback. */
     uint32_t c0[4] = { svga3d_f32_div(2U, (uint32_t)w), 0U, 0U,
-                       svga3d_f32_from_i32(-1) };
+                       svga3d_f32_div((uint32_t)w + 1U, (uint32_t)w) | 0x80000000U };
     uint32_t c1[4] = { 0U, svga3d_f32_div(2U, (uint32_t)h) | 0x80000000U, 0U,
-                       svga3d_f32_from_i32(1) };
+                       svga3d_f32_div((uint32_t)h + 1U, (uint32_t)h) };
     uint32_t c2[4] = { 0U, 0U, 0U, 0U };
     uint32_t c3[4] = { 0U, 0U, 0U, svga3d_f32_from_i32(1) };
     if (!svga3d_emit_set_const(0U, SVGA3D_SHADERTYPE_VS, c0)) return 0;
@@ -2402,8 +2411,10 @@ static void svga3d_after_mode_set(void) {
     if ((g_capabilities & SVGA_CAP_3D) == 0U) return; /* pure 2D "VMware SVGA II" */
 
     uint32_t hwver = svga3d_read_hwversion();
-    if (hwver < SVGA3D_HWVERSION_WS65_B1) {
-        /* 3D engine present but too old for SM2.0+ shaders: stay 2D. */
+    if (hwver < SVGA3D_HWVERSION_WS8_B1) {
+        /* Official vmwgfx standard (Linux drivers/gpu/drm/vmwgfx/vmwgfx_cmd.c,
+         * vmw_supports_3d()): the minimum 3D hardware version is WS8_B1
+         * (2.1), not WS65_B1 (2.0).  Older 3D engines stay 2D. */
         g_status = "FIFO 2D active (3D HWVERSION unsupported)";
         return;
     }

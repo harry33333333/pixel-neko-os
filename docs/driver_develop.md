@@ -460,6 +460,29 @@ Kernel 音频子系统（[drivers/audio/audio.c](../drivers/audio/audio.c)）采
    - ISR 检测到 DAC 中断状态后，须执行**“先清零中断使能确认并消抖 -> 立即调用 `kapi->audio_handle_dma_half_irq(half_idx)` 填充待播放半区（或置位挂起标志）-> 再重新使能中断位”**的标准流程，防止播完首个半区后中断挂死。
 4. **无独立硬件中断时的轮询协同**：内核在主循环及合成器节拍中多次调用 `audio_poll()`，驱动的 `poll_half_needed()` 必须非阻塞、快速返回，确保在 `170 ms` 窗口内及时交替喂入第 `0`/`1` 半区。
 
+### 5.5 网络（`NETWORK`）`*.pdv` 固定写法（v26A452a）
+
+自 v26A452a 起，网络驱动不再编入内核，而是与显示/声卡同级的 `PDV_CLASS_NETWORK` 模块：
+`e1000.pdv`、`rtl8139.pdv`、`rtl8168.pdv`、`ar9280.pdv`。固定契约如下（定义见
+[sdk/ddk/include/pdv/ddk.h](../sdk/ddk/include/pdv/ddk.h)）：
+
+1. `.pdi` 中 `class = NETWORK`、`start = BOOT`，`[match]` 写真实 PCI ID；
+2. 驱动源码只 `#include <pdv/ddk.h>`，在模块自己的 `.bss` 中放一个 `pdv_netif_t`（与内核
+   `netif_t` 字节布局完全一致，由 `kernel/pdv.c` 的 `_Static_assert` 守护）；
+3. 填好 `mac`、`type`（`PDV_NET_IFACE_TYPE_ETHERNET` / `PDV_NET_IFACE_TYPE_WIFI`）、
+   `mtu`、`link_up`、`send`、`poll` 后调用 `kapi->register_netif(&g_netif)`（内核会分配
+   `eth#` 名称并开始 DHCP）；收到帧调用 `kapi->net_receive(&g_netif, frame, len)`；
+4. Wi-Fi 驱动不要自己注册 netif：填好 `pdv_wifi_dev_t` 的 `mac`、`mode = PDV_WIFI_MODE_SOFTMAC`、
+   `caps.bands`（双频为 `PDV_WIFI_BAND_2G | PDV_WIFI_BAND_5G`）、`tx`、`set_channel`、`poll`、
+   `driver` 后调用 `kapi->wifi_register_device()`；802.11 帧经 `kapi->wifi_receive()` 上送。
+   802.11 核心会创建 `wlan#` netif 并完成扫描/关联/RSN。
+5. 系统信息（`sysinfo.pxe`）的 Drivers 列表直接枚举 PDV 装载表：真实加载的网卡模块会显示
+   `e1000.pdv / rtl8168.pdv / ar9280.pdv` 及其版本与页数，不再有 `(built-in)` 伪条目。
+
+`rtl8168` 使用 16 字节 TX/RX 描述符（`len/flags` 低 16 位 + `OWN/EOR/FS/LS` 高 16 位）与
+RTL8168 寄存器窗口；`ar9280` 是双频 2T2R 802.11n SoftMAC 网卡。两者与 e1000/rtl8139 一样
+由 `net_boot_start()` 之后的内核网络工作线程轮询，不需要中断。
+
 ---
 
 ## 六、 构建配置与验证流程
@@ -481,7 +504,8 @@ include $(PDV_DDK_DIR)/pdv_driver.mk
 在 [Makefile](../Makefile) 的 `PDV_DRIVERS` 中追加驱动目录名（无论是显示类还是音频类 `.pdv`）：
 
 ```makefile
-PDV_DRIVERS = vmwgfx mach64 nvg7x fdc ac97 ct4810 cmi8738 hdaudio mygpu
+PDV_DRIVERS = vmwgfx mach64 nvg7x fdc ac97 ct4810 cmi8738 hdaudio \
+              e1000 rtl8139 rtl8168 ar9280 mygpu
 ```
 
 执行 `make all` 与 `make iso` 时会自动编译为 `build/pdevice/mygpu.pdv`，并由 [scripts/make_iso.sh](../scripts/make_iso.sh) 打包至光盘 `PDEVICE\` 以及离线安装器 `payload/PDEVICE\` 目录中。
@@ -493,4 +517,3 @@ PDV_DRIVERS = vmwgfx mach64 nvg7x fdc ac97 ct4810 cmi8738 hdaudio mygpu
 3. 打开 **系统信息（`sysinfo.pxe`）**，确认 `VRAM` 容量、`Max WxH`、`Drv: Active/Fallback` 与 **Drivers (`.pdv`)** 列表正确，且反复点击 **Rescan `PDEVICE\`** 不会产生重复驱动条目。
 4. 打开 **音乐播放器（`player.pxe`）**：验证 `.flac`/`.mp3` 连续播放时窗口无闪烁、音频无倒退回弹、执行 **Pause -> Play** 立即恢复不死机。
 5. 使用 Limine 菜单的 `Safe Mode (Skip PDEVICE Drivers)`（`nopdv=1`）启动，验证无有效显卡驱动时色深仅可选 **`8-bit` / `16-bit`**（`24`/`32` 置灰禁用），分辨率列表来自 EDID/固件模式目录；目录完全缺失时才使用保守的 `800x600` / `1024x768`。
-

@@ -657,11 +657,16 @@ static void stub_raster_quad(const stub_vertex_t* v) {
     }
     stub_draw_count++;
 
+    /* VMware's SVGA3D device evaluates pixel attributes at INTEGER pixel
+     * centres (Mesa svga: "the svga/d3d9 convention is that pixel centers are
+     * at integer coordinates"; GL's half-integer centres need a (-0.5,-0.5)
+     * bias).  Model exactly that here: the driver's half-pixel vertex bias
+     * must then land the quad [x0,x1) on pixels x0..x1-1. */
     for (int y = 0; y < rt->h; y++) {
-        float cy = (float)y + 0.5f;
+        float cy = (float)y;
         if (cy < miny - 0.001f || cy > maxy + 0.001f) continue;
         for (int x = 0; x < rt->w; x++) {
-            float cx = (float)x + 0.5f;
+            float cx = (float)x;
             if (cx < minx - 0.001f || cx > maxx + 0.001f) continue;
             float fx = (dx > 0.0f) ? ((cx - minx) / dx) : 0.0f;
             float fy = (dy > 0.0f) ? ((cy - miny) / dy) : 0.0f;
@@ -1656,24 +1661,24 @@ static const stub_cfg_t k_cfg_old_hwversion = {
 };
 static const stub_cfg_t k_cfg_legacy_3d = {
     .device = 0x0405, .caps = SVGA_CAP_3D | SVGA_CAP_GMR2 | SVGA_CAP_RECT_FILL,
-    .hwversion = SVGA3D_HWVERSION_WS65_B1, .hwversion_revised = 0, .allow_2d = 1,
+    .hwversion = SVGA3D_HWVERSION_WS8_B1, .hwversion_revised = 0, .allow_2d = 1,
 };
 static const stub_cfg_t k_cfg_legacy_3d_fusion = {
     .device = 0x0406, .caps = SVGA_CAP_3D | SVGA_CAP_GMR2 | SVGA_CAP_RECT_FILL,
-    .hwversion = 0, .hwversion_revised = SVGA3D_HWVERSION_WS65_B1, .allow_2d = 1,
+    .hwversion = 0, .hwversion_revised = SVGA3D_HWVERSION_WS8_B1, .allow_2d = 1,
 };
 static const stub_cfg_t k_cfg_gb_3d = {
     .device = 0x0405,
     .caps = SVGA_CAP_3D | SVGA_CAP_GMR2 | SVGA_CAP_SCREEN_OBJECT_2 | SVGA_CAP_GBOBJECTS |
             SVGA_CAP_RECT_FILL,
-    .hwversion = SVGA3D_HWVERSION_WS65_B1, .hwversion_revised = SVGA3D_HWVERSION_WS65_B1,
+    .hwversion = SVGA3D_HWVERSION_WS8_B1, .hwversion_revised = SVGA3D_HWVERSION_WS8_B1,
     .allow_2d = 0,
 };
 static const stub_cfg_t k_cfg_gb_3d_fusion = {
     .device = 0x0406,
     .caps = SVGA_CAP_3D | SVGA_CAP_GMR2 | SVGA_CAP_SCREEN_OBJECT_2 | SVGA_CAP_GBOBJECTS |
             SVGA_CAP_RECT_FILL,
-    .hwversion = 0, .hwversion_revised = SVGA3D_HWVERSION_WS65_B1, .allow_2d = 0,
+    .hwversion = 0, .hwversion_revised = SVGA3D_HWVERSION_WS8_B1, .allow_2d = 0,
 };
 
 static void test_classify_pure_2d(void) {
@@ -1693,6 +1698,20 @@ static void test_classify_pure_2d(void) {
 
 static void test_classify_old_hwversion(void) {
     stub_reset(&k_cfg_old_hwversion);
+    CHECK(stub_probe() == 1);
+    CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA II");
+    CHECK(strstr(stub_registered_drv->get_status(), "HWVERSION") != NULL);
+    CHECK(stub_dwm_ops() == NULL);
+    CHECK(!stub_log_contains("[SVGA3D] self-test PASS"));
+}
+
+/* Linux vmwgfx vmw_supports_3d(): "if (hwversion < SVGA3D_HWVERSION_WS8_B1)
+ * return false".  WS65_B1 (2.0) is below VMware's official minimum. */
+static void test_classify_ws65_below_official_minimum(void) {
+    stub_cfg_t cfg = k_cfg_legacy_3d;
+    cfg.hwversion = SVGA3D_HWVERSION_WS65_B1;
+    cfg.hwversion_revised = SVGA3D_HWVERSION_WS65_B1;
+    stub_reset(&cfg);
     CHECK(stub_probe() == 1);
     CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA II");
     CHECK(strstr(stub_registered_drv->get_status(), "HWVERSION") != NULL);
@@ -1737,7 +1756,7 @@ static void test_legacy_backend(void) {
     CHECK(strstr(stub_registered_drv->get_status(), "SVGA3D") != NULL);
     CHECK(stub_log_contains("[SVGA3D] self-test PASS"));
     CHECK(g_s3d_mode == SVGA3D_BACKEND_LEGACY);
-    CHECK(g_s3d_hwversion == SVGA3D_HWVERSION_WS65_B1);
+    CHECK(g_s3d_hwversion == SVGA3D_HWVERSION_WS8_B1);
 
     const pdv_dwm_ops_t* ops = stub_dwm_ops();
     CHECK(ops != NULL);
@@ -1889,13 +1908,15 @@ static void test_legacy_backend(void) {
         CHECK(stub_draw_log[draw_log_before + 2].rt_sid ==
               g_s3d_surfaces[g_s3d_blur_a_slot].sid);
         /* blur passes stay inside the radius-expanded glass region */
-        int bx0 = stub_draw_log[draw_log_before + 0].minx;
-        int by0 = stub_draw_log[draw_log_before + 0].miny;
-        int bx1 = stub_draw_log[draw_log_before + 0].maxx;
-        int by1 = stub_draw_log[draw_log_before + 0].maxy;
-        CHECK(bx0 >= 0 && by0 >= 0 && bx1 <= 32 && by1 <= 24);
-        CHECK(bx1 - bx0 <= 32 && by1 - by0 <= 24);
-        CHECK(bx1 - bx0 < 32 || by1 - by0 < 24); /* never the whole screen */
+        /* Screen-space coordinates are quarter-pixel fixed point here: the
+         * half-pixel pre-bias makes the full blur surface [-0.5,31.5). */
+        int bx0 = stub_draw_log[draw_log_before + 0].minx_q2;
+        int by0 = stub_draw_log[draw_log_before + 0].miny_q2;
+        int bx1 = stub_draw_log[draw_log_before + 0].maxx_q2;
+        int by1 = stub_draw_log[draw_log_before + 0].maxy_q2;
+        CHECK(bx0 >= -2 && by0 >= -2 && bx1 <= 32 * 4 - 2 && by1 <= 24 * 4 - 2);
+        CHECK(bx1 - bx0 <= 32 * 4 && by1 - by0 <= 24 * 4);
+        CHECK(bx1 - bx0 < 32 * 4 || by1 - by0 < 24 * 4); /* never the whole screen */
     }
     /* After the pipeline the render target is bound back to the Back RT. */
     CHECK(g_s3d_rt_sid == sid_back);
@@ -1963,7 +1984,7 @@ static void test_legacy_fusion_and_revised_version(void) {
     stub_reset(&k_cfg_legacy_3d_fusion);
     CHECK(stub_probe() == 1);
     CHECK_STR_EQ(stub_registered_drv->get_name(), "VMware SVGA 3D (Fusion)");
-    CHECK(g_s3d_hwversion == SVGA3D_HWVERSION_WS65_B1);
+    CHECK(g_s3d_hwversion == SVGA3D_HWVERSION_WS8_B1);
     const pdv_dwm_ops_t* ops = stub_dwm_ops();
     CHECK(ops != NULL && ops->get_caps() != 0U);
 }
@@ -2090,12 +2111,12 @@ static void test_gb_backend(void) {
     CHECK(stub_scissor_x == 0 && stub_scissor_y == 0);
     CHECK(stub_scissor_w == 96 && stub_scissor_h == 64);
     ops->draw_quad_solid(4, 4, 12, 12, 0xFFAABBCCU); /* (4,4)-(16,16) */
-    /* The quad projects to exactly [4,16) x [4,16): integer vertices are pixel
-     * edges under D3D9 half-integer pixel centers. */
-    CHECK(stub_draw_log[stub_draw_count - 1U].minx_q2 == 4 * 4);
-    CHECK(stub_draw_log[stub_draw_count - 1U].miny_q2 == 4 * 4);
-    CHECK(stub_draw_log[stub_draw_count - 1U].maxx_q2 == 16 * 4);
-    CHECK(stub_draw_log[stub_draw_count - 1U].maxy_q2 == 16 * 4);
+    /* The quad projects to screen [3.5,15.5) x [3.5,15.5) on SVGA3D's integer
+     * pixel-centre grid, which covers exactly pixels [4,16) x [4,16). */
+    CHECK(stub_draw_log[stub_draw_count - 1U].minx_q2 == 14);
+    CHECK(stub_draw_log[stub_draw_count - 1U].miny_q2 == 14);
+    CHECK(stub_draw_log[stub_draw_count - 1U].maxx_q2 == 62);
+    CHECK(stub_draw_log[stub_draw_count - 1U].maxy_q2 == 62);
     vgpu_surf_t* rb = stub_surf(bs->sid);
     CHECK(rb != NULL);
     if (rb) CHECK((rb->px[8 * 96 + 8] & 0x00FFFFFFU) == 0x00AABBCCU);
@@ -2520,11 +2541,11 @@ static void test_crystal_glass_multipass(void) {
                 CHECK(stub_draw_log[dl + i].rt_sid == back_sid);
             }
             /* Composite sub-quads: TL (5x5), TR (5x5), top strip (74x5), body (84x39) */
-            CHECK(stub_draw_log[dl + 3].minx == 50 && stub_draw_log[dl + 3].maxx == 55);
-            CHECK(stub_draw_log[dl + 4].minx == 129 && stub_draw_log[dl + 4].maxx == 134);
-            CHECK(stub_draw_log[dl + 5].minx == 55 && stub_draw_log[dl + 5].maxx == 129);
-            CHECK(stub_draw_log[dl + 6].minx == 50 && stub_draw_log[dl + 6].maxx == 134);
-            CHECK(stub_draw_log[dl + 6].miny == 35 && stub_draw_log[dl + 6].maxy == 74);
+            CHECK(stub_draw_log[dl + 3].minx_q2 == 198 && stub_draw_log[dl + 3].maxx_q2 == 218);
+            CHECK(stub_draw_log[dl + 4].minx_q2 == 514 && stub_draw_log[dl + 4].maxx_q2 == 534);
+            CHECK(stub_draw_log[dl + 5].minx_q2 == 218 && stub_draw_log[dl + 5].maxx_q2 == 514);
+            CHECK(stub_draw_log[dl + 6].minx_q2 == 198 && stub_draw_log[dl + 6].maxx_q2 == 534);
+            CHECK(stub_draw_log[dl + 6].miny_q2 == 138 && stub_draw_log[dl + 6].maxy_q2 == 294);
             /* Only the radius-expanded glass region is blurred, never the screen. */
             for (int i = 0; i < 3; i++) {
                 int minx = stub_draw_log[dl + i].minx;
@@ -2558,10 +2579,10 @@ static void test_crystal_glass_multipass(void) {
             CHECK(stub_draw_log[dl + 2].ps_shid == SVGA3D_SHID_BLUR);
             CHECK(stub_draw_log[dl + 3].ps_shid == SVGA3D_SHID_CRYSTAL);
             CHECK(stub_draw_log[dl + 4].ps_shid == SVGA3D_SHID_CRYSTAL);
-            /* square top strip (60x8) + body (60x22) */
-            CHECK(stub_draw_log[dl + 3].minx == 10 && stub_draw_log[dl + 3].maxx == 70);
-            CHECK(stub_draw_log[dl + 3].miny == 8 && stub_draw_log[dl + 3].maxy == 16);
-            CHECK(stub_draw_log[dl + 4].miny == 16 && stub_draw_log[dl + 4].maxy == 38);
+            /* square top strip (60x8) + body (60x22); quarter-pixel fixed point */
+            CHECK(stub_draw_log[dl + 3].minx_q2 == 38 && stub_draw_log[dl + 3].maxx_q2 == 278);
+            CHECK(stub_draw_log[dl + 3].miny_q2 == 30 && stub_draw_log[dl + 3].maxy_q2 == 62);
+            CHECK(stub_draw_log[dl + 4].miny_q2 == 62 && stub_draw_log[dl + 4].maxy_q2 == 150);
         }
         /* Blur radius 8 scales the kernel offsets by 8/12:
          * H pass c0 = (3*8/(26*100), 0, 7*8/(26*100), 0),
@@ -2784,8 +2805,10 @@ static void test_svga3d_protocol_ids(void) {
     CHECK(SVGA3D_A8R8G8B8 == 2U);
 }
 
-/* Both backends: the orthographic transform must map integer pixel-edge
- * vertices onto exactly those pixels (D3D9 pixel centers at half-integers). */
+/* Both backends: the orthographic transform must pre-bias integer vertices by
+ * (-0.5,-0.5) screen pixels so that they land on the SVGA3D rasterizer's
+ * integer pixel centres (see Mesa svga_state_framebuffer.c, which documents
+ * the D3D/SVGA pixel-centre convention). */
 static void test_pixel_exact_transform(void) {
     for (int backend = 0; backend < 2; backend++) {
         stub_reset(backend == 0 ? &k_cfg_legacy_3d : &k_cfg_gb_3d);
@@ -2800,10 +2823,10 @@ static void test_pixel_exact_transform(void) {
         CHECK(stub_draw_count == dl + 1U);
         if (stub_draw_count >= dl + 1U) {
             const stub_draw_t* d = &stub_draw_log[dl];
-            CHECK(d->minx_q2 == 7 * 4);
-            CHECK(d->miny_q2 == 11 * 4);
-            CHECK(d->maxx_q2 == 23 * 4);
-            CHECK(d->maxy_q2 == 37 * 4);
+            CHECK(d->minx_q2 == 26); /* 6.5 * 4 */
+            CHECK(d->miny_q2 == 42); /* 10.5 * 4 */
+            CHECK(d->maxx_q2 == 90); /* 22.5 * 4 */
+            CHECK(d->maxy_q2 == 146); /* 36.5 * 4 */
         }
         /* Full-screen textured quad: the transform hits the exact RT edges. */
         dl = stub_draw_count;
@@ -2813,8 +2836,8 @@ static void test_pixel_exact_transform(void) {
         CHECK(stub_draw_count == dl + 1U);
         if (stub_draw_count >= dl + 1U) {
             const stub_draw_t* d = &stub_draw_log[dl];
-            CHECK(d->minx_q2 == 0 && d->miny_q2 == 0);
-            CHECK(d->maxx_q2 == 200 * 4 && d->maxy_q2 == 120 * 4);
+            CHECK(d->minx_q2 == -2 && d->miny_q2 == -2); /* -0.5 * 4 */
+            CHECK(d->maxx_q2 == 798 && d->maxy_q2 == 478); /* 199.5/119.5 * 4 */
         }
         CHECK(stub_vb_clobbers == 0U);
         CHECK(stub_bad_3d_sizes == 0U);
@@ -2874,6 +2897,7 @@ int main(void) {
     test_f32_helpers();
     test_classify_pure_2d();
     test_classify_old_hwversion();
+    test_classify_ws65_below_official_minimum();
     test_classify_selftest_failure();
     test_legacy_backend();
     test_legacy_fusion_and_revised_version();

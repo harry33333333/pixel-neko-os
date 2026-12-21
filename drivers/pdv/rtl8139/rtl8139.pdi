@@ -1,0 +1,11 @@
+[driver]
+name        = rtl8139
+provider    = Pixel Neko OS
+class       = NETWORK
+version     = 1.0.0
+ddk_version = 0x0100
+start       = BOOT
+safe_mode   = false
+
+[match]
+pci = ven=0x10ec, dev=0x8139

@@ -381,6 +381,114 @@ typedef struct {
 } pdv_audio_driver_t;
 
 /* --------------------------------------------------------------------------
+ * Network subsystem (PDV_CLASS_NETWORK)
+ * --------------------------------------------------------------------------
+ * A network PDV owns a pdv_netif_t in its module data, fills in the MAC /
+ * media type / callbacks and calls kapi->register_netif().  The kernel's
+ * network stack then calls send()/poll() directly and the driver feeds every
+ * received Ethernet frame back through kapi->net_receive().
+ *
+ * pdv_netif_t is layout-identical to the kernel's netif_t (verified by
+ * _Static_assert in kernel/pdv.c).  NEVER change member order or widths.
+ *
+ * Wireless devices register a pdv_wifi_dev_t instead: kapi->
+ * wifi_register_device() adds it to the 802.11 core, which creates the
+ * wlan# netif automatically.  Received 802.11 frames go back through
+ * kapi->wifi_receive().
+ */
+#define PDV_NET_MAX_FRAME          2048
+#define PDV_NET_MAC_LEN            6
+#define PDV_NET_NAME_LEN           16
+#define PDV_NET_IFACE_TYPE_ETHERNET 1
+#define PDV_NET_IFACE_TYPE_WIFI     2
+#define PDV_NET_IFACE_UP           0x01
+#define PDV_NET_IFACE_RUNNING      0x02
+#define PDV_NET_IFACE_DHCP         0x04
+#define PDV_NET_IFACE_DEFAULT      0x08
+
+typedef struct pdv_netif {
+    char     name[PDV_NET_NAME_LEN];
+    char     driver[PDV_NET_NAME_LEN];
+    uint8_t  id;
+    uint8_t  type;
+    uint16_t mtu;
+    uint8_t  mac[PDV_NET_MAC_LEN];
+    uint8_t  link_up;
+    uint8_t  mode;                  /* 0 = DHCP, 1 = static */
+    uint8_t  reserved[2];
+    uint32_t flags;
+    uint32_t ip, netmask, gateway, dns1, dns2;
+    uint32_t rx_packets, tx_packets;
+    uint64_t rx_bytes, tx_bytes;
+    void*    priv;
+    int    (*send)(struct pdv_netif* nif, const void* data, size_t len);
+    void   (*poll)(struct pdv_netif* nif);
+} pdv_netif_t;
+
+/* 802.11 unified device (layout-identical to include/wifi.h wifi_dev_t). */
+#define PDV_WIFI_MAX_SSID_LEN 32
+#define PDV_WIFI_MODE_SOFTMAC 1
+#define PDV_WIFI_MODE_FULLMAC 2
+#define PDV_WIFI_BAND_2G   (1u << 0)
+#define PDV_WIFI_BAND_5G   (1u << 1)
+#define PDV_WIFI_BAND_6G   (1u << 2)
+#define PDV_WIFI_STD_B     (1u << 0)
+#define PDV_WIFI_STD_G     (1u << 1)
+#define PDV_WIFI_STD_N     (1u << 2)
+#define PDV_WIFI_STD_AC    (1u << 3)
+#define PDV_WIFI_STD_AX    (1u << 4)
+#define PDV_WIFI_STD_BE    (1u << 5)
+#define PDV_WIFI_STD_A     (1u << 6)
+#define PDV_WIFI_BW_20     (1u << 0)
+#define PDV_WIFI_BW_40     (1u << 1)
+#define PDV_WIFI_BW_80     (1u << 2)
+#define PDV_WIFI_BW_160    (1u << 3)
+#define PDV_WIFI_BW_320    (1u << 4)
+#define PDV_WIFI_CIPHER_CCMP128  (1u << 0)
+#define PDV_WIFI_CIPHER_GCMP128  (1u << 1)
+#define PDV_WIFI_CIPHER_GCMP256  (1u << 2)
+#define PDV_WIFI_SUITE_OPEN      (1u << 0)
+#define PDV_WIFI_SUITE_WPA2_PSK  (1u << 1)
+#define PDV_WIFI_SUITE_WPA2_SHA256 (1u << 2)
+#define PDV_WIFI_SUITE_WPA3_SAE  (1u << 3)
+#define PDV_WIFI_CAP_PMF         (1u << 4)
+
+typedef struct {
+    uint32_t bands;
+    uint32_t standards;
+    uint32_t bandwidths;
+    uint32_t ciphers;
+    uint32_t suites;
+    uint8_t  max_tx_chains;
+    uint8_t  max_rx_chains;
+    uint8_t  supports_pmf;
+    uint8_t  supports_amsdu;
+} pdv_wifi_caps_t;
+
+typedef struct pdv_wifi_dev {
+    int         present;
+    int         mode;        /* PDV_WIFI_MODE_SOFTMAC or FULLMAC */
+    int         initialized;
+    uint8_t     iface_id;
+    uint8_t     mac[6];
+    uint16_t    channel;
+    int         connected;
+    char        ssid[33];
+    uint8_t     ssid_len;
+    uint8_t     security;
+    int32_t     rssi;
+    pdv_wifi_caps_t caps;
+    void*       priv;
+    int (*tx)(struct pdv_wifi_dev* dev, const void* frame, size_t len, uint8_t rate);
+    int (*set_channel)(struct pdv_wifi_dev* dev, uint16_t channel);
+    void (*poll)(struct pdv_wifi_dev* dev);
+    int (*hw_scan)(struct pdv_wifi_dev* dev);
+    int (*hw_connect)(struct pdv_wifi_dev* dev, const uint8_t* ssid, uint8_t ssid_len);
+    int (*hw_set_key)(struct pdv_wifi_dev* dev, const uint8_t* key, size_t key_len);
+    char        driver[16];
+} pdv_wifi_dev_t;
+
+/* --------------------------------------------------------------------------
  * Kernel Driver Device Interface (DDI) Table v1.0
  * -------------------------------------------------------------------------- */
 typedef struct pdv_kernel_api {
@@ -473,6 +581,14 @@ typedef struct pdv_kernel_api {
     int (*display_get_mode_timing_ex)(int width, int height, int refresh_hz,
                                       pdv_display_timing_t* out_timing);
     uint64_t (*monotonic_ns)(void);
+
+    /* Network subsystem (appended in DDK 1.0 rev ABI, never reorder). */
+    int   (*register_netif)(pdv_netif_t* nif);
+    void  (*unregister_netif)(pdv_netif_t* nif);
+    void  (*net_receive)(pdv_netif_t* nif, const void* frame, size_t len);
+    int   (*wifi_register_device)(pdv_wifi_dev_t* dev);
+    void  (*wifi_unregister_device)(pdv_wifi_dev_t* dev);
+    void  (*wifi_receive)(pdv_wifi_dev_t* dev, const void* frame, size_t len, int8_t rssi);
 } pdv_kernel_api_t;
 
 /* Convenience PCI byte/word helpers via kapi */

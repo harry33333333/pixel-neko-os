@@ -23,6 +23,9 @@
 #define WIFI_STD_AC    (1u << 3)
 #define WIFI_STD_AX    (1u << 4)
 #define WIFI_STD_BE    (1u << 5)
+/* 802.11a (5 GHz OFDM) is the legacy 5 GHz companion of g; AR9280 dual-band
+ * radios advertise A|B|G|N. */
+#define WIFI_STD_A     (1u << 6)
 
 #define WIFI_BW_20     (1u << 0)
 #define WIFI_BW_40     (1u << 1)

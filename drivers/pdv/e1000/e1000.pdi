@@ -1,0 +1,12 @@
+[driver]
+name        = e1000
+provider    = Pixel Neko OS
+class       = NETWORK
+version     = 1.0.0
+ddk_version = 0x0100
+start       = BOOT
+safe_mode   = false
+
+[match]
+pci = ven=0x8086, dev=0x100e
+pci = ven=0x8086, dev=0x100f

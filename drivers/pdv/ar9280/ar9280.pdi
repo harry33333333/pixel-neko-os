@@ -1,0 +1,11 @@
+[driver]
+name        = ar9280
+provider    = Pixel Neko OS
+class       = NETWORK
+version     = 1.0.0
+ddk_version = 0x0100
+start       = BOOT
+safe_mode   = false
+
+[match]
+pci = ven=0x168c, dev=0x002a

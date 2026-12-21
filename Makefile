@@ -6,8 +6,8 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 451
-PIXEL_NEKO_BUILD_SUFFIX ?= d
+PIXEL_NEKO_BUILD_NUMBER ?= 452
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
@@ -118,9 +118,7 @@ C_SRCS   = kernel/core/main.c \
            drivers/storage/block.c \
            drivers/storage/ahci.c \
            drivers/storage/ata.c \
-           drivers/net/e1000.c \
-           drivers/net/rtl8139.c \
-            net/net_core.c \
+             net/net_core.c \
             net/ipv4.c \
             net/udp.c \
             net/dhcp.c \
@@ -185,7 +183,8 @@ PDV_CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
               -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
               -std=gnu11 -O2 -Wall -Wextra -Isdk/ddk/include
 
-PDV_DRIVERS = vmwgfx mach64 nvg7x fdc ac97 ct4810 cmi8738 hdaudio
+PDV_DRIVERS = vmwgfx mach64 nvg7x fdc ac97 ct4810 cmi8738 hdaudio \
+              e1000 rtl8139 rtl8168 ar9280
 PDV_OUT_DIR = build/pdevice
 PDV_TARGETS = $(patsubst %,$(PDV_OUT_DIR)/%.pdv,$(PDV_DRIVERS))
 

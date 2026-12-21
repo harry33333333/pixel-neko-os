@@ -33,9 +33,6 @@ static struct arp_entry {
 static const uint8_t broadcast_mac[6] = NET_BROADCAST_MAC;
 static const uint8_t zero_mac[6];
 
-int e1000_init(void);
-int rtl8139_init(void);
-
 static int mac_is_unicast(const uint8_t mac[6]) {
     return mac && !(mac[0] & 1) && memcmp(mac, zero_mac, 6) != 0;
 }
@@ -172,6 +169,12 @@ int net_register_netif(netif_t* nif) {
     g_netifs[g_netif_count++] = nif;
     net_config_apply_iface_profile(nif);
     net_select_default_locked();
+    /* A network PDV may also be loaded after boot (sysinfo "Load .pdv..." or
+     * PDEVICE rescan).  Start DHCP for such a late-arriving, link-up wired
+     * interface; early registration is handled by net_boot_start(). */
+    if (g_started && nif->link_up && nif->mode != 1) {
+        net_dhcp_start(nif, 1);
+    }
     spin_unlock_irqrestore(&g_net_lock, flags);
     log_printf("[NET ] Registered %s (%s) %02x:%02x:%02x:%02x:%02x:%02x link=%s\n",
                nif->name, nif->driver, nif->mac[0], nif->mac[1], nif->mac[2],
@@ -361,13 +364,20 @@ void net_boot_start(void) {
     g_started = 1;
     net_core_init();
     (void)net_config_load();
-    int found = 0;
-    if (e1000_init() == 0) found++;
-    if (rtl8139_init() == 0) found++;
+    /* Network PDVs register before net.ini is read (PDV autoload runs before
+     * net_boot_start), so apply the freshly loaded per-interface profiles to
+     * the already registered interfaces. */
+    for (int i = 0; i < g_netif_count; i++) {
+        if (g_netifs[i]) net_config_apply_iface_profile(g_netifs[i]);
+    }
+    /* Network drivers are ordinary PDEVICE\*.pdv modules now.  The PDV loader
+     * runs before net_boot_start() and each matched module registers its
+     * netif through kapi->register_netif(); nothing is built into the kernel. */
+    int found = g_netif_count;
     if (!found) {
         if (pci_find_by_id(0x1022, 0x2000))
             log_printf("[NET ] AMD PCnet unsupported; select e1000 in the VM\n");
-        log_printf("[NET ] no usable wired network interface\n");
+        log_printf("[NET ] no usable network interface (no network PDV matched)\n");
     }
     uint64_t flags = spin_lock_irqsave(&g_net_lock);
     for (int i = 0; i < g_netif_count; ++i) {

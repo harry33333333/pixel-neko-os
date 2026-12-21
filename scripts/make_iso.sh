@@ -215,6 +215,7 @@ Loadable PDV drivers in PDEVICE/:
 - Display: vmwgfx.pdv, mach64.pdv, nvg7x.pdv
 - Audio: hdaudio.pdv, ac97.pdv, ct4810.pdv, cmi8738.pdv
 - Storage: fdc.pdv
+- Network: e1000.pdv, rtl8139.pdv, rtl8168.pdv, ar9280.pdv
 
 Built-in PXE applications in APPS/:
 - Ring 3: about.pxe, clock.pxe, calc.pxe, notepad.pxe, cpanel.pxe, player.pxe, vplayer.pxe, browser.pxe, viewer.pxe, files.pxe

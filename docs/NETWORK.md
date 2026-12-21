@@ -7,6 +7,13 @@ Pixel Neko OS 从 `develop` 移植了单网卡 IPv4 栈。支持以太网、ARP�
 - **QEMU：**启动 ISO 时指定 `-nic user,model=e1000` 或 `-nic user,model=rtl8139`。
 - **VMware：**将虚拟网卡设为 `e1000` 并连接 NAT。此版本不承诺支持 VMXNET3、E1000e 或 AMD PCnet。
 - **实机：**驱动识别 Intel 82540EM（`8086:100E`）、82545EM（`8086:100F`）和 Realtek RTL8139（`10EC:8139`）。云端测试使用 QEMU，不等同于实机验证。
+- **外置 PDV 驱动（v26A452a）：**网络驱动已全部移出内核，以固定 PDV 写法随 `PDEVICE\` 加载：
+  `e1000.pdv`、`rtl8139.pdv`、`rtl8168.pdv`（RTL8168/8111 PCIe 千兆有线）与
+  `ar9280.pdv`（Qualcomm Atheros AR9280 PCIe 双频 2.4 GHz + 5 GHz 802.11n）。
+  系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块（`PDV_CLASS_NETWORK`），
+  不再伪造 `(built-in)` 网络条目。Wi-Fi 的 MLME/扫描/4 次握手仍由内核的
+  `net/wifi` 802.11 核心完成，PDV 使用 `kapi->wifi_register_device()` /
+  `kapi->wifi_receive()` 接入。
 
 桌面启动后自动尝试 DHCP；失败时保持未配置，不擅自使用 QEMU 的静态 IP。`IPCONFIG /RENEW` 可重新尝试。没有后台续租、静态 IP 配置界面、IPv6、Wi-Fi 或通用套接字接口。
 

@@ -1,0 +1,13 @@
+[driver]
+name        = rtl8168
+provider    = Pixel Neko OS
+class       = NETWORK
+version     = 1.0.0
+ddk_version = 0x0100
+start       = BOOT
+safe_mode   = false
+
+[match]
+pci = ven=0x10ec, dev=0x8168
+pci = ven=0x10ec, dev=0x8162
+pci = ven=0x10ec, dev=0x8161
