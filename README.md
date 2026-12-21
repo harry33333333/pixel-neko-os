@@ -2,18 +2,19 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A452f - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A453a - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A452f**：再修 Realtek 网卡（**RTL8168M**，XID `0x6c0`）；修复 xHCI 在 Intel 600 系
-主板上的 **HID 中断端点错误恢复死循环**（USB Transaction Error / 无效 Stop Endpoint → 命令失败刷屏、
-卡顿）；修正 **BIOS RTC 本地时间**（默认 UTC+8 直接显示 BIOS 时间）；GPU 合成器窗口阴影改为按 z 序
-逐窗口绘制（不再被上层窗口吞掉）。另含此前的 8px 圆角、透明度方向、Neko Crystal 合成器完善、
-窗口缩放实时预览开关、NV43 3D 修复、网络驱动 PDV 化、PXE/PDV 开发文档更新。
-网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，完整变更见 [发布说明](docs/release-v26A452f.md)。
+**最新版本 v26A453a**：修复 **AR9280** 网卡检测到却扫描不到任何 Wi-Fi 的问题（补齐 MAC/BB/RF
+初始化、信道编程与真实 DMA RX 环，被动扫描可收到真实信标）；修复 **GeForce 6600LE** 上
+NV40_3D 非法方法导致的 3D DWM 自检失败，以及随之而来的 2D 引擎连锁停用与界面刷新异常；
+修复 **Ring 3 NMI GS_BASE 安全自检**（每 CPU pending、正确的 self-NMI 发送方式与 INT2 兜底）；
+NVIDIA Pascal 显卡的驱动探测/激活日志前缀改为通用的 `NVIDIA PCIe GPU`，不再误记为 G7x。
+另含此前全部 v26A452 系列修复。
+网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A452f 更新速览
+### 🆕 v26A452a → v26A453a 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -41,6 +42,14 @@
   （默认 UTC+8 时直接显示 BIOS 时间，不再当作 UTC 再加 8 小时），修改时区 / SNTP 校正 / 手动设时后
   把新本地时间写回 RTC；**GPU 合成器**：窗口阴影改为逐窗口 ARGB 表面并在各自窗口前按 z 序绘制，
   堆叠时下层窗口不再吞掉上层窗口的边界阴影；清理 Normal TRB 的保留位 bit16。
+- **v26A453a**：**AR9280** PDV 不再只是检测/信道计划桩——完成 PCIe/RTC/PLL、MAC/BB/RF 初始化值、
+  RX/TX 增益表、合成器与 AGC 校准，建立 64 项 DMA RX 环，轮询接收真实信标/探测响应并接入
+  `wifi_receive()`；扫描不再恒为 0 个网络（TX/关联/数据面仍属后续工作）。**NV43（6600LE）**
+  删除会触发 PGRAPH illegal-method 中断的 NV20/NV30 方法（`0x1da4`、`0x37c` 等），3D DWM 自检
+  与 2D 引擎不再连锁失效，且点击后的首次窗口呈现强制走一次完整合成 / 刷新；**NMI** 自检的 pending
+  标记改为 per-CPU，self-NMI 不再写入 xAPIC
+  的 level-assert 位，未观察到 NMI 时用同一 IST2 入口的 `INT 2` 兜底；NVIDIA 驱动 `.name`
+  改为 `NVIDIA PCIe GPU`；AR9280 驱动附带 ISC/BSD 许可的 OpenBSD athn 初始化表归属说明。
 
 ---
 
@@ -139,18 +148,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A452f.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453a.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A452f.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A453a.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452f.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453a.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -159,8 +168,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452f.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A452f：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A452f）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453a：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A453a）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
@@ -169,7 +178,7 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A452f.iso
 - [P6 离线安装器与独立引导](docs/P6_INSTALLER.md)
 - [持久化桌面、快捷方式与 Live 只读规则](docs/DESKTOP.md)
 - [ACPI S5 软关机说明](docs/ACPI_S5.md)
-- 发布说明：[v26A452d](docs/release-v26A452f.md) · [v26A452c](docs/release-v26A452c.md) · [v26A452b](docs/release-v26A452b.md) · [v26A452a](docs/release-v26A452a.md) · [v26A451d](docs/release-v26A451d.md) · [v26A451c](docs/release-v26A451c.md) · [v26A451b](docs/release-v26A451b.md) · [v26A451a](docs/release-v26A451a.md) · [v26A450a](docs/release-v26A450a.md)
+- 历史发布：[GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)
 - [鸣谢与贡献者（Credits）](docs/CREDITS.md)
 - [第三方开源许可证与版权记录（Third-Party Notices）](docs/THIRD_PARTY_NOTICES.md)
 

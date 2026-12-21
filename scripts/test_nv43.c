@@ -141,6 +141,112 @@ static void emu_method(uint32_t method, uint32_t v) {
     }
 }
 
+/* Whitelist of method offsets that the NV40_3D (0x4097) class actually
+ * implements on NV43.  The host model used to ignore unknown methods, which
+ * hid an illegal-method fault (NV30-only NORMALIZE_ENABLE and an NV20 method
+ * at 0x1da4 were being sent to real 6600LE silicon).  Any new method emitted
+ * by the driver must be added here and validated against Envytools/Mesa. */
+static int emu_valid_3d_method(uint32_t method) {
+    switch (method) {
+    case NV43_3D_M_DMA_NOTIFY:
+    case NV43_3D_M_DMA_TEXTURE0:
+    case NV43_3D_M_DMA_TEXTURE1:
+    case NV43_3D_M_DMA_COLOR0:
+    case NV43_3D_M_DMA_ZETA:
+    case NV43_3D_M_DMA_VTXBUF0:
+    case NV43_3D_M_RT_HORIZ:
+    case NV43_3D_M_RT_VERT:
+    case NV43_3D_M_RT_FORMAT:
+    case NV43_3D_M_COLOR0_PITCH:
+    case NV43_3D_M_COLOR0_OFFSET:
+    case NV43_3D_M_ZETA_OFFSET:
+    case NV43_3D_M_RT_ENABLE:
+    case NV43_3D_M_ZETA_PITCH:
+    case NV43_3D_M_VIEWPORT_TX_ORIGIN:
+    case NV43_3D_M_DITHER_ENABLE:
+    case NV43_3D_M_ALPHA_FUNC_ENABLE:
+    case NV43_3D_M_ALPHA_FUNC_FUNC:
+    case NV43_3D_M_ALPHA_FUNC_REF:
+    case NV43_3D_M_BLEND_FUNC_ENABLE:
+    case NV43_3D_M_BLEND_FUNC_SRC:
+    case NV43_3D_M_BLEND_FUNC_DST:
+    case NV43_3D_M_BLEND_EQUATION:
+    case NV43_3D_M_COLOR_MASK:
+    case NV43_3D_M_STENCIL_ENABLE0:
+    case NV43_3D_M_STENCIL_MASK0:
+    case NV43_3D_M_STENCIL_ENABLE1:
+    case NV43_3D_M_SHADE_MODEL:
+    case NV43_3D_M_MRT_BLEND_ENABLE:
+    case NV43_3D_M_MRT_COLOR_MASK:
+    case NV43_3D_M_COLOR_LOGIC_OP_EN:
+    case NV43_3D_M_DEPTH_RANGE_NEAR:
+    case 0x0398U: /* DEPTH_RANGE_FAR (second dword of the packet) */
+    case NV43_3D_M_LINE_SMOOTH_ENABLE:
+    case NV43_3D_M_SCISSOR_HORIZ:
+    case NV43_3D_M_SCISSOR_VERT:
+    case NV43_3D_M_FP_ACTIVE_PROGRAM:
+    case NV43_3D_M_VIEWPORT_HORIZ:
+    case NV43_3D_M_VIEWPORT_VERT:
+    case NV43_3D_M_POLYGON_OFFSET_PT:
+    case 0x0A64U: /* POLYGON_OFFSET_FACTOR */
+    case 0x0A68U: /* POLYGON_OFFSET_UNITS */
+    case NV43_3D_M_DEPTH_FUNC:
+    case NV43_3D_M_DEPTH_WRITE_ENABLE:
+    case NV43_3D_M_DEPTH_TEST_ENABLE:
+    case NV43_3D_M_UNK_0B40:
+    case NV43_3D_M_VERTEX_TWO_SIDE_EN:
+    case NV43_3D_M_VP_CLIP_PLANES_EN:
+    case NV43_3D_M_POLY_STIPPLE_EN:
+    case NV43_3D_M_VTX_CACHE_INVALIDATE:
+    case NV43_3D_M_VERTEX_BEGIN_END:
+    case NV43_3D_M_VB_VERTEX_BATCH:
+    case NV43_3D_M_POLYGON_MODE_FRONT:
+    case NV43_3D_M_POLYGON_MODE_BACK:
+    case NV43_3D_M_CULL_FACE:
+    case NV43_3D_M_FRONT_FACE:
+    case NV43_3D_M_POLY_SMOOTH_EN:
+    case NV43_3D_M_CULL_FACE_ENABLE:
+    case NV43_3D_M_FP_CONTROL:
+    case NV43_3D_M_DEPTH_CONTROL:
+    case NV43_3D_M_COORD_CONVENTIONS:
+    case NV43_3D_M_PRIM_RESTART_EN:
+    case NV43_3D_M_LINE_STIPPLE_EN:
+    case NV43_3D_M_ENGINE:
+    case NV43_3D_M_VP_UPLOAD_FROM_ID:
+    case NV43_3D_M_VP_START_FROM_ID:
+    case NV43_3D_M_TEX_CACHE_CTL:
+    case NV43_3D_M_VP_ATTRIB_EN:
+    case NV43_3D_M_VP_RESULT_EN:
+        return 1;
+    default:
+        break;
+    }
+    /* Multi-dword method blocks used by the driver. */
+    if (method >= 0x02B8U && method <= 0x02C4U && ((method - 0x02B8U) & 3U) == 0U)
+        return 1; /* VIEWPORT_TX_ORIGIN, CLIP_MODE, CLIP_HORIZ/VERT */
+    if (method >= 0x0A20U && method <= 0x0A3CU)
+        return 1; /* VIEWPORT_TRANSLATE (8 floats) */
+    if (method >= 0x0B80U && method <= 0x0B8CU)
+        return 1; /* VP_UPLOAD_INST0..3 */
+    if (method >= NV43_3D_M_TEX_FILTER_OPT0 &&
+        method <= NV43_3D_M_TEX_FILTER_OPT0 + 4U)
+        return 1; /* filter optimization for units 0/1 */
+    if (method >= NV43_3D_M_VTXBUF0 &&
+        method < NV43_3D_M_VTXBUF0 + 16U * 4U)
+        return 1; /* VTXBUF0..15 */
+    if (method >= NV43_3D_M_VTXFMT0 &&
+        method < NV43_3D_M_VTXFMT0 + 16U * 4U)
+        return 1; /* VTXFMT0..15 */
+    if (method >= NV43_3D_M_TEX_SIZE1_0 &&
+        method < NV43_3D_M_TEX_SIZE1_0 + 8U * 4U)
+        return 1; /* TEX_SIZE1 for units 0..7 */
+    if (method >= NV43_3D_M_TEX_OFFSET0 && method < 0x1A40U) {
+        uint32_t off = (method - NV43_3D_M_TEX_OFFSET0) & 0x1FU;
+        return off <= 0x1CU; /* 8 dwords per unit, incl. border colour */
+    }
+    return 0;
+}
+
 static int emu_tex_ok(int unit) {
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_RECT)) return 0;
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_LINEAR)) return 0;
@@ -335,13 +441,16 @@ static void emu_process(uint32_t from, uint32_t to) {
                 if (method == NV43_3D_M_VP_UPLOAD_INST0 && count >= 4U) {
                     /* The VP instruction window auto-advances one 4-dword
                      * instruction per upload packet. */
+                    assert(emu_valid_3d_method(method));
                     if (emu.vp_upload_slot < 8U)
                         for (uint32_t k = 0; k < 4U; ++k)
                             emu.vp_words[emu.vp_upload_slot][k] = ring[i + 1U + k];
                     emu.vp_upload_slot++;
                 } else {
-                    for (uint32_t k = 0; k < count; ++k)
+                    for (uint32_t k = 0; k < count; ++k) {
+                        assert(emu_valid_3d_method(method + 4U * k));
                         emu_method(method + 4U * k, ring[i + 1U + k]);
+                    }
                 }
                 if (method == NV43_3D_M_VB_VERTEX_BATCH &&
                     emu.prim == NV43_3D_BEGIN_END_TRI_STRIP) {

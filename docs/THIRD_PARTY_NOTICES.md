@@ -210,14 +210,42 @@ Reference sources:
 - `https://github.com/X11Libre/xf86-video-mach64`
 - `https://github.com/X11Libre/xf86-video-nv`
 
+### 4.1 Atheros AR9280 initialization tables
+
+The AR9280 MAC/baseband/RF modal and common initialization tables used by
+`drivers/pdv/ar9280/ar9280_initvals.h`, and the register programming sequence in
+`drivers/pdv/ar9280/ar9280.c`, are derived from the OpenBSD `athn(4)` driver
+(`sys/dev/ic/ar9280reg.h`, `sys/dev/ic/ar9280.c`, `sys/dev/ic/ar5008.c` and
+`sys/dev/ic/athn.c`):
+
+- Copyright (c) 2009 Damien Bergamini <damien.bergamini@free.fr>
+- Copyright (c) 2008-2009 Atheros Communications Inc.
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Reference source: `https://github.com/openbsd/src/tree/master/sys/dev/ic`.
+Only the permissively licensed initialization data and hardware programming
+sequence are used; the Pixel Neko PDV is freestanding and does not link any
+OpenBSD kernel code.
+
 ## 5. 硬件洁净室参考（无第三方代码）
 
 本项目 26A450a 引入的 Tier 2（Neko Crystal）GPU 实时模糊合成后端完全为洁净室实现，未复制、未移植、未链接任何上游驱动源码，尤其不包含任何 GPL / LGPL 代码：
 
-- **NVIDIA NV40 / NV43 3D 管线**（`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/nvg7x/nv43_shaders.h`）：NV40 寄存器与 FIFO 方法编号、NV40 FP30 微码指令编码、顶点/纹理格式及线性 NPOT 纹理约束等硬件接口信息，参考 [Envytools](https://github.com/envytools/envytools)（MIT 许可）公开的逆向硬件文档规范及 X.Org `xf86-video-nv`（MIT）的既有 2D/显示时序参考（见第 4 节）。4 段 FP30 预汇编微码（`fp_solid`、`fp_tex_tint`、`fp_blur_separable`、`fp_crystal_glass`）、64×64 圆角/高光图集、4-Pass 可分离高斯模糊流水线与离屏回读自检均为本项目独立编写的纯整数代码。
+- **NVIDIA NV40 / NV43 3D 管线**（`drivers/pdv/nvg7x/nv43_3d.inc`、`drivers/pdv/nvg7x/nv43_shaders.h`）：NV40 寄存器与 FIFO 方法编号、NV40 FP30 微码指令编码、顶点/纹理格式及线性 NPOT 纹理约束等硬件接口信息，参考 [Envytools](https://github.com/envytools/envytools)（MIT 许可）公开的逆向硬件文档规范、X.Org `xf86-video-nv`（MIT）的既有 2D/显示时序参考（见第 4 节），并用 Mesa NV30/NV40 状态代码（MIT）交叉核对了合法方法白名单。4 段 FP30 预汇编微码（`fp_solid`、`fp_tex_tint`、`fp_blur_separable`、`fp_crystal_glass`）、64×64 圆角/高光图集、4-Pass 可分离高斯模糊流水线与离屏回读自检均为本项目独立编写的纯整数代码。
 - **VMware SVGA3D**（`drivers/pdv/vmwgfx/svga3d.inc`、`drivers/pdv/vmwgfx/svga3d_shaders.h`）：依据 VMware 公开的 **MIT 许可** SVGA3D 硬件规范（Legacy `SVGA_3D_CMD_*` 接口与 GBObjects / MOB / STDU 接口、DX9 SM2.0 着色器字节码格式）独立实现；5 段 DX9 SM2.0 字节码着色器（1 个直通顶点着色器 + 4 个像素着色器）由本项目以整数 token 手工构造，未使用外部着色器编译器产物或第三方源码。
 - **能力门控与故障隔离**：上述两个后端仅在各自的离屏 3D 自检（含真实模糊 Pass + `crystal_glass` 合成回读）全部通过后，才向合成器上报 `PDV_GFX_CAP_DWM_BLUR` 并启用 `Neko Crystal` / `VMware SVGA 3D` 名称；任何 FIFO 超时、校验失败或中断故障都会清零全部 3D DWM 能力并安全回退至 2D（`VMware SVGA II (3D Fallback)` 或 NV43 2D/光标路径）与 Tier 1 `Neko Basic`。
-- **v26A452a–v26A452f 的合成器修复**（SVGA3D 整数像素中心、NV43 NV40_3D scissor 裁剪编程、Tier 2 光标 / 标题栏 z 序 / 顶栏图标 / 音量面板 / 关机提示 / 虚线边框、窗口缩放预览）同样为项目自有实现，未引入新的第三方代码或素材。
+- **v26A452a–v26A453a 的合成器与驱动修复**（SVGA3D 整数像素中心、NV43 NV40_3D scissor 裁剪编程与非法方法清理、Tier 2 光标 / 标题栏 z 序 / 顶栏图标 / 音量面板 / 关机提示 / 虚线边框、窗口缩放预览、AR9280 PDV）同样为项目自有实现，未引入新的第三方代码或素材；AR9280 初始化表来源见 §4.1。
 
 ## 6. 项目自有资产（MIT 许可）
 

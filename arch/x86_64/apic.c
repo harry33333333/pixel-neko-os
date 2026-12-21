@@ -59,13 +59,17 @@ static void lapic_wait_icr_idle(void) {
 }
 
 void lapic_send_nmi_self(void) {
-    // Delivery mode NMI (100b), level assert (bit 14), destination shorthand self (01b).
+    // Delivery mode NMI (100b), destination shorthand self (01b).  Do not set
+    // the level-assert bit here: Linux sends self-NMI with APIC_DM_NMI only,
+    // and some xAPIC implementations treat level+edge NMI as malformed.
+    uint32_t icr = (4u << 8) | (1u << 18);
     if (g_x2apic_enabled) {
-        wrmsr(0x830u, (1ULL << 14) | (4ULL << 8) | (1ULL << 18));
+        wrmsr(0x830u, icr);
         return;
     }
     lapic_wait_icr_idle();
-    lapic_write(LAPIC_ICR_LOW, (1u << 14) | (4u << 8) | (1u << 18));
+    lapic_write(LAPIC_ICR_LOW, icr);
+    (void)lapic_read(LAPIC_ICR_LOW);
 }
 
 void lapic_send_ipi(uint32_t dest_lapic_id, uint8_t vector) {

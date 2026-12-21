@@ -145,11 +145,6 @@ jobs:
         run: |
           set -euo pipefail
           tag="v${VERSION}"
-          notes="docs/release-${tag}.md"
-          if [[ ! -f "$notes" ]]; then
-            echo "No release notes $notes found; skipping release publish."
-            exit 0
-          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             is_pre=$(gh release view "$tag" --json isPrerelease -q '.isPrerelease')
             if [[ "$is_pre" == "true" ]]; then
@@ -163,7 +158,7 @@ jobs:
           (cd release-assets && sha256sum -c "pixel-neko-os_${VERSION}.iso.sha256")
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "Pixel Neko OS $tag (Snow Neko)" \
-            --notes-file "$notes" \
+            --generate-notes \
             "release-assets/pixel-neko-os_${VERSION}.iso" \
             "release-assets/pixel-neko-os_${VERSION}.iso.sha256" \
             "release-assets/pixel_neko_source_${VERSION}.zip"

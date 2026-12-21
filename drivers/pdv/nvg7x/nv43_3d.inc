@@ -76,7 +76,6 @@
 #define NV43_3D_M_MRT_BLEND_ENABLE    0x036CU
 #define NV43_3D_M_MRT_COLOR_MASK      0x0370U
 #define NV43_3D_M_COLOR_LOGIC_OP_EN   0x0374U
-#define NV43_3D_M_NORMALIZE_ENABLE    0x037CU
 #define NV43_3D_M_DEPTH_RANGE_NEAR    0x0394U
 #define NV43_3D_M_LINE_SMOOTH_ENABLE  0x03BCU
 #define NV43_3D_M_SCISSOR_HORIZ       0x08C0U
@@ -117,7 +116,6 @@
 #define NV43_3D_M_FP_CONTROL          0x1D60U
 #define NV43_3D_M_DEPTH_CONTROL       0x1D78U
 #define NV43_3D_M_COORD_CONVENTIONS   0x1D88U
-#define NV43_3D_M_RT_UNK_1DA4         0x1DA4U
 #define NV43_3D_M_PRIM_RESTART_EN     0x1DACU
 #define NV43_3D_M_LINE_STIPPLE_EN     0x1DB4U
 #define NV43_3D_M_ENGINE              0x1E94U
@@ -477,11 +475,24 @@ static void nv43_3d_layout_clear(void) {
  * CPU LFB as it already did before Phase 5. */
 static void nv43_3d_fault(const char* reason) {
     if (g_nv43_3d.faulted) return;
+    uint32_t pg_intr = g_regs ? nv43_read(NV43_PGRAPH_INTR) : 0U;
+    uint32_t pg_nstatus = g_regs ? nv43_read(0x400104U) : 0U;
+    uint32_t pg_nsource = g_regs ? nv43_read(0x400108U) : 0U;
+    uint32_t pg_addr = g_regs ? nv43_read(0x400704U) : 0U;
+    uint32_t pg_data = g_regs ? nv43_read(0x400708U) : 0U;
+    uint32_t pg_subc = (pg_addr >> 16) & 7U;
+    uint32_t pg_mthd = pg_addr & 0x1FFCU;
+    uint32_t pg_class = g_regs
+        ? (nv43_read(0x400160U + pg_subc * 4U) & 0xFFFFU) : 0U;
     g_nv43_3d.faulted = 1;
     g_nv43_3d.active = 0;
     g_nv43_3d.draws_pending = 0;
     g_nv43_3d.frame_open = 0;
     nv43_3d_layout_clear();
+    /* The 3D submission shares the 2D pushbuffer ring.  Once this command
+     * stream is abandoned, discard its pending marker so the next 2D wait
+     * does not mistake the orphaned 3D ring state for a live 2D timeout. */
+    g_nv43.pending = 0;
     /* Acknowledge any pending PFIFO/PGRAPH interrupt so the 2D submit path is
      * not permanently blocked by a stale interrupt bit. */
     if (g_regs) {
@@ -490,8 +501,11 @@ static void nv43_3d_fault(const char* reason) {
     }
     nv43_3d_restore_scanout();
     nv43_3d_status_text();
-    klog_info("[NV43] 3D DWM disabled (%s); 2D/scanout/cursor preserved",
-              reason);
+    klog_info("[NV43] 3D DWM disabled (%s); PGRAPH intr=%08x nstatus=%08x "
+              "nsource=%08x class=%04x subc=%u mthd=%04x data=%08x; "
+              "2D/scanout/cursor preserved",
+              reason, pg_intr, pg_nstatus, pg_nsource, pg_class, pg_subc,
+              pg_mthd, pg_data);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -711,7 +725,6 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
                               : NV43_3D_RT_FMT_COLOR_X8R8G8B8) |
                          NV43_3D_RT_FMT_TYPE_LINEAR | NV43_3D_RT_FMT_ZETA_Z24S8;
     if (!NV43_3D_SUBMIT(
-            NV43_3D_P(NV43_3D_M_RT_UNK_1DA4, 1U), 0U,
             NV43_3D_P(NV43_3D_M_RT_HORIZ, 3U), w << 16, h << 16, rt_format,
             NV43_3D_P(NV43_3D_M_VIEWPORT_HORIZ, 2U), w << 16, h << 16,
             NV43_3D_P(NV43_3D_M_VIEWPORT_TX_ORIGIN, 4U), 0U, 0U,
@@ -854,7 +867,6 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_SHADE_MODEL,        NV43_3D_SHADE_SMOOTH},
         {NV43_3D_M_DITHER_ENABLE,      0U},
         {NV43_3D_M_COLOR_LOGIC_OP_EN,  0U},
-        {NV43_3D_M_NORMALIZE_ENABLE,   0U},
         {NV43_3D_M_LINE_SMOOTH_ENABLE, 0U},
         {NV43_3D_M_LINE_STIPPLE_EN,    0U},
         /* Full-area scissor until the first emit_rt() narrows it. */

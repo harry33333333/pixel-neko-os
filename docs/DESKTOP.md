@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A452f)
+# Pixel Neko OS Desktop (v26A453a)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -105,6 +105,22 @@ window in z-order. The earlier single full-screen shadow underlay was drawn
 below every window, so a window stacked on top of another window hid the
 lower window's boundary shadow. The per-window shadow uses the same
 `wm_theme_shadow_*` alpha tables as the CPU compositor (also for Neko Crystal).
+
+**NV43 (GeForce 6600LE) 3D validation and refresh (v26A453a)** — the NV40_3D
+pushbuffer had been emitting two method offsets that do not exist on NV43:
+`NORMALIZE_ENABLE` (an NV30/NV35 method at `0x37c`) and `0x1da4` (an NV20
+method). A real 6600LE responded with a PGRAPH illegal-method interrupt; the
+stalled pushbuffer then also made the 2D-idle check time out, disabling 2D
+acceleration and leaving the desktop with inconsistent screen refreshes.
+The driver now emits only NV40-valid methods, and the host test
+`scripts/test_nv43.c` asserts every emitted method against an explicit
+NV40_3D whitelist. NV43 3D DWM self-test and 2D fallback remain independently
+gated. In addition, the WM forces one full composite for the first window
+present following a mouse-button edge, so the visual result of a click is
+never left on the incremental/direct-scanout path. The NVIDIA driver
+descriptor is now named `NVIDIA PCIe GPU` so Pascal
+GP106 boards that use the shared GOP/VBE BAR1 scanout path are not reported as
+"G7x" in `[DRV ] probing/active` logs.
 
 ## Live mode
 

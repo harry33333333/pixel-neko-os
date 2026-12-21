@@ -6,8 +6,8 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 452
-PIXEL_NEKO_BUILD_SUFFIX ?= f
+PIXEL_NEKO_BUILD_NUMBER ?= 453
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
@@ -48,7 +48,6 @@ ASM_SRCS = arch/x86_64/entry.asm \
            arch/x86_64/gdt_flush.asm \
            arch/x86_64/interrupts.asm \
            arch/x86_64/fpu_asm.asm \
-           arch/x86_64/percpu_asm.asm \
            arch/x86_64/syscall_entry.asm \
            arch/x86_64/nmi.asm \
            third_party/freetype/neko/ft_setjmp_x64.asm

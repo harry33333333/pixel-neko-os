@@ -631,7 +631,7 @@ int64_t syscall_dispatcher(trap_frame_t* frame) {
         }
 
         case NEKO_SYSCALL_NMI_TEST:
-            per_cpu_nmi_test_pending = 1;
+            this_cpu()->nmi_test_pending = 1;
             result = 0;
             break;
 

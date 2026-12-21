@@ -13,6 +13,7 @@ _Static_assert(offsetof(per_cpu_t, syscall_count) == 48, "syscall_count offset")
 _Static_assert(offsetof(per_cpu_t, nmi_count) == 56, "nmi_count offset");
 _Static_assert(offsetof(per_cpu_t, self) == 64, "self offset");
 _Static_assert(offsetof(per_cpu_t, prev_switch_thread) == 160, "prev_switch_thread offset");
+_Static_assert(offsetof(per_cpu_t, nmi_test_pending) == 168, "nmi_test_pending offset");
 _Static_assert((sizeof(per_cpu_t) % 64) == 0, "per_cpu_t must be cache-line aligned");
 
 __attribute__((aligned(64)))
@@ -29,7 +30,6 @@ void per_cpu_init_bsp(void) {
         bsp->cpu_id = 0;
         bsp->online = 1;
         bsp->tss_base = saved_tss;
-        per_cpu_nmi_test_pending = 0;
         g_bsp_percpu_ready = true;
     }
     wrmsr(MSR_GS_BASE, (uint64_t)bsp);

@@ -56,12 +56,13 @@ typedef struct per_cpu {
 
     /* Deferred previous-thread pointer finalized after RSP switches to next thread (+160) */
     void* prev_switch_thread;          /* +160 */
+    /* Per-CPU paranoid SYSRET NMI self-test request (+168) */
+    uint64_t nmi_test_pending;         /* +168 */
 
-    uint64_t _reserved[3];          /* pad to 192 bytes (3 cache lines) */
+    uint64_t _reserved[2];          /* pad to 192 bytes (3 cache lines) */
 } __attribute__((aligned(64))) per_cpu_t;
 
 extern per_cpu_t g_per_cpus[SMP_MAX_CPUS];
-extern volatile uint64_t per_cpu_nmi_test_pending;
 
 static inline per_cpu_t* this_cpu(void) {
     per_cpu_t* ptr;

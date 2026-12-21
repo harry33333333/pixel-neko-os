@@ -170,6 +170,11 @@ typedef struct {
 
 static wm_dyn_win_t g_dyn_wins[WM_DYN_MAX];
 static volatile int g_pxe_present_dirty = 0;
+/* Set by a mouse-button edge and consumed by the next window present.  A
+ * post-click app repaint used to take the incremental direct-scanout path;
+ * forcing one full composite guarantees the first click's visual result is
+ * visible even when the scanout backend was just recovering from a fault. */
+static volatile int g_click_full_refresh_pending = 0;
 static volatile int g_pxe_layout_dirty = 0;
 static int g_fs_menubar_reveal = 0;
 /* Geometry generation: bumped whenever window geometry / Z-order changes so
@@ -4523,6 +4528,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     if (dt < 0) dt = 0;
     g_mouse_x = mx;
     g_mouse_y = my;
+    if (mb_press || mb_release) g_click_full_refresh_pending = 1;
     /* Tier 2 owns the only visible scanout, so its GPU frame draws the
      * software cursor.  Schedule a new GPU frame whenever the pointer moves. */
     if (wm_gpu_compositor_set_cursor(mx, my, 1) &&
@@ -4749,7 +4755,16 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         g_pxe_present_dirty = 0;
         wm_irq_restore(pfl);
         if (present_pending) {
-        if (wm_gpu_compositor_is_active() && !wm_gpu_cpu_overlay_required()) {
+        int force_click_full = 0;
+        if (g_click_full_refresh_pending) {
+            g_click_full_refresh_pending = 0;
+            force_click_full = 1;
+        }
+        if (force_click_full) {
+            redraw = 1;
+            need_mr = 1;
+        } else if (wm_gpu_compositor_is_active() &&
+                   !wm_gpu_cpu_overlay_required()) {
             /* GPU compositor consumes window dirty rects in wm_draw(); the
              * GPU frame is recomposited incrementally in that same tick. */
             g_gpu_client_dirty = 1;

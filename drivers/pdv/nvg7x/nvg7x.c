@@ -1326,7 +1326,7 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         nvidia_pcrtc_write(NV_PCRTC_INTR_EN_0, 1U);
     }
     g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset active"
-                         : "G7x CRTC/VPLL hardware modeset active";
+                         : "NVIDIA CRTC/VPLL hardware modeset active";
     nv43_configure_mode(&new_surface);
     nv43_3d_configure(&new_surface);
     return 1;
@@ -1788,12 +1788,12 @@ static int nvidia_g7x_probe(void) {
                 nvidia_nv43_program_color(surf.bpp == 16 && surf.green_mask_size == 6);
             }
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready (BAR1)"
-                                 : "G7x CRTC/VPLL hardware modeset ready (BAR1)";
+                                 : "NVIDIA CRTC/VPLL hardware modeset ready (BAR1)";
             nv43_configure_mode(&surf);
             nv43_3d_configure(&surf);
         } else {
             g_status = g_is_nv4x ? "NV4x CRTC/VPLL hardware modeset ready"
-                                 : "G7x CRTC/VPLL hardware modeset ready";
+                                 : "NVIDIA CRTC/VPLL hardware modeset ready";
         }
         klog_info("[NV  ] active %s id=%04x:%04x subsys=%04x:%04x rev=%02x arch=0x%03x pcie=%02x head=%d BAR0=0x%llx BAR1=0x%llx(size=%lluMB) lfb=0x%llx vram=%uMB modes=%d",
                   g_name, dev->vendor, dev->device, dev->subsystem_vendor,
@@ -1977,7 +1977,7 @@ static void nvidia_g7x_sync(void) {
 }
 
 static pdv_display_driver_t g_nvg7x_drv = {
-    .name                   = "NVIDIA G7x PCIe",
+    .name                   = "NVIDIA PCIe GPU",
     .priority               = 80,
     .requires_hw_mode_set   = 1,
     .probe                  = nvidia_g7x_probe,

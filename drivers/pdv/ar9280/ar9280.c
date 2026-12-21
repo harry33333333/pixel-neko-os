@@ -4,28 +4,51 @@
  *
  * The AR9280 is a 2x2 802.11n SoftMAC chip with two independent radio
  * bands: 2.4 GHz (channels 1..13, 2412..2472 MHz) and 5 GHz (UNII-1/2/3 and
- * the upper ISM band, 5180..5825 MHz).  Linux ath9k drives it with the
- * software 802.11 stack (MLME/scan/4-way handshake); Pixel Neko already has
- * that stack in net/wifi, so this module only has to expose the hardware as
- * a wifi_dev_t with BOTH bands and full 20/40 MHz channel plan.
+ * the upper ISM band, 5180..5825 MHz).  Pixel Neko already has the software
+ * 802.11 stack in net/wifi, so this module exposes the hardware as a
+ * wifi_dev_t with both bands and full 20 MHz channel plan.
  *
- * Network PDV contract:
- *   - manifest ar9280.pdi matches PCI 168c:002a (AR9280);
- *   - kapi->wifi_register_device() hands the pdv_wifi_dev_t to the 802.11
- *     core, which creates wlan0 and wires it to the network stack;
- *   - set_channel() switches the radio between the 2.4 GHz and 5 GHz plans;
- *   - received 802.11 frames are passed to kapi->wifi_receive().
+ * Unlike the earlier stub, this driver now performs the full AR9280 MAC/BB/RF
+ * initialization sequence (PCIe SerDes setup, RTC/PLL reset, modal and common
+ * initvals, RX/TX gain tables, synthesizer programming, AGC offset calibration)
+ * and owns a real 64-entry DMA receive ring.  Received 802.11 frames are handed
+ * to the kernel 802.11 core through kapi->wifi_receive(); this makes passive
+ * scanning (beacons/probe responses) work on real hardware without requiring
+ * the optional EEPROM calibration tables.  The register programming sequence
+ * and initval tables are derived from the permissively licensed OpenBSD athn(4)
+ * driver (see ar9280_initvals.h and docs/THIRD_PARTY_NOTICES.md).
  *
- * This driver implements the PCIe probe/reset, MAC address bring-up, the
- * dual-band regulatory channel plan (including DFS/UNII bands) and channel
- * programming.  RF/PHY calibration tables (EEPROM initvals, IQ calibration
- * and TPC) still follow the hardware data sheets; the TX/RX data path is
- * intentionally left to the calibration stage and reports -ENODEV until a
- * board is calibrated.  The registered device is a genuine dual-band
- * SoftMAC wifi_dev_t, not a 2.4 GHz-only stub.
+ * TX is still deliberately closed (-ENODEV): probe requests sent by the MLME
+ * are ignored, but passive scanning still discovers nearby access points.  The
+ * hardware datapath (TX queues, key cache and EEPROM-derived TX power tables)
+ * remains a follow-up for association/data transfer.
  */
 
 #include <pdv/ddk.h>
+#include "ar9280_initvals.h"
+
+_Static_assert(sizeof(g_ar9280_2_0_regs) / sizeof(g_ar9280_2_0_regs[0]) ==
+               sizeof(g_ar9280_2_0_vals_5g20) / sizeof(g_ar9280_2_0_vals_5g20[0]) &&
+               sizeof(g_ar9280_2_0_regs) / sizeof(g_ar9280_2_0_regs[0]) ==
+               sizeof(g_ar9280_2_0_vals_5g40) / sizeof(g_ar9280_2_0_vals_5g40[0]) &&
+               sizeof(g_ar9280_2_0_regs) / sizeof(g_ar9280_2_0_regs[0]) ==
+               sizeof(g_ar9280_2_0_vals_2g40) / sizeof(g_ar9280_2_0_vals_2g40[0]) &&
+               sizeof(g_ar9280_2_0_regs) / sizeof(g_ar9280_2_0_regs[0]) ==
+               sizeof(g_ar9280_2_0_vals_2g20) / sizeof(g_ar9280_2_0_vals_2g20[0]),
+               "AR9280 modal initval table length mismatch");
+_Static_assert(sizeof(g_ar9280_2_0_cm_regs) / sizeof(g_ar9280_2_0_cm_regs[0]) ==
+               sizeof(g_ar9280_2_0_cm_vals) / sizeof(g_ar9280_2_0_cm_vals[0]),
+               "AR9280 common initval table length mismatch");
+_Static_assert(sizeof(g_ar9280_2_0_rx_gain_regs) / sizeof(g_ar9280_2_0_rx_gain_regs[0]) ==
+               sizeof(g_ar9280_2_0_rx_gain_vals_5g) / sizeof(g_ar9280_2_0_rx_gain_vals_5g[0]) &&
+               sizeof(g_ar9280_2_0_rx_gain_regs) / sizeof(g_ar9280_2_0_rx_gain_regs[0]) ==
+               sizeof(g_ar9280_2_0_rx_gain_vals_2g) / sizeof(g_ar9280_2_0_rx_gain_vals_2g[0]),
+               "AR9280 RX gain table length mismatch");
+_Static_assert(sizeof(g_ar9280_2_0_tx_gain_regs) / sizeof(g_ar9280_2_0_tx_gain_regs[0]) ==
+               sizeof(g_ar9280_2_0_tx_gain_vals_5g) / sizeof(g_ar9280_2_0_tx_gain_vals_5g[0]) &&
+               sizeof(g_ar9280_2_0_tx_gain_regs) / sizeof(g_ar9280_2_0_tx_gain_regs[0]) ==
+               sizeof(g_ar9280_2_0_tx_gain_vals_2g) / sizeof(g_ar9280_2_0_tx_gain_vals_2g[0]),
+               "AR9280 TX gain table length mismatch");
 
 extern void* memcpy(void* dest, const void* src, size_t count);
 extern void* memset(void* dest, int value, size_t count);
@@ -37,21 +60,27 @@ static const pdv_kernel_api_t* g_kapi;
 #define ATH_VENDOR_ID            0x168C
 #define AR9280_DEVICE_ID         0x002A
 
-/* AR9280 register file (BAR0 MMIO). */
+/* ------------------------------------------------------------------------- */
+/* MAC / PCIe register file (BAR0 MMIO)                                      */
+/* ------------------------------------------------------------------------- */
 #define AR_CR                    0x0008
 #define AR_RXDP                  0x000C
 #define AR_CFG                   0x0014
 #define AR_IER                   0x0024
-#define AR_TXCFG                 0x0030
 #define AR_RXCFG                 0x0034
+#define AR_MIBC                  0x0040
 #define AR_ISR                   0x0080
 #define AR_IMR                   0x00A0
-#define AR_Q0_TXDP               0x0800
-#define AR_Q_TXE                 0x0840
-#define AR_Q_TXD                 0x0880
+#define AR_GTXTO                 0x0064
+#define AR_CST                   0x006C
+#define AR_RC                    0x4000
 #define AR_WA                    0x4004
+#define AR_PCIE_PM_CTRL          0x4014
+#define AR_PCIE_SERDES           0x4040
+#define AR_PCIE_SERDES2          0x4044
 #define AR_SREV                  0x4020
 #define AR_RTC_RC                0x7000
+#define AR_RTC_PLL_CONTROL       0x7014
 #define AR_RTC_RESET             0x7040
 #define AR_RTC_STATUS            0x7044
 #define AR_RTC_SLEEP_CLK         0x7048
@@ -59,21 +88,170 @@ static const pdv_kernel_api_t* g_kapi;
 #define AR_STA_ID0               0x8000
 #define AR_STA_ID1               0x8004
 #define AR_BSS_ID0               0x8008
+#define AR_BSS_ID1               0x800C
+#define AR_RSSI_THR              0x8018
 #define AR_RX_FILTER             0x803C
+#define AR_MCAST_FIL0            0x8040
+#define AR_MCAST_FIL1            0x8044
 #define AR_DIAG_SW               0x8048
 #define AR_TSF_L32               0x804C
 #define AR_TSF_U32               0x8050
+#define AR_DEF_ANTENNA           0x8058
+#define AR_BSSMSKL               0x80E0
+#define AR_BSSMSKU               0x80E4
+#define AR_PHY_ERR               0x810C
+#define AR_FILT_OFDM             0x8124
+#define AR_FILT_CCK              0x8128
+#define AR_PHY_ERR_1             0x812C
+#define AR_PHY_ERR_MASK_1        0x8130
+#define AR_PHY_ERR_2             0x8134
+#define AR_PHY_ERR_MASK_2        0x8138
+#define AR_2040_MODE             0x8318
+#define AR_SELFGEN_MASK          0x832C
+#define AR_PCU_MISC_MODE2        0x8344
 
+#define AR_RC_AHB                0x00000001u
+#define AR_RTC_RC_MAC_WARM       0x00000001u
+#define AR_RTC_RC_MAC_COLD       0x00000002u
+#define AR_RTC_STATUS_M          0x0000000Fu
+#define AR_RTC_STATUS_SHUTDOWN   0x00000001u
+#define AR_RTC_STATUS_ON         0x00000002u
 #define AR_RTC_FORCE_WAKE_EN     0x00000001u
 #define AR_RTC_FORCE_WAKE_ON_INT 0x00000002u
 #define AR_RTC_RESET_EN          0x00000001u
+#define AR_RTC_FORCE_DERIVED_CLK 0x00000002u
+#define AR_PCIE_PM_CTRL_ENA      0x00080000u
+#define AR9280_WA_DEFAULT        0x0040073Bu
 
-#define AR_ISR_RXOK              0x00000001u
-#define AR_ISR_RXERR             0x00000004u
-#define AR_ISR_TXOK              0x00000040u
-#define AR_ISR_TXERR             0x00000100u
+#define AR_CR_RXE                0x00000004u
+#define AR_CR_RXD                0x00000020u
 
-#define AR9280_MMIO_SIZE         0x10000u
+#define AR_RXCFG_ZLFDMA          0x00000010u
+#define AR_DIAG_ENCRYPT_DIS      0x00000008u
+#define AR_DIAG_DECRYPT_DIS      0x00000010u
+#define AR_DIAG_RX_DIS           0x00000020u
+#define AR_DIAG_RX_ABORT         0x02000000u
+
+#define AR_RX_FILTER_UCAST       0x00000001u
+#define AR_RX_FILTER_MCAST       0x00000002u
+#define AR_RX_FILTER_BCAST       0x00000004u
+#define AR_RX_FILTER_BEACON      0x00000010u
+#define AR_RX_FILTER_PROM        0x00000020u
+
+#define AR_STA_ID1_STA_AP        0x00010000u
+#define AR_STA_ID1_ADHOC         0x00020000u
+#define AR_STA_ID1_PWR_SAV       0x00040000u
+#define AR_STA_ID1_RTS_USE_DEF   0x00800000u
+#define AR_STA_ID1_BASE_RATE_11B 0x02000000u
+#define AR_STA_ID1_CRPT_MIC_ENABLE 0x08000000u
+#define AR_STA_ID1_KSRCH_MODE    0x10000000u
+
+#define AR_PCU_MISC_MODE2_HWWAR1 0x00100000u
+#define AR_RSSI_THR_BM_THR_M     0x0000FF00u
+
+/* ------------------------------------------------------------------------- */
+/* PHY / baseband registers                                                  */
+/* ------------------------------------------------------------------------- */
+#define AR_PHY_BASE              0x9800
+#define AR_PHY(i)                (AR_PHY_BASE + (uint32_t)(i) * 4U)
+#define AR_PHY_TURBO             0x9804
+#define AR_PHY_TIMING3           0x9814
+#define AR_PHY_ACTIVE            0x981C
+#define AR_PHY_RF_CTL3           0x9828
+#define AR_PHY_ADC_CTL           0x982C
+#define AR_PHY_ADC_SERIAL_CTL    0x9830
+#define AR_PHY_RF_CTL4           0x9834
+#define AR_PHY_SETTLING          0x9844
+#define AR_PHY_RXGAIN            0x9848
+#define AR_PHY_DESIRED_SZ        0x9850
+#define AR_PHY_AGC_CONTROL       0x9860
+#define AR_PHY_CCA               0x9864
+#define AR_PHY_EXT_CCA0          0x99B8
+#define AR_AN_SYNTH9             0x7868
+#define AR9280_PHY_SYNTH_CONTROL 0x9874
+#define AR_PHY_CCK_DETECT        0xA208
+#define AR_PHY_CCK_TX_CTRL       0xA204
+#define AR_PHY_GAIN_2GHZ         0xA20C
+#define AR_PHY_MODE              0xA200
+#define AR_PHY_ANALOG_SWAP       0xA268
+#define AR_PHY_TIMING_CTRL4_0    0x9920
+#define AR_PHY_RX_CHAINMASK      0x99A4
+#define AR_PHY_CAL_CHAINMASK     0xA39C
+#define AR_PHY_TIMING11          0x99A0
+#define AR_PHY_SFCORR_EXT        0x99C0
+#define AR_PHY_HALFGI            0x99D0
+#define AR_PHY_RX_DELAY          0x9914
+#define AR_PHY_SWITCH_COM        0x9964
+#define AR_PHY_SWITCH_CHAIN_0    0x9960
+#define AR_PHY_XPA_CFG           0xA3D8
+#define AR_AN_TOP2               0x7894
+
+#define AR_PHY_ACTIVE_EN         0x00000001u
+#define AR_PHY_FC_HT_EN          0x00000040u
+#define AR_PHY_FC_SHORT_GI_40    0x00000080u
+#define AR_PHY_FC_WALSH          0x00000100u
+#define AR_PHY_FC_SINGLE_HT_LTF1 0x00000200u
+#define AR_PHY_MODE_DYNAMIC      0x00000004u
+#define AR_PHY_MODE_OFDM         0x00000000u
+#define AR9280_BMODE             0x20000000u
+#define AR9280_FRACMODE          0x10000000u
+#define AR9280_AMODE_REFSEL_M    0x0C000000u
+#define AR9280_AMODE_REFSEL_S    26
+#define AR_PHY_CCK_TX_CTRL_JAPAN 0x00000010u
+#define AR_PHY_ADC_CTL_OFF_PWDADC 0x00008000u
+#define AR_PHY_AGC_CONTROL_CAL   0x00000001u
+#define AR_PHY_AGC_CONTROL_FLTR_CAL 0x00010000u
+#define AR_GTXTO_TIMEOUT_LIMIT_S 16
+#define AR_CST_TIMEOUT_LIMIT_S   16
+#define AR_PHY_TIMING3_DSC_MAN_S 17
+#define AR_PHY_TIMING3_DSC_EXP_S 13
+#define AR_PHY_HALFGI_DSC_EXP_S  0
+#define AR_PHY_HALFGI_DSC_MAN_S  4
+#define AR_PHY_RX_DELAY_DELAY_M  0x00003FFFu
+
+#define AR_DEFAULT_NOISE_FLOOR   (-100)
+
+/* ------------------------------------------------------------------------- */
+/* RX descriptor ring (AR5008/AR9002 family, 64 bytes per descriptor)        */
+/* ------------------------------------------------------------------------- */
+#define AR9280_RX_DESC_COUNT     64U
+#define AR9280_RX_BUF_SIZE       3872U
+#define AR9280_RX_RING_BYTES     (AR9280_RX_DESC_COUNT * 64U)
+
+typedef struct {
+    uint32_t ds_link;
+    uint32_t ds_data;
+    uint32_t ds_ctl0;
+    uint32_t ds_ctl1;
+    uint32_t ds_status0;
+    uint32_t ds_status1;
+    uint32_t ds_status2;
+    uint32_t ds_status3;
+    uint32_t ds_status4;
+    uint32_t ds_status5;
+    uint32_t ds_status6;
+    uint32_t ds_status7;
+    uint32_t ds_status8;
+    uint32_t pad[3];
+} __attribute__((packed, aligned(4))) ar9280_rx_desc_t;
+
+#define AR_RXC1_BUF_LEN_M        0x00000FFFu
+#define AR_RXC1_BUF_LEN_S        0
+#define AR_RXS1_DATA_LEN_M       0x00000FFFu
+#define AR_RXS1_DATA_LEN_S       0
+#define AR_RXS1_MORE             0x00001000u
+#define AR_RXS3_ANTENNA_M        0xFFFFFF00u
+#define AR_RXS3_ANTENNA_S        8
+#define AR_RXS4_RSSI_COMBINED_M  0xFF000000u
+#define AR_RXS4_RSSI_COMBINED_S  24
+#define AR_RXS8_DONE             0x00000001u
+#define AR_RXS8_FRAME_OK         0x00000002u
+#define AR_RXS8_CRC_ERR          0x00000004u
+#define AR_RXS8_DECRYPT_CRC_ERR  0x00000008u
+#define AR_RXS8_PHY_ERR          0x00000010u
+#define AR_RXS8_MICHAEL_ERR      0x00000020u
+#define AR_RXS8_DECRYPT_BUSY_ERR 0x40000000u
+#define AR_RXS8_KEY_MISS         0x80000000u
 
 typedef struct {
     uint16_t channel;
@@ -93,9 +271,7 @@ static const ar9280_channel_t g_channels_2g[] = {
     { 13, 2472, PDV_WIFI_BAND_2G, 0x50 },
 };
 
-/* 5 GHz: UNII-1 (36..48), UNII-2A (52..64), UNII-2C (100..140), UNII-3
- * (149..165).  This is the full AR9280 5 GHz channel plan used by the
- * world/ETSI regulatory domains. */
+/* 5 GHz: UNII-1/2A/2C/3, 5180..5825 MHz. */
 static const ar9280_channel_t g_channels_5g[] = {
     { 36, 5180, PDV_WIFI_BAND_5G, 0x40 }, { 40, 5200, PDV_WIFI_BAND_5G, 0x40 },
     { 44, 5220, PDV_WIFI_BAND_5G, 0x40 }, { 48, 5240, PDV_WIFI_BAND_5G, 0x40 },
@@ -114,15 +290,34 @@ static const ar9280_channel_t g_channels_5g[] = {
 static volatile uint8_t* g_mmio;
 static pdv_wifi_dev_t g_wdev;
 static uint32_t g_srev;
-static uint8_t g_band;              /* currently active band */
-static const ar9280_channel_t* g_chan; /* currently programmed channel */
+static uint8_t g_band;
+static const ar9280_channel_t* g_chan;
 static int g_hw_ready;
+
+static pdv_dma_buffer_t g_rx_desc_dma;
+static pdv_dma_buffer_t g_rx_buf_dma;
+static int g_rx_dma_ready;
+static uint32_t g_rx_head;
+static uint32_t g_rx_tail;
+static uint32_t g_rx_frames;
+static uint32_t g_rx_errors;
+static int g_rx_logged;
 
 static inline uint32_t ath_r32(uint32_t reg) {
     return pdv_mmio_read32(g_mmio + reg);
 }
 static inline void ath_w32(uint32_t reg, uint32_t value) {
     pdv_mmio_write32(g_mmio + reg, value);
+}
+static inline void ath_setbits(uint32_t reg, uint32_t bits) {
+    ath_w32(reg, ath_r32(reg) | bits);
+}
+static inline void ath_clrbits(uint32_t reg, uint32_t bits) {
+    ath_w32(reg, ath_r32(reg) & ~bits);
+}
+static void ath_sync(void) {
+    (void)ath_r32(AR_SREV);
+    __asm__ __volatile__("" ::: "memory");
 }
 
 static void ar9280_delay_us(unsigned int us) {
@@ -153,25 +348,6 @@ static int ar9280_mac_valid(const uint8_t mac[6]) {
     return !(zero || ff || (mac[0] & 1));
 }
 
-/* Hardware reset: assert RTC warm reset, release it and wait for the MAC to
- * leave reset.  Mirrors the AR9280 PCIe bring-up sequence published by
- * Atheros (ath9k "ar9002" MAC/BB/RF reset). */
-static int ar9280_reset(void) {
-    ath_w32(AR_RTC_FORCE_WAKE,
-            AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
-    ath_w32(AR_RTC_RC, 1u | 2u);          /* warm reset + MAC cold reset */
-    ar9280_delay_us(100);
-    ath_w32(AR_RTC_RC, 0);
-    ath_w32(AR_RTC_RESET, 0);
-    ar9280_delay_us(100);
-    ath_w32(AR_RTC_RESET, AR_RTC_RESET_EN);
-    for (unsigned int i = 0; i < 1000u; i++) {
-        if ((ath_r32(AR_RTC_STATUS) & 0xFu) == 0u) return 0;
-        ar9280_delay_us(10);
-    }
-    return -1;
-}
-
 static void ar9280_read_mac(uint8_t mac[6]) {
     uint32_t id0 = ath_r32(AR_STA_ID0);
     uint32_t id1 = ath_r32(AR_STA_ID1);
@@ -183,26 +359,483 @@ static void ar9280_read_mac(uint8_t mac[6]) {
     mac[5] = (uint8_t)((id1 >> 8) & 0xFFu);
     if (ar9280_mac_valid(mac)) return;
 
-    /* STA_ID registers are not EEPROM-loaded on every board revision.  Use a
-     * locally administered address derived from the chip state instead. */
-    uint64_t t = g_kapi->monotonic_ns();
+    /* STA_ID registers are zero after a cold reset.  Derive a stable local
+     * address from the chip SREV; wifi_add_device() only needs a valid
+     * unicast MAC and the driver programs the same value back to STA_ID. */
     mac[0] = 0x02; /* locally administered, unicast */
     mac[1] = 0x92;
-    mac[2] = 0x80; /* AR9280 family */
+    mac[2] = 0x80;
     mac[3] = (uint8_t)((g_srev >> 8) & 0xFFu);
-    mac[4] = (uint8_t)(t & 0xFFu);
-    mac[5] = (uint8_t)((t >> 8) & 0xFFu);
+    mac[4] = (uint8_t)(0x52u ^ (g_srev & 0xFFu));
+    mac[5] = 0xC4;
+}
+
+static void ar9280_write_mac(const uint8_t mac[6]) {
+    uint32_t id0 = (uint32_t)mac[0] | ((uint32_t)mac[1] << 8) |
+                   ((uint32_t)mac[2] << 16) | ((uint32_t)mac[3] << 24);
+    uint32_t id1 = (uint32_t)mac[4] | ((uint32_t)mac[5] << 8);
+    ath_w32(AR_STA_ID0, id0);
+    ath_w32(AR_STA_ID1, id1 | AR_STA_ID1_KSRCH_MODE |
+                         AR_STA_ID1_RTS_USE_DEF |
+                         AR_STA_ID1_CRPT_MIC_ENABLE);
+}
+
+/* ------------------------------------------------------------------------- */
+/* MAC / PHY bring-up                                                        */
+/* ------------------------------------------------------------------------- */
+static int ar9280_reset_power_on(void) {
+    ath_w32(AR_RTC_FORCE_WAKE,
+            AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
+    ath_w32(AR_RC, AR_RC_AHB);
+    ath_w32(AR_RTC_RESET, 0);
+    ath_sync();
+    ar9280_delay_us(2);
+    ath_w32(AR_RC, 0);
+    ath_w32(AR_RTC_RESET, AR_RTC_RESET_EN);
+
+    for (unsigned int i = 0; i < 1000u; i++) {
+        if ((ath_r32(AR_RTC_STATUS) & AR_RTC_STATUS_M) == AR_RTC_STATUS_ON)
+            break;
+        ar9280_delay_us(10);
+        if (i == 999u) return -1;
+    }
+    return 0;
+}
+
+static int ar9280_reset(void) {
+    ath_w32(AR_RTC_FORCE_WAKE,
+            AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
+    ath_w32(AR_RC, AR_RC_AHB);
+    ath_w32(AR_RTC_RC, AR_RTC_RC_MAC_WARM);
+    ath_sync();
+    ar9280_delay_us(50);
+    ath_w32(AR_RTC_RC, 0);
+    for (unsigned int i = 0; i < 1000u; i++) {
+        if (!(ath_r32(AR_RTC_RC) &
+              (AR_RTC_RC_MAC_WARM | AR_RTC_RC_MAC_COLD)))
+            break;
+        ar9280_delay_us(10);
+        if (i == 999u) return -1;
+    }
+    ath_w32(AR_RC, 0);
+    ath_sync();
+    return 0;
+}
+
+static int ar9280_set_power_awake(void) {
+    if ((ath_r32(AR_RTC_STATUS) & AR_RTC_STATUS_M) == AR_RTC_STATUS_SHUTDOWN) {
+        if (ar9280_reset_power_on() != 0) return -1;
+    }
+    ath_setbits(AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN);
+    ath_sync();
+    ar9280_delay_us(50);
+    for (unsigned int i = 0; i < 4000u; i++) {
+        if ((ath_r32(AR_RTC_STATUS) & AR_RTC_STATUS_M) == AR_RTC_STATUS_ON)
+            break;
+        ar9280_delay_us(50);
+        ath_setbits(AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN);
+        if (i == 3999u) return -1;
+    }
+    ath_clrbits(AR_STA_ID1, AR_STA_ID1_PWR_SAV);
+    ath_sync();
+    return 0;
+}
+
+static void ar9280_config_pcie(void) {
+    for (size_t i = 0; i < sizeof(g_ar9280_serdes_vals) / sizeof(g_ar9280_serdes_vals[0]); i++)
+        ath_w32(g_ar9280_serdes_regs[i], g_ar9280_serdes_vals[i]);
+    ath_sync();
+    ar9280_delay_us(1000);
+    ath_setbits(AR_PCIE_PM_CTRL, AR_PCIE_PM_CTRL_ENA);
+    ath_w32(AR_WA, AR9280_WA_DEFAULT);
+    ath_sync();
+}
+
+static void ar9280_init_pll(int is_2ghz) {
+    uint32_t pll;
+    if (is_2ghz) {
+        pll = (0x5u << 10) | 0x2Cu;
+    } else {
+        pll = 0x2850u; /* AR9280 2.0, non-fast PLL */
+    }
+    ath_w32(AR_RTC_PLL_CONTROL, pll);
+    ath_sync();
+    ar9280_delay_us(100);
+    ath_w32(AR_RTC_SLEEP_CLK, AR_RTC_FORCE_DERIVED_CLK);
+    ath_sync();
+}
+
+static void ar9280_set_rf_mode(int is_2ghz) {
+    uint32_t reg = is_2ghz ? AR_PHY_MODE_DYNAMIC : AR_PHY_MODE_OFDM;
+    ath_w32(AR_PHY_MODE, reg);
+    ath_sync();
+}
+
+static void ar9280_get_delta_slope(uint32_t coeff, uint32_t* exponent,
+                                   uint32_t* mantissa) {
+    uint32_t exp = 31;
+    while (exp > 0 && !(coeff & (1u << exp))) exp--;
+    exp = 14u - (exp - 24u);
+    uint32_t man = coeff + (1u << (24u - exp - 1u));
+    *mantissa = man >> (24u - exp);
+    *exponent = exp - 16u;
+}
+
+static void ar9280_set_delta_slope(uint16_t freq) {
+    uint32_t coeff = (100u << 24) / freq;
+    uint32_t exp, man, reg;
+    ar9280_get_delta_slope(coeff, &exp, &man);
+    reg = ath_r32(AR_PHY_TIMING3);
+    reg &= ~((0xFFFE0000u) | (0x0001E000u));
+    reg |= (man << AR_PHY_TIMING3_DSC_MAN_S) |
+           (exp << AR_PHY_TIMING3_DSC_EXP_S);
+    ath_w32(AR_PHY_TIMING3, reg);
+
+    coeff = (9u * coeff) / 10u;
+    ar9280_get_delta_slope(coeff, &exp, &man);
+    reg = ath_r32(AR_PHY_HALFGI);
+    reg &= ~((0x0007FFF0u) | 0x0000000Fu);
+    reg |= (man << AR_PHY_HALFGI_DSC_MAN_S) |
+           (exp << AR_PHY_HALFGI_DSC_EXP_S);
+    ath_w32(AR_PHY_HALFGI, reg);
+    ath_sync();
+}
+
+static void ar9280_set_phy(const ar9280_channel_t* ch) {
+    ath_w32(AR_PHY_TURBO, AR_PHY_FC_HT_EN | AR_PHY_FC_SHORT_GI_40 |
+                          AR_PHY_FC_WALSH | AR_PHY_FC_SINGLE_HT_LTF1);
+    ath_w32(AR_2040_MODE, 0);
+    ath_w32(AR_GTXTO, 25u << AR_GTXTO_TIMEOUT_LIMIT_S);
+    ath_w32(AR_CST, 15u << AR_CST_TIMEOUT_LIMIT_S);
+    ar9280_set_delta_slope(ch->freq_mhz);
+    ath_sync();
+}
+
+/* Program the AR9280 synthesizer for a 20 MHz channel. */
+static void ar9280_set_synth(const ar9280_channel_t* ch) {
+    uint32_t phy = ath_r32(AR9280_PHY_SYNTH_CONTROL) & ~0x3FFFFFFFu;
+    uint32_t freq = ch->freq_mhz;
+
+    if (ch->band == PDV_WIFI_BAND_2G) {
+        phy |= (freq << 16) / 15u;
+        phy |= AR9280_BMODE | AR9280_FRACMODE;
+        if (freq == 2484)
+            ath_setbits(AR_PHY_CCK_TX_CTRL, AR_PHY_CCK_TX_CTRL_JAPAN);
+        else
+            ath_clrbits(AR_PHY_CCK_TX_CTRL, AR_PHY_CCK_TX_CTRL_JAPAN);
+    } else {
+        uint32_t ndiv = 0;
+        if ((freq % 20u) == 0u) {
+            ndiv = (freq * 3u) / 60u;
+            phy |= 3u << AR9280_AMODE_REFSEL_S;
+        } else if ((freq % 10u) == 0u) {
+            ndiv = (freq * 6u) / 60u;
+            phy |= 2u << AR9280_AMODE_REFSEL_S;
+        }
+        if (ndiv != 0u) {
+            phy |= (ndiv & 0x1FFu) << 17;
+            phy |= (ndiv & ~0x1FFu) * 2u;
+        } else {
+            phy |= (freq << 15) / 15u;
+            phy |= AR9280_FRACMODE;
+            uint32_t reg = ath_r32(AR_AN_SYNTH9) & ~0xF8000000u;
+            reg |= 1u << 27;
+            ath_w32(AR_AN_SYNTH9, reg);
+        }
+    }
+    ath_sync();
+    ath_w32(AR9280_PHY_SYNTH_CONTROL, phy);
+    ath_sync();
+}
+
+static void ar9280_write_gain_tables(int is_2ghz) {
+    const uint32_t* rxvals = is_2ghz ? g_ar9280_2_0_rx_gain_vals_2g
+                                     : g_ar9280_2_0_rx_gain_vals_5g;
+    const uint32_t* txvals = is_2ghz ? g_ar9280_2_0_tx_gain_vals_2g
+                                     : g_ar9280_2_0_tx_gain_vals_5g;
+    for (size_t i = 0; i < sizeof(g_ar9280_2_0_rx_gain_regs) /
+                               sizeof(g_ar9280_2_0_rx_gain_regs[0]); i++)
+        ath_w32(g_ar9280_2_0_rx_gain_regs[i], rxvals[i]);
+    for (size_t i = 0; i < sizeof(g_ar9280_2_0_tx_gain_regs) /
+                               sizeof(g_ar9280_2_0_tx_gain_regs[0]); i++)
+        ath_w32(g_ar9280_2_0_tx_gain_regs[i], txvals[i]);
+}
+
+static void ar9280_write_initvals(int is_2ghz) {
+    const uint32_t* modal = is_2ghz ? g_ar9280_2_0_vals_2g20
+                                    : g_ar9280_2_0_vals_5g20;
+
+    ath_w32(AR_PHY(0), 0x00000007u);
+    ath_w32(AR_PHY_ADC_SERIAL_CTL, 1u); /* external radio */
+    ath_w32(AR_PHY_ADC_SERIAL_CTL, 0u); /* internal addac */
+
+    for (size_t i = 0; i < sizeof(g_ar9280_2_0_regs) /
+                               sizeof(g_ar9280_2_0_regs[0]); i++) {
+        uint32_t reg = g_ar9280_2_0_regs[i];
+        ath_w32(reg, modal[i]);
+        if (reg >= 0x7800u && reg <= 0x78B4u) {
+            ath_sync();
+            ar9280_delay_us(100);
+        }
+        if ((i & 0x1Fu) == 0u) ar9280_delay_us(1);
+    }
+    ath_sync();
+
+    ar9280_write_gain_tables(is_2ghz);
+    ath_sync();
+
+    for (size_t i = 0; i < sizeof(g_ar9280_2_0_cm_regs) /
+                               sizeof(g_ar9280_2_0_cm_regs[0]); i++) {
+        uint32_t reg = g_ar9280_2_0_cm_regs[i];
+        ath_w32(reg, g_ar9280_2_0_cm_vals[i]);
+        if (reg >= 0x7800u && reg <= 0x78B4u) {
+            ath_sync();
+            ar9280_delay_us(100);
+        }
+        if ((i & 0x1Fu) == 0u) ar9280_delay_us(1);
+    }
+    ath_sync();
+
+    /* RX is explicitly stopped until the DMA ring is ready. */
+    ath_setbits(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+    if (ath_r32(AR_SREV) != 0xFFFFFFFFu) {
+        uint32_t reg = ath_r32(AR_PCU_MISC_MODE2);
+        reg &= ~AR_PCU_MISC_MODE2_HWWAR1;
+        ath_w32(AR_PCU_MISC_MODE2, reg);
+    }
+
+    ar9280_set_phy(is_2ghz ? &g_channels_2g[0] : &g_channels_5g[0]);
+    ath_w32(AR_PHY_RX_CHAINMASK, 0x3u);
+    ath_w32(AR_PHY_CAL_CHAINMASK, 0x3u);
+    ath_w32(AR_SELFGEN_MASK, 0x3u);
+    ath_sync();
+}
+
+/* AGC offset calibration (ar5416_init_calib).  Returns 0 on completion;
+ * a timeout is non-fatal for RX bring-up but reported to the caller. */
+static int ar9280_init_calib(void) {
+    ath_clrbits(AR_PHY_ADC_CTL, AR_PHY_ADC_CTL_OFF_PWDADC);
+    ath_setbits(AR_PHY_AGC_CONTROL, AR_PHY_AGC_CONTROL_FLTR_CAL);
+    ath_setbits(AR_PHY_AGC_CONTROL, AR_PHY_AGC_CONTROL_CAL);
+    int done = 0;
+    for (unsigned int i = 0; i < 4000u; i++) {
+        if (!(ath_r32(AR_PHY_AGC_CONTROL) & AR_PHY_AGC_CONTROL_CAL)) {
+            done = 1;
+            break;
+        }
+        ar9280_delay_us(10);
+    }
+    ath_setbits(AR_PHY_ADC_CTL, AR_PHY_ADC_CTL_OFF_PWDADC);
+    ath_clrbits(AR_PHY_AGC_CONTROL, AR_PHY_AGC_CONTROL_FLTR_CAL);
+    ath_sync();
+    return done ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* RX DMA ring                                                               */
+/* ------------------------------------------------------------------------- */
+static ar9280_rx_desc_t* ar9280_rx_desc(uint32_t idx) {
+    return &((ar9280_rx_desc_t*)g_rx_desc_dma.virt)[idx];
+}
+
+static uint32_t ar9280_rx_desc_addr(uint32_t idx) {
+    return (uint32_t)(g_rx_desc_dma.dma_addr +
+                      (uint64_t)idx * sizeof(ar9280_rx_desc_t));
+}
+
+static uint8_t* ar9280_rx_buf(uint32_t idx) {
+    return (uint8_t*)g_rx_buf_dma.virt + (size_t)idx * AR9280_RX_BUF_SIZE;
+}
+
+static int ar9280_rx_alloc(void) {
+    if (g_rx_dma_ready) return 0;
+    memset(&g_rx_desc_dma, 0, sizeof(g_rx_desc_dma));
+    memset(&g_rx_buf_dma, 0, sizeof(g_rx_buf_dma));
+    if (g_kapi->dma_alloc(AR9280_RX_RING_BYTES, PDV_DMA_BIT_MASK(32),
+                          PDV_PAGE_SIZE, &g_rx_desc_dma) != 0 ||
+        g_kapi->dma_alloc((size_t)AR9280_RX_DESC_COUNT * AR9280_RX_BUF_SIZE,
+                          PDV_DMA_BIT_MASK(32), PDV_PAGE_SIZE,
+                          &g_rx_buf_dma) != 0) {
+        if (g_rx_desc_dma.virt) g_kapi->dma_free(&g_rx_desc_dma);
+        if (g_rx_buf_dma.virt) g_kapi->dma_free(&g_rx_buf_dma);
+        memset(&g_rx_desc_dma, 0, sizeof(g_rx_desc_dma));
+        memset(&g_rx_buf_dma, 0, sizeof(g_rx_buf_dma));
+        return -1;
+    }
+    g_rx_dma_ready = 1;
+    return 0;
+}
+
+static void ar9280_rx_reset_ring(void) {
+    if (!g_rx_dma_ready) return;
+    memset(g_rx_desc_dma.virt, 0, AR9280_RX_RING_BYTES);
+    for (uint32_t i = 0; i < AR9280_RX_DESC_COUNT; i++) {
+        ar9280_rx_desc_t* ds = ar9280_rx_desc(i);
+        ds->ds_data = (uint32_t)(g_rx_buf_dma.dma_addr +
+                                 (uint64_t)i * AR9280_RX_BUF_SIZE);
+        ds->ds_ctl1 = AR9280_RX_BUF_SIZE & AR_RXC1_BUF_LEN_M;
+        ds->ds_link = (i + 1u < AR9280_RX_DESC_COUNT)
+                          ? ar9280_rx_desc_addr(i + 1u) : 0u;
+    }
+    g_rx_head = 0;
+    g_rx_tail = AR9280_RX_DESC_COUNT - 1u;
+    g_kapi->dma_sync_for_device(&g_rx_desc_dma);
+}
+
+static void ar9280_start_rx(void) {
+    if (!g_rx_dma_ready) return;
+    ar9280_rx_reset_ring();
+
+    ath_w32(AR_BSSMSKL, 0xFFFFFFFFu);
+    ath_w32(AR_BSSMSKU, 0x0000FFFFu);
+    ath_w32(AR_MCAST_FIL0, 0xFFFFFFFFu);
+    ath_w32(AR_MCAST_FIL1, 0xFFFFFFFFu);
+    ath_w32(AR_FILT_OFDM, 0);
+    ath_w32(AR_FILT_CCK, 0);
+    ath_w32(AR_MIBC, 0);
+    ath_w32(AR_PHY_ERR, 0);
+    ath_w32(AR_PHY_ERR_MASK_1, 0x00020000u);
+    ath_w32(AR_PHY_ERR_MASK_2, 0x02000000u);
+    ath_w32(AR_PHY_ERR_1, 0);
+    ath_w32(AR_PHY_ERR_2, 0);
+    ath_clrbits(AR_RXCFG, AR_RXCFG_ZLFDMA);
+    ath_setbits(AR_DIAG_SW, AR_DIAG_ENCRYPT_DIS | AR_DIAG_DECRYPT_DIS);
+    ath_clrbits(AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT);
+
+    ath_w32(AR_RX_FILTER, AR_RX_FILTER_UCAST | AR_RX_FILTER_MCAST |
+                          AR_RX_FILTER_BCAST | AR_RX_FILTER_BEACON |
+                          AR_RX_FILTER_PROM);
+    ath_w32(AR_RXDP, ar9280_rx_desc_addr(0));
+    ath_sync();
+    ath_w32(AR_CR, AR_CR_RXE);
+    ath_sync();
+}
+
+static void ar9280_rx_drop(ar9280_rx_desc_t* ds, uint32_t idx) {
+    ds->ds_status0 = 0; ds->ds_status1 = 0; ds->ds_status2 = 0;
+    ds->ds_status3 = 0; ds->ds_status4 = 0; ds->ds_status5 = 0;
+    ds->ds_status6 = 0; ds->ds_status7 = 0; ds->ds_status8 = 0;
+    ds->ds_link = 0;
+    ar9280_rx_desc(g_rx_tail)->ds_link = ar9280_rx_desc_addr(idx);
+    g_rx_tail = idx;
+    g_rx_head = (g_rx_head + 1u) % AR9280_RX_DESC_COUNT;
+}
+
+static void ar9280_rx_process(void) {
+    if (!g_hw_ready || !g_rx_dma_ready) return;
+    g_kapi->dma_sync_for_cpu(&g_rx_desc_dma);
+
+    int processed = 0;
+    for (unsigned int budget = 0; budget < AR9280_RX_DESC_COUNT; budget++) {
+        ar9280_rx_desc_t* ds = ar9280_rx_desc(g_rx_head);
+        if (!(ds->ds_status8 & AR_RXS8_DONE)) break;
+        processed = 1;
+
+        uint32_t idx = g_rx_head;
+        uint32_t bad = 0;
+        uint32_t status8 = ds->ds_status8;
+        uint32_t len = (ds->ds_status1 & AR_RXS1_DATA_LEN_M) >> AR_RXS1_DATA_LEN_S;
+        if (!(status8 & AR_RXS8_FRAME_OK)) bad = 1;
+        if (status8 & (AR_RXS8_CRC_ERR | AR_RXS8_PHY_ERR |
+                       AR_RXS8_DECRYPT_CRC_ERR | AR_RXS8_MICHAEL_ERR |
+                       AR_RXS8_DECRYPT_BUSY_ERR | AR_RXS8_KEY_MISS)) bad = 1;
+        if (ds->ds_status1 & AR_RXS1_MORE) bad = 1;
+        if (len < 14u || len > AR9280_RX_BUF_SIZE) bad = 1;
+
+        if (!bad) {
+            g_kapi->dma_sync_for_cpu(&g_rx_buf_dma);
+            const uint8_t* frame = ar9280_rx_buf(idx);
+            /* Strip the trailing 4-byte FCS before handing the frame to the
+             * kernel 802.11 stack. */
+            size_t frame_len = len - 4u;
+            int8_t rssi = (int8_t)((int)((ds->ds_status4 &
+                                          AR_RXS4_RSSI_COMBINED_M) >>
+                                         AR_RXS4_RSSI_COMBINED_S) +
+                                   AR_DEFAULT_NOISE_FLOOR);
+            if (frame_len >= 10u) {
+                g_kapi->wifi_receive(&g_wdev, frame, frame_len, rssi);
+                g_rx_frames++;
+                if (!g_rx_logged) {
+                    g_rx_logged = 1;
+                    klog("ar9280: first RX frame len=%u rssi=%d ch=%u",
+                         (unsigned)frame_len, (int)rssi, (unsigned)g_wdev.channel);
+                }
+            }
+        } else {
+            g_rx_errors++;
+        }
+
+        ar9280_rx_drop(ds, idx);
+    }
+
+    if (processed) {
+        g_kapi->dma_sync_for_device(&g_rx_desc_dma);
+        ath_sync();
+        ath_w32(AR_CR, AR_CR_RXE);
+        ath_sync();
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Channel / full hardware reconfiguration                                   */
+/* ------------------------------------------------------------------------- */
+static int ar9280_hw_reset_channel(const ar9280_channel_t* ch) {
+    int is_2ghz = (ch->band == PDV_WIFI_BAND_2G);
+
+    if (ar9280_set_power_awake() != 0) return -1;
+    uint32_t def_ant = ath_r32(AR_DEF_ANTENNA);
+    if (def_ant == 0) def_ant = 1;
+
+    ath_w32(AR_PHY_ACTIVE, 0);
+    ath_sync();
+    if (ar9280_reset() != 0) return -1;
+    if (ar9280_set_power_awake() != 0) return -1;
+
+    ar9280_init_pll(is_2ghz);
+    ar9280_set_rf_mode(is_2ghz);
+    ar9280_write_initvals(is_2ghz);
+
+    ar9280_write_mac(g_wdev.mac);
+    ath_w32(AR_BSS_ID0, 0);
+    ath_w32(AR_BSS_ID1, 0);
+    ath_w32(AR_BSSMSKL, 0xFFFFFFFFu);
+    ath_w32(AR_BSSMSKU, 0x0000FFFFu);
+    ath_w32(AR_ISR, 0xFFFFFFFFu);
+    ath_w32(AR_RSSI_THR, 7u << 8);
+    ath_w32(AR_DEF_ANTENNA, def_ant);
+
+    ar9280_set_synth(ch);
+    ath_w32(AR_PHY_ACTIVE, AR_PHY_ACTIVE_EN);
+    ath_sync();
+    ar9280_delay_us(200);
+    (void)ar9280_init_calib();
+    ar9280_set_phy(ch);
+    ar9280_set_synth(ch);
+
+    /* The hardware is polled; keep the interrupt line quiet. */
+    ath_w32(AR_IER, 0);
+    ath_w32(AR_IMR, 0);
+    ath_w32(AR_ISR, 0xFFFFFFFFu);
+    ath_sync();
+
+    g_chan = ch;
+    g_band = ch->band;
+    g_wdev.channel = ch->channel;
+    if (g_wdev.priv == &g_wdev) g_wdev.priv = &g_wdev;
+
+    ar9280_start_rx();
+    return 0;
 }
 
 static int ar9280_set_channel(pdv_wifi_dev_t* dev, uint16_t channel) {
+    if (!g_hw_ready) return -1;
     const ar9280_channel_t* ch = ar9280_find_channel(channel);
     if (!ch) return -1;
-    g_chan = ch;
-    g_band = ch->band;
-    g_wdev.channel = channel;
-    /* On the AR9280 the synthesizer frequency/channel register is loaded as
-     * part of the RF channel-mode sequence; the regulatory band is tracked
-     * here and is visible to userspace through the wifi core. */
+    if (g_chan == ch && g_wdev.channel == channel) {
+        if (dev == &g_wdev) dev->channel = channel;
+        return 0;
+    }
+    if (ar9280_hw_reset_channel(ch) != 0) return -1;
     if (dev == &g_wdev) dev->channel = channel;
     return 0;
 }
@@ -210,8 +843,8 @@ static int ar9280_set_channel(pdv_wifi_dev_t* dev, uint16_t channel) {
 static int ar9280_tx(pdv_wifi_dev_t* dev, const void* frame, size_t len,
                      uint8_t rate) {
     (void)dev; (void)frame; (void)len; (void)rate;
-    /* TX descriptor ring setup requires the per-board EEPROM initvals; until
-     * that calibration data is loaded the data path stays closed. */
+    /* TX queues and EEPROM-derived per-rate power tables are not brought up
+     * yet.  Passive scanning only needs the receiver. */
     return -1;
 }
 
@@ -220,6 +853,7 @@ static void ar9280_poll(pdv_wifi_dev_t* dev) {
     if (!g_hw_ready || !g_mmio) return;
     uint32_t isr = ath_r32(AR_ISR);
     if (isr != 0u) ath_w32(AR_ISR, isr);
+    ar9280_rx_process();
 }
 
 static int ar9280_init(void) {
@@ -234,7 +868,7 @@ static int ar9280_init(void) {
         return -1;
     }
     g_kapi->pci_enable_memory(dev);
-    g_mmio = (volatile uint8_t*)g_kapi->mmio_map_uc(bar0, AR9280_MMIO_SIZE);
+    g_mmio = (volatile uint8_t*)g_kapi->mmio_map_uc(bar0, 0x10000u);
     if (!g_mmio) {
         klog("ar9280: MMIO map failed");
         return -1;
@@ -246,21 +880,40 @@ static int ar9280_init(void) {
         klog("ar9280: PCIe read failed");
         return -1;
     }
+    uint32_t mac_ver = (g_srev & 0xFFu) == 0xFFu
+                           ? ((g_srev & 0xFFFC0000u) >> 12)
+                           : ((g_srev >> 4) & 0x3Fu);
     klog("ar9280: SREV=0x%08x (2.4GHz + 5GHz dual-band)", g_srev);
-
-    /* Mask all interrupts: the wifi core polls the device. */
-    ath_w32(AR_IER, 0);
-    ath_w32(AR_IMR, 0);
-    ath_w32(AR_ISR, 0xFFFFFFFFu);
-    (void)ar9280_reset();
-    ath_w32(AR_IER, 0);
-    ath_w32(AR_IMR, 0);
-    ath_w32(AR_ISR, 0xFFFFFFFFu);
+    if (mac_ver != 0x80u) {
+        klog("ar9280: unsupported MAC version 0x%x (expected AR9280 0x80)", mac_ver);
+        return -1;
+    }
 
     memset(&g_wdev, 0, sizeof(g_wdev));
+    if (ar9280_reset_power_on() != 0) {
+        klog("ar9280: RTC power-on reset failed");
+        return -1;
+    }
+    if (ar9280_set_power_awake() != 0) {
+        klog("ar9280: RTC did not wake up");
+        return -1;
+    }
+    ar9280_config_pcie();
+
+    /* Derive a valid MAC, then program it during each per-channel reset. */
     ar9280_read_mac(g_wdev.mac);
+    if (!ar9280_mac_valid(g_wdev.mac)) {
+        klog("ar9280: no valid MAC address");
+        return -1;
+    }
+
+    if (ar9280_rx_alloc() != 0) {
+        klog("ar9280: RX DMA allocation failed");
+        return -1;
+    }
+
     g_wdev.mode = PDV_WIFI_MODE_SOFTMAC;
-    g_wdev.channel = 36;               /* start in the 5 GHz UNII-1 band */
+    g_wdev.channel = 1;
     g_wdev.priv = &g_wdev;
     g_wdev.tx = ar9280_tx;
     g_wdev.set_channel = ar9280_set_channel;
@@ -272,23 +925,27 @@ static int ar9280_init(void) {
     g_wdev.caps.ciphers = PDV_WIFI_CIPHER_CCMP128;
     g_wdev.caps.suites = PDV_WIFI_SUITE_OPEN | PDV_WIFI_SUITE_WPA2_PSK |
                          PDV_WIFI_SUITE_WPA2_SHA256;
-    g_wdev.caps.max_tx_chains = 2;     /* AR9280: 2T2R */
+    g_wdev.caps.max_tx_chains = 2;
     g_wdev.caps.max_rx_chains = 2;
     g_wdev.caps.supports_pmf = 1;
     g_wdev.caps.supports_amsdu = 1;
     memcpy(g_wdev.driver, "ar9280", 7);
-    g_chan = ar9280_find_channel(g_wdev.channel);
-    g_band = PDV_WIFI_BAND_5G;
 
+    const ar9280_channel_t* ch = ar9280_find_channel(1);
+    if (!ch || ar9280_hw_reset_channel(ch) != 0) {
+        klog("ar9280: hardware initialization failed");
+        return -1;
+    }
     g_hw_ready = 1;
     if (g_kapi->wifi_register_device(&g_wdev) != 0) {
         g_hw_ready = 0;
         klog("ar9280: wifi_register_device failed");
         return -1;
     }
-    klog("ar9280 up: %02x:%02x:%02x:%02x:%02x:%02x bands=2.4G+5G (ch 1-13, 36-165) 2T2R 40MHz",
+    klog("ar9280 up: %02x:%02x:%02x:%02x:%02x:%02x bands=2.4G+5G (ch 1-13, 36-165) 2T2R 40MHz RX=%u",
          g_wdev.mac[0], g_wdev.mac[1], g_wdev.mac[2],
-         g_wdev.mac[3], g_wdev.mac[4], g_wdev.mac[5]);
+         g_wdev.mac[3], g_wdev.mac[4], g_wdev.mac[5],
+         (unsigned)AR9280_RX_DESC_COUNT);
     return 0;
 }
 

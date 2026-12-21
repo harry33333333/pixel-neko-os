@@ -12,7 +12,6 @@ extern syscall_reschedule
 extern syscall_bad_return
 extern scheduler_finish_switch
 extern lapic_send_nmi_self
-extern per_cpu_nmi_test_pending
 
 section .text
 
@@ -25,6 +24,7 @@ section .text
 ;   [gs:40] = nmi_swapgs
 ;   [gs:48] = syscall_count
 ;   [gs:56] = nmi_count
+;   [gs:168] = nmi_test_pending
 
 ; On entry from Ring 3:
 ;   RDI, RSI, RDX, R10, R8, R9 carry syscall arguments.
@@ -119,14 +119,33 @@ syscall_entry:
     swapgs
 
     ; Exercise the narrow kernel-CPL/user-GS window before SYSRET.
-    cmp qword [rel per_cpu_nmi_test_pending], 0
+    cmp qword [gs:168], 0
     je .nmi_test_done
-    mov qword [rel per_cpu_nmi_test_pending], 0
+    mov qword [gs:168], 0
+    ; KERNEL_GS_BASE holds this CPU's per_cpu pointer while GS_BASE is user.
+    ; Remember nmi_count so the test can detect whether the hardware NMI was
+    ; actually delivered (rather than relying on a fixed pause loop).
+    mov ecx, 0xC0000102
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov rbx, [rax + 56]
     call lapic_send_nmi_self
-    mov ecx, 4096
+    mov ecx, 65536
 .nmi_test_delay:
     pause
     loop .nmi_test_delay
+    mov ecx, 0xC0000102
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov rcx, [rax + 56]
+    cmp rcx, rbx
+    jne .nmi_test_done
+    ; Some firmware/APIC combinations drop a self-NMI.  Vector 2 goes through
+    ; the same paranoid nmi_entry/IST2 path, so at least exercise the GS
+    ; transition without leaving the safety property untested.
+    int 2
 .nmi_test_done:
 
     pop r15

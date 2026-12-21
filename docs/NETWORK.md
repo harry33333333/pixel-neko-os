@@ -1,4 +1,4 @@
-# 网络（v26A452f）
+# 网络（v26A453a）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -19,8 +19,10 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   `TXCFG_AUTO_FIFO` / `RX_EARLY_OFF` 配置；RTL8168G/H/EP 的 PHY 自协商走 **GPHY_OCP (0xB8)**
   （OCP 地址 `0xA400 + reg×2`）；旧芯片继续走 `MAC0..5` 与 PHYAR；
 - `ar9280.pdv`：Qualcomm Atheros AR9280（`168C:002A`）PCIe **双频（2.4 GHz + 5 GHz）802.11n SoftMAC**。
-  当前完成 PCIe 枚举、复位、MAC 读取、信道计划与 `wifi_dev` 注册（控制面）；ath9k 级 RF/PHY 校准表与
-  完整 TX/RX 数据面尚未实现，**属于实验性 Wi-Fi 支持**。
+  v26A453a 起完成 PCIe/RTC/PLL 建立、MAC/BB/RF 初始化值、RX/TX 增益表、合成器与 AGC 校准，并建立
+  64 项 DMA RX 环；`poll()` 把收到的信标/探测响应交给内核 802.11 核心，因此被动扫描可以在真实
+  硬件上列出周围网络（不再恒为 0 个）。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
+  TX / 加密 / 数据面尚未实现，**仍属于实验性 Wi-Fi 支持**。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /

@@ -8,7 +8,11 @@
 #include "log.h"
 #include "string.h"
 
-#define WIFI_SCAN_DWELL_MS        120
+/* AR9280 currently performs passive scanning only (TX/probe requests are not
+ * implemented yet).  Dwell longer than the 102.4 ms beacon interval so each
+ * channel is guaranteed to hear a beacon even after the driver's channel
+ * switch/radio settle time. */
+#define WIFI_SCAN_DWELL_MS        180
 #define WIFI_SCAN_TUNE_MS         35
 #define WIFI_SCAN_PROBE2_OFFSET   45
 #define WIFI_HW_SCAN_TIMEOUT_MS   4000
