@@ -652,6 +652,7 @@ int main(int argc, char** argv) {
     pxe_win_set_title(app.win_id, app.zh ? "控制面板" : "Control Panel");
 
     app_update_metrics(&app);
+    if (app.active_tab == CPANEL_TAB_WIFI) cpanel_wifi_on_show(&app.wifi);
     if (arg_pth) cpanel_theme_apply_arg(&app.theme, arg_pth);
     app_render(&app);
     app.running = 1;

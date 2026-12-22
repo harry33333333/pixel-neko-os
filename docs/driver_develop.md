@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453e`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453f`）
 
-在当前 `main` 主干（**`v26A453e`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453f`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453e`）
+## 一、 核心架构与规范（`v26A453f`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -600,6 +600,10 @@ RTL8168 寄存器窗口；`ar9280` 是双频 2T2R 802.11n SoftMAC 网卡。两�
 v26A453e 起 `ar9280` 已具备 16 槽 128B TX 描述符轮询队列、2.4/5 GHz 速率映射和 MAC IFS/ACK
 超时/USEC 时钟配置，软件 CCMP 可发送并解密 GTK 组播帧；`WIFI_STATUS` 的 `result` 状态位
 （`PXE_WIFI_STATE_*`，含 `ONLINE`）用于表示真实的关联 / IPv4 / ICMP 验证进度。
+v26A453f 起 MLME 扫描期间保留 BSS 缓存并原位刷新，连接优先选择兼容且 RSSI 最高的缓存 BSS；
+WPA1 vendor IE 与 RSN IE 的先后顺序不再影响兼容性；不兼容目标会输出 `bss_sec`/`pmf`/`ccmp`/
+`group`/`akm` 等诊断字段并限制重复扫描；WPA2-PSK 且要求 PMF 的目标会通告 MFP-capable
+以尝试连接（BIP/SA Query 尚未实现）。
 
 ---
 

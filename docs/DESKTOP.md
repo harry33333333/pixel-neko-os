@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453e)
+# Pixel Neko OS Desktop (v26A453f)
 
 The desktop uses ordinary files on the installed system volume:
 

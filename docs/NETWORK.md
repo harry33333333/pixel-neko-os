@@ -1,4 +1,4 @@
-# 网络（v26A453e）
+# 网络（v26A453f）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -41,6 +41,15 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   避免扫描/认证阶段出现虚假的 `RSN handshake timeout`；日志覆盖认证/关联请求与响应、
   M1–M4、TX 完成/失败与 ICMP 验证。至此 AR9280 支持 2.4 GHz/5 GHz WPA2-PSK 关联、四次握手、
   DHCP 与 ping 验证；HT/40 MHz/聚合、WPA3-SAE/PMF、硬件加密与 TX 功率校准仍待实现。
+  v26A453f 修复实机 ASUS-6600 点选后仍失败的问题：WPA1 vendor IE 排在 RSN IE 之前的合法
+  信标会把 BSS 误标为不支持，现在在全部 IE 解析完成后按最终 RSN 能力重算兼容性；扫描开始时
+  不再清空 BSS 缓存（保留旧结果并原位更新），连接请求优先选用缓存中兼容且 RSSI 最高的 BSS，
+  5 GHz 每信道驻留由 180 ms 提高到 260 ms；扫描日志给出 `seen (5GHz)` 与缓存数，目标不兼容
+  时打印 security / unsupported / rsn / wpa1 / privacy / PMF / CCMP / group / AKM 等字段并
+  限制重复扫描。控制面板进入 Wi-Fi 页会自动扫描，无需先点“扫描热点”。当前仍不支持
+  WPA3-SAE、强制 PMF（802.11w）、WPA1/TKIP 组密码或仅 WEP 的网络；若日志显示目标因这些
+  字段被拒绝，需要调整路由器安全模式或等待后续实现；对要求 PMF 的 WPA2-PSK AP，
+  本版会通告 MFP-capable 以尝试完成初始连接（BIP/SA Query 尚未实现，日志会提示）。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /

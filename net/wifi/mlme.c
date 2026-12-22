@@ -10,8 +10,11 @@
 
 /* Dwell longer than the 102.4 ms beacon interval so each channel is
  * guaranteed to hear a beacon even after the driver's channel switch/radio
- * settle time.  Active probe requests are sent as well (v26A453e AR9280 TX). */
+ * settle time.  5 GHz gets extra dwell because AR9280 recalibrates and runs
+ * a slower PLL update on every channel change.  Active probe requests are
+ * sent as well (v26A453e AR9280 TX). */
 #define WIFI_SCAN_DWELL_MS        180
+#define WIFI_SCAN_DWELL_5G_MS     260
 #define WIFI_SCAN_TUNE_MS         35
 #define WIFI_SCAN_PROBE2_OFFSET   45
 #define WIFI_HW_SCAN_TIMEOUT_MS   4000
@@ -45,6 +48,11 @@ static uint16_t wifi_channel_to_freq(uint16_t channel) {
 
 static int mlme_channel_is_5g(uint16_t channel) {
     return channel >= 36;
+}
+
+static uint64_t mlme_scan_dwell_ns(uint16_t channel) {
+    return (mlme_channel_is_5g(channel) ? WIFI_SCAN_DWELL_5G_MS
+                                        : WIFI_SCAN_DWELL_MS) * NET_MS;
 }
 
 /* Append supported-rates IEs without exceeding the frame capacity.  The
@@ -147,7 +155,6 @@ static void mlme_parse_rsn(const uint8_t* ie, size_t len, wifi_bss_t* bss) {
         bss->unsupported = 1;
     }
     if (!has_ccmp || !ccmp_group) bss->unsupported = 1;
-    if (bss->pmf_required) bss->unsupported = 1;
 }
 
 static void mlme_parse_wpa1(const uint8_t* ie, size_t len, wifi_bss_t* bss) {
@@ -267,6 +274,17 @@ static void mlme_update_bss(wifi_state_t* st, const uint8_t* frame, size_t len,
     uint16_t fallback = st->mlme.scan_active ? st->mlme.scan_channel
                                              : (uint16_t)st->dev->channel;
     mlme_parse_ies(ies, ies_len, &parsed, fallback);
+    /* WPA1 vendor IEs may appear before the RSN IE in a beacon.  In that
+     * order mlme_parse_wpa1() marks the BSS unsupported before the RSN IE
+     * is seen.  A valid RSN (WPA2-PSK + CCMP) must win regardless of IE
+     * ordering, so recompute support after every IE has been parsed. */
+    if (parsed.rsn_present) {
+        int rsn_supported =
+            parsed.has_ccmp &&
+            parsed.group == WIFI_CIPHER_TYPE_CCMP &&
+            (parsed.has_psk || parsed.has_psk256);
+        parsed.unsupported = rsn_supported ? 0 : 1;
+    }
     if (parsed.channel == 0) parsed.channel = (uint8_t)fallback;
     parsed.freq = wifi_channel_to_freq(parsed.channel);
     if (parsed.privacy && !parsed.rsn_present && !parsed.wpa1_present) {
@@ -320,6 +338,42 @@ wifi_bss_t* mlme_find_bss(wifi_state_t* st, const uint8_t* ssid, uint8_t ssid_le
         if (!best || b->rssi > best->rssi) best = b;
     }
     return best;
+}
+
+wifi_bss_t* mlme_find_compatible_bss(wifi_state_t* st, const uint8_t* ssid,
+                                     uint8_t ssid_len, uint8_t security) {
+    if (!st || !ssid || ssid_len == 0) return NULL;
+    wifi_bss_t* best = NULL;
+    for (int i = 0; i < st->bss_count; i++) {
+        wifi_bss_t* b = &st->bss[i];
+        if (b->ssid_len != ssid_len) continue;
+        if (memcmp(b->ssid, ssid, ssid_len) != 0) continue;
+        if (!wifi_bss_is_compatible(b, security)) continue;
+        if (!best || b->rssi > best->rssi) best = b;
+    }
+    return best;
+}
+
+static void mlme_log_target_bss(wifi_state_t* st, const wifi_bss_t* b) {
+    if (!st) return;
+    if (!b) {
+        log_printf("[WIFI] target %s not present in scan cache\n",
+                   st->target_valid && st->target_ssid[0] ? st->target_ssid : "?");
+        return;
+    }
+    log_printf("[WIFI] target %s present but not compatible: bss_sec=%u "
+               "want_sec=%u unsupported=%u rsn=%u wpa1=%u privacy=%u "
+               "pmf_req=%u pmf_cap=%u psk=%u psk256=%u sae=%u ccmp=%u "
+               "group=%u akm=%u ch=%u rssi=%d\n",
+               b->ssid, (unsigned)b->security,
+               (unsigned)(st->target_valid ? st->target_security : 0),
+               (unsigned)b->unsupported, (unsigned)b->rsn_present,
+               (unsigned)b->wpa1_present, (unsigned)b->privacy,
+               (unsigned)b->pmf_required,
+               (unsigned)b->pmf_capable, (unsigned)b->has_psk,
+               (unsigned)b->has_psk256, (unsigned)b->has_sae,
+               (unsigned)b->has_ccmp, (unsigned)b->group,
+               (unsigned)b->akm, (unsigned)b->channel, (int)b->rssi);
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,7 +452,10 @@ static void mlme_send_assoc_req(wifi_dev_t* dev) {
         pos = mlme_append_default_rates(f, pos, sizeof(f), is5g);
     }
     if (st->mlme.security != NEKO_WIFI_SEC_OPEN) {
-        int n = rsn_build_ie(st->mlme.security, f + pos, sizeof(f) - pos);
+        int n = rsn_build_ie_ex(st->mlme.security,
+                                st->mlme.mfp_advertise
+                                    ? WIFI_RSN_CAP_MFP_CAPABLE : 0,
+                                f + pos, sizeof(f) - pos);
         if (n > 0) pos += (size_t)n;
     }
     st->mlme.tx_mgmt_assoc++;
@@ -458,7 +515,7 @@ static void mlme_scan_start_channel(wifi_dev_t* dev, uint64_t now) {
     uint64_t settled = cpu_monotonic_ns();
     if (settled < now) settled = now;
     m->scan_phase_start_ns = settled;
-    m->scan_deadline_ns = settled + (uint64_t)WIFI_SCAN_DWELL_MS * NET_MS;
+    m->scan_deadline_ns = settled + mlme_scan_dwell_ns(ch);
 }
 
 static void mlme_autoconnect_from_results(wifi_dev_t* dev);
@@ -484,16 +541,42 @@ static void mlme_scan_finish(wifi_dev_t* dev, uint64_t now) {
         if (dev->set_channel) (void)dev->set_channel(dev, m->home_channel);
         dev->channel = m->home_channel;
     }
-    log_printf("[WIFI] scan complete: %d network(s) purpose=%d\n",
-               st->bss_count, purpose);
+    int seen = 0, seen5 = 0;
+    for (int i = 0; i < st->bss_count; i++) {
+        if (st->bss[i].last_seen_ns >= m->scan_start_ns) {
+            seen++;
+            if (mlme_channel_is_5g(st->bss[i].channel)) seen5++;
+        }
+    }
+    log_printf("[WIFI] scan complete: %d seen (%d on 5GHz), %d cached, "
+               "purpose=%d\n", seen, seen5, st->bss_count, purpose);
     if (purpose == WIFI_SCAN_PURPOSE_CONNECT) {
         if (st->target_valid) {
-            wifi_bss_t* bss = mlme_find_bss(st, (const uint8_t*)st->target_ssid,
-                                            st->target_ssid_len);
-            if (bss && wifi_bss_is_compatible(bss, st->target_security)) {
+            wifi_bss_t* bss = mlme_find_compatible_bss(
+                st, (const uint8_t*)st->target_ssid, st->target_ssid_len,
+                st->target_security);
+            if (bss) {
+                m->target_incompat_failures = 0;
                 mlme_begin_connect(dev, bss);
                 return;
             }
+            wifi_bss_t* any = mlme_find_bss(
+                st, (const uint8_t*)st->target_ssid, st->target_ssid_len);
+            if (any) {
+                mlme_log_target_bss(st, any);
+                m->target_incompat_failures++;
+                if (m->target_incompat_failures >= 2) {
+                    m->want_connect = 0;
+                    log_printf("[WIFI] target %s is advertised but not "
+                               "supported by this build; not retrying\n",
+                               st->target_ssid);
+                    mlme_fail_connection(dev, -NEKO_EAFNOSUPPORT);
+                    return;
+                }
+                mlme_fail_connection(dev, -NEKO_EAFNOSUPPORT);
+                return;
+            }
+            mlme_log_target_bss(st, NULL);
         }
         mlme_fail_connection(dev, -NEKO_ENOENT);
     } else if (purpose == WIFI_SCAN_PURPOSE_AUTO) {
@@ -507,8 +590,12 @@ void mlme_scan_start_purpose(wifi_dev_t* dev, int purpose) {
     mlme_state_t* m = &st->mlme;
     if (m->scan_active) return;
     uint64_t now = cpu_monotonic_ns();
-    st->bss_count = 0;
-    memset(st->bss, 0, sizeof(st->bss));
+    /* Keep the previous cache while scanning: the control panel should not
+     * see an empty list (and a connect request during the scan must still be
+     * able to find its target).  Entries are refreshed in place as beacons
+     * and probe responses arrive and are only aged out when the fixed-size
+     * cache is full. */
+    m->scan_start_ns = now;
     m->scan_purpose = purpose;
     m->scan_hw = 0;
     m->scan_probe_sent = 0;
@@ -567,7 +654,6 @@ static void mlme_scan_tick(wifi_dev_t* dev, uint64_t now) {
         return;
     }
     uint64_t elapsed = now - m->scan_phase_start_ns;
-    uint64_t dwell_ns = (uint64_t)WIFI_SCAN_DWELL_MS * NET_MS;
     if (m->scan_probe_sent == 0 &&
         elapsed >= (uint64_t)WIFI_SCAN_TUNE_MS * NET_MS) {
         if (m->scan_purpose == WIFI_SCAN_PURPOSE_CONNECT && st->target_valid) {
@@ -590,7 +676,6 @@ static void mlme_scan_tick(wifi_dev_t* dev, uint64_t now) {
             mlme_scan_start_channel(dev, now);
         }
     }
-    (void)dwell_ns;
 }
 
 void ieee80211_scan_complete(wifi_dev_t* dev) {
@@ -688,6 +773,7 @@ void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss) {
     if (!st || !bss) return;
     mlme_state_t* m = &st->mlme;
     uint64_t now = cpu_monotonic_ns();
+    m->target_incompat_failures = 0;
     if (dev->connected || st->nif.link_up) {
         dev->connected = 0;
         wifi_link_up_changed(st, 0);
@@ -703,6 +789,16 @@ void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss) {
         return;
     }
     m->channel = bss->channel;
+    /* A PMF-required AP needs the STA's RSN capabilities to advertise
+     * MFP-capable, otherwise association is rejected.  The kernel does not
+     * implement BIP/SA Query yet, so only advertise the capability when the
+     * target insists on it (and log that fact). */
+    m->mfp_advertise = bss->pmf_required ? 1 : 0;
+    st->rsn.pmf_active = m->mfp_advertise;
+    if (m->mfp_advertise) {
+        log_printf("[WIFI] target requires PMF (802.11w); advertising "
+                   "MFP-capable (BIP/SA Query not implemented)\n");
+    }
     m->cap_info = bss->cap_info;
     m->last_rssi = (int8_t)bss->rssi;
     memcpy(m->rates, bss->rates, sizeof(m->rates));
@@ -752,12 +848,13 @@ void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss) {
     st->connecting = 1;
     st->last_error = 0;
     log_printf("[WIFI] connecting to '%s' ch=%u band=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x "
-               "security=%u rates=%u\n",
+               "security=%u rates=%u pmf=%u group=%u akm=%u\n",
                m->ssid, (unsigned)m->channel,
                mlme_channel_is_5g(m->channel) ? "5G" : "2.4G",
                m->bssid[0], m->bssid[1], m->bssid[2], m->bssid[3],
                m->bssid[4], m->bssid[5], (unsigned)m->security,
-               (unsigned)m->rate_count);
+               (unsigned)m->rate_count, (unsigned)m->mfp_advertise,
+               (unsigned)bss->group, (unsigned)bss->akm);
 }
 
 int mlme_connect(wifi_dev_t* dev, const uint8_t* ssid, uint8_t ssid_len,
@@ -783,6 +880,7 @@ int mlme_connect(wifi_dev_t* dev, const uint8_t* ssid, uint8_t ssid_len,
     m->security = security;
     m->want_connect = 1;
     m->reconnect_attempts = 0;
+    m->target_incompat_failures = 0;
     m->phase = MLME_IDLE;
     m->have_bss = 0;
     st->connecting = 1;
@@ -791,19 +889,14 @@ int mlme_connect(wifi_dev_t* dev, const uint8_t* ssid, uint8_t ssid_len,
     int had_scan = m->scan_active;
     if (m->scan_active) mlme_scan_cancel(dev);
     log_printf("[WIFI] connection request SSID=%s security=%u scan=%s\n",
-               m->ssid, (unsigned)security, had_scan ? "restart" : "cached");
-    wifi_bss_t* bss = NULL;
-    for (int i = 0; i < st->bss_count; i++) {
-        wifi_bss_t* b = &st->bss[i];
-        if (b->ssid_len == ssid_len && memcmp(b->ssid, ssid, ssid_len) == 0 &&
-            wifi_bss_is_compatible(b, security)) {
-            if (!bss || b->rssi > bss->rssi) bss = b;
-        }
-    }
+               m->ssid, (unsigned)security, had_scan ? "restart" : "idle");
+    wifi_bss_t* bss = mlme_find_compatible_bss(st, ssid, ssid_len, security);
     if (bss) {
         mlme_begin_connect(dev, bss);
         return 0;
     }
+    wifi_bss_t* any = mlme_find_bss(st, ssid, ssid_len);
+    if (any) mlme_log_target_bss(st, any);
     mlme_scan_start_purpose(dev, WIFI_SCAN_PURPOSE_CONNECT);
     return 0;
 }
@@ -853,9 +946,11 @@ static void mlme_autoconnect_from_results(wifi_dev_t* dev) {
         if (!auto_connect || !ssid[0]) continue;
         if (security == NEKO_WIFI_SEC_WPA3_SAE) continue;
         if (security != NEKO_WIFI_SEC_OPEN && !has_pmk) continue;
-        wifi_bss_t* bss = mlme_find_bss(st, (const uint8_t*)ssid,
-                                        (uint8_t)strlen(ssid));
-        if (!bss || !wifi_bss_is_compatible(bss, security)) continue;
+        wifi_bss_t* bss = mlme_find_compatible_bss(
+            st, (const uint8_t*)ssid, (uint8_t)strlen(ssid), security);
+        /* Auto-connect only to networks actually heard in this scan, not to
+         * stale cache entries retained for the UI/connect path. */
+        if (!bss || bss->last_seen_ns < st->mlme.scan_start_ns) continue;
         if (!found || priority > best_priority) {
             found = 1;
             best_priority = priority;
@@ -1104,17 +1199,40 @@ void mlme_tick(wifi_dev_t* dev, uint64_t now) {
         }
         case MLME_RECONNECT_WAIT: {
             if (now >= m->reconnect_at_ns) {
-                wifi_bss_t* bss = NULL;
+                const uint8_t* qssid = NULL;
+                uint8_t qlen = 0;
+                uint8_t qsec = st->target_valid ? st->target_security : m->security;
                 if (st->target_valid) {
-                    bss = mlme_find_bss(st, (const uint8_t*)st->target_ssid,
-                                        st->target_ssid_len);
+                    qssid = (const uint8_t*)st->target_ssid;
+                    qlen = st->target_ssid_len;
                 } else if (m->ssid_len) {
-                    bss = mlme_find_bss(st, (const uint8_t*)m->ssid, m->ssid_len);
+                    qssid = (const uint8_t*)m->ssid;
+                    qlen = m->ssid_len;
                 }
-                if (bss && wifi_bss_is_compatible(bss, st->target_security)) {
+                wifi_bss_t* bss = qssid
+                    ? mlme_find_compatible_bss(st, qssid, qlen, qsec) : NULL;
+                if (bss) {
                     mlme_begin_connect(dev, bss);
                 } else if (st->target_valid) {
-                    /* We may have lost the scan cache: rescan for the target. */
+                    wifi_bss_t* any = mlme_find_bss(
+                        st, (const uint8_t*)st->target_ssid,
+                        st->target_ssid_len);
+                    if (any) {
+                        mlme_log_target_bss(st, any);
+                        m->target_incompat_failures++;
+                        if (m->target_incompat_failures >= 2) {
+                            m->phase = MLME_IDLE;
+                            m->want_connect = 0;
+                            st->connecting = 0;
+                            st->last_error = -NEKO_EAFNOSUPPORT;
+                            log_printf("[WIFI] target %s is advertised but "
+                                       "not supported by this build; not "
+                                       "retrying\n", st->target_ssid);
+                            break;
+                        }
+                    }
+                    /* The target was not seen in the last scan (or its
+                     * cached entry is not usable): rescan for it. */
                     m->ssid_len = st->target_ssid_len;
                     memset(m->ssid, 0, sizeof(m->ssid));
                     memcpy(m->ssid, st->target_ssid, m->ssid_len);

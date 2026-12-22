@@ -1,6 +1,6 @@
 # ACPI S5 Shutdown
 
-Build version: `v26A453e`
+Build version: `v26A453f`
 
 ## Shutdown order
 

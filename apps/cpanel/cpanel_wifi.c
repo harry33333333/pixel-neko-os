@@ -364,6 +364,7 @@ static void wifi_refresh_known_select(cpanel_wifi_t* w, const char* keep_ssid) {
 }
 
 static void wifi_sync_scan_state(cpanel_wifi_t* w);
+static void wifi_start_scan(cpanel_wifi_t* w);
 
 void cpanel_wifi_init(cpanel_wifi_t* w, int zh) {
     memset(w, 0, sizeof(*w));
@@ -390,6 +391,19 @@ void cpanel_wifi_on_show(cpanel_wifi_t* w) {
     wifi_apply_state_message(w, old_state, old_error);
     wifi_refresh_known_select(w, keep);
     wifi_sync_scan_state(w);
+    /* Opening the Wi-Fi page is expected to discover nearby networks without
+     * requiring a separate Refresh click.  Kernel scan results are kept in
+     * cache, so the list stays visible while this background scan runs. */
+    if (w->wifi_enabled && !w->scanning && !w->connecting &&
+        !(w->link_state & (PXE_WIFI_STATE_L2_CONNECTED |
+                           PXE_WIFI_STATE_CONNECTING))) {
+        uint64_t now = pxe_get_time_ns();
+        if (w->ap_count == 0 || w->scan_completed_ns == 0 ||
+            (now >= w->scan_completed_ns &&
+             now - w->scan_completed_ns > 10ULL * 1000000000ULL)) {
+            wifi_start_scan(w);
+        }
+    }
     w->status_poll_ns = pxe_get_time_ns();
 }
 
@@ -434,6 +448,7 @@ static void wifi_sort_aps(cpanel_wifi_t* w) {
 
 static void wifi_finish_scan(cpanel_wifi_t* w) {
     w->scanning = 0;
+    w->scan_completed_ns = pxe_get_time_ns();
     wifi_sort_aps(w);
     w->scroll_row = 0;
     if (w->ap_count == 0) {
@@ -548,10 +563,9 @@ static void wifi_start_scan(cpanel_wifi_t* w) {
     /* Kernel Wi-Fi scanning runs asynchronously in net-worker across channels.
      * Keep scanning=1 until WIFI_SCAN_GET reports result==0, rather than
      * treating the initial count==0 as an empty completed scan. */
-    w->ap_count = 0;
     w->scan_total = req.count;
     w->scan_index = 0;
-    w->scroll_row = 0;
+    w->scan_completed_ns = 0;
     w->scanning = 1;
     w->scan_started_ns = pxe_get_time_ns();
     w->scan_last_poll_ns = 0;
@@ -636,6 +650,11 @@ static void wifi_toggle_enabled(cpanel_wifi_t* w) {
             w->iface_dns1 = w->iface_dns2 = 0;
         } else {
             (void)wifi_refresh_status(w);
+            if (!w->scanning && !w->connecting &&
+                !(w->link_state & (PXE_WIFI_STATE_L2_CONNECTED |
+                                   PXE_WIFI_STATE_CONNECTING))) {
+                wifi_start_scan(w);
+            }
         }
         wifi_set_status(w, 1, want ? (w->zh ? "Wi-Fi 已开启。" : "Wi-Fi enabled.")
                                    : (w->zh ? "Wi-Fi 已关闭。" : "Wi-Fi disabled."));

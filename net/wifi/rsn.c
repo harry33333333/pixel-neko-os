@@ -800,7 +800,7 @@ int rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
 /* ------------------------------------------------------------------ */
 /* RSN IE                                                             */
 /* ------------------------------------------------------------------ */
-int rsn_build_ie(uint8_t security, uint8_t* out, size_t cap) {
+int rsn_build_ie_ex(uint8_t security, uint16_t caps, uint8_t* out, size_t cap) {
     if (security == NEKO_WIFI_SEC_OPEN) return 0;
     if (security != NEKO_WIFI_SEC_WPA2_PSK &&
         security != NEKO_WIFI_SEC_WPA2_SHA256) {
@@ -820,8 +820,12 @@ int rsn_build_ie(uint8_t security, uint8_t* out, size_t cap) {
     *p++ = 0x00; *p++ = 0x0f; *p++ = 0xac;
     *p++ = (security == NEKO_WIFI_SEC_WPA2_SHA256) ? WIFI_AKM_PSK_SHA256
                                                    : WIFI_AKM_PSK;
-    wifi_put_le16(p, 0); p += 2;
+    wifi_put_le16(p, caps); p += 2;
     return (int)(p - out);
+}
+
+int rsn_build_ie(uint8_t security, uint8_t* out, size_t cap) {
+    return rsn_build_ie_ex(security, 0, out, cap);
 }
 
 /* ------------------------------------------------------------------ */
@@ -890,6 +894,7 @@ void rsn_handshake_begin(wifi_dev_t* dev) {
     uint8_t security = r->security;
     uint8_t rsn_ie[64];
     uint8_t rsn_ie_len = r->rsn_ie_len;
+    uint8_t pmf_active = r->pmf_active;
     memcpy(rsn_ie, r->rsn_ie, sizeof(rsn_ie));
     memset(r, 0, sizeof(*r));
     memcpy(r->pmk, pmk, 32);
@@ -898,6 +903,7 @@ void rsn_handshake_begin(wifi_dev_t* dev) {
     r->security = security;
     r->sha256 = (security == NEKO_WIFI_SEC_WPA2_SHA256);
     r->akm = r->sha256 ? WIFI_AKM_PSK_SHA256 : WIFI_AKM_PSK;
+    r->pmf_active = pmf_active;
     r->rsn_ie_len = rsn_ie_len;
     memcpy(r->rsn_ie, rsn_ie, sizeof(rsn_ie));
     r->key_version = r->sha256 ? 3 : 2;
@@ -1049,7 +1055,9 @@ static void rsn_handle_m1(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     uint8_t rsn_ie[64];
     uint8_t rsn_ie_len = 0;
     if (st->target_security != NEKO_WIFI_SEC_OPEN) {
-        int n = rsn_build_ie(st->target_security, rsn_ie, sizeof(rsn_ie));
+        int n = rsn_build_ie_ex(st->target_security,
+                                r->pmf_active ? WIFI_RSN_CAP_MFP_CAPABLE : 0,
+                                rsn_ie, sizeof(rsn_ie));
         if (n > 0) rsn_ie_len = (uint8_t)n;
     }
     memcpy(r->anonce, nonce, 32);

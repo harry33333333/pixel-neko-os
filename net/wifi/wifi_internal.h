@@ -253,7 +253,9 @@ typedef struct {
     uint8_t  sta[6];
     uint8_t  rsn_ie[64];
     uint8_t  rsn_ie_len;
-    /* 802.11w PMF flags (reserved; parsing only in Phase 3). */
+    /* 802.11w PMF flags.  pmf_active is the MFP-capable bit advertised in
+     * assoc/M2 RSN IEs for a PMF-required WPA2-PSK AP; BIP/SA Query are not
+     * implemented yet. */
     uint8_t  pmf_capable;
     uint8_t  pmf_required;
     uint8_t  pmf_active;
@@ -277,6 +279,7 @@ typedef struct {
     char     ssid[33];
     uint8_t  ssid_len;
     uint8_t  security;
+    uint8_t  mfp_advertise;
     uint16_t channel;
     uint16_t cap_info;
     uint16_t assoc_id;
@@ -303,9 +306,11 @@ typedef struct {
     uint16_t scan_channel;
     uint64_t scan_phase_start_ns;
     uint64_t scan_deadline_ns;
+    uint64_t scan_start_ns;
     uint16_t home_channel;
     /* Connection maintenance / auto reconnect. */
     int      want_connect;
+    int      target_incompat_failures;
     int      reconnect_attempts;
     uint32_t backoff_ms;
     uint64_t reconnect_at_ns;
@@ -378,10 +383,13 @@ int  wifi_core_connect_pmk(wifi_state_t* st, const char* ssid, uint8_t security,
 void mlme_scan_start_purpose(wifi_dev_t* dev, int purpose);
 void mlme_scan_cancel(wifi_dev_t* dev);
 wifi_bss_t* mlme_find_bss(wifi_state_t* st, const uint8_t* ssid, uint8_t ssid_len);
+wifi_bss_t* mlme_find_compatible_bss(wifi_state_t* st, const uint8_t* ssid,
+                                     uint8_t ssid_len, uint8_t security);
 void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss);
 void mlme_fail_connection(wifi_dev_t* dev, int error);
 void mlme_connection_lost(wifi_dev_t* dev);
 int  rsn_build_ie(uint8_t security, uint8_t* out, size_t cap);
+int  rsn_build_ie_ex(uint8_t security, uint16_t caps, uint8_t* out, size_t cap);
 
 /* ---- rsn.c ---- */
 void rsn_4way_start_pmk(wifi_dev_t* dev, const uint8_t pmk[32],
