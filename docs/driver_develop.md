@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453c`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453d`）
 
-在当前 `main` 主干（**`v26A453c`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453d`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453c`）
+## 一、 核心架构与规范（`v26A453d`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -588,6 +588,11 @@ Kernel 音频子系统（[drivers/audio/audio.c](../drivers/audio/audio.c)）采
    802.11 核心会创建 `wlan#` netif 并完成扫描/关联/RSN。
 5. 系统信息（`sysinfo.pxe`）的 Drivers 列表直接枚举 PDV 装载表：真实加载的网卡模块会显示
    `e1000.pdv / rtl8168.pdv / ar9280.pdv` 及其版本与页数，不再有 `(built-in)` 伪条目。
+
+> 内核网络状态锁约定：`g_net_lock` 是 ticket 自旋锁（非递归）。已经持有该锁的快照路径
+> （例如 `net_get_info()` → `snapshot_locked()`）必须调用不再次加锁的
+> `wifi_get_status_locked()`；公开的 `wifi_get_status()` / `wifi_scan_*` 会自行加锁，
+> 在持锁上下文中调用会自死锁（v26A453c 的 AR9280 启动卡死即由此引起，v26A453d 修复）。
 
 `rtl8168` 使用 16 字节 TX/RX 描述符（`len/flags` 低 16 位 + `OWN/EOR/FS/LS` 高 16 位）与
 RTL8168 寄存器窗口；`ar9280` 是双频 2T2R 802.11n SoftMAC 网卡。两者与 e1000/rtl8139 一样

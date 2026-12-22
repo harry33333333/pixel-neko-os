@@ -721,17 +721,14 @@ void wifi_forget(const char* ssid) {
     spin_unlock_irqrestore(&g_net_lock, flags);
 }
 
-int wifi_get_status(wifi_status_t* out) {
-    wifi_ensure_init();
+/* Caller holds g_net_lock.  Keep all reads of the Wi-Fi state in one helper
+ * so locked snapshots (net_get_info) do not recurse into wifi_get_status(). */
+int wifi_get_status_locked(wifi_status_t* out) {
     if (!out) return -NEKO_EINVAL;
     memset(out, 0, sizeof(*out));
-    uint64_t flags = spin_lock_irqsave(&g_net_lock);
     out->enabled = g_wifi_enabled;
     wifi_state_t* st = wifi_state_active();
-    if (!st || !st->dev) {
-        spin_unlock_irqrestore(&g_net_lock, flags);
-        return 0;
-    }
+    if (!st || !st->dev) return 0;
     wifi_dev_t* dev = st->dev;
     out->present = dev->present ? 1 : 0;
     out->enabled = g_wifi_enabled ? 1 : 0;
@@ -747,6 +744,14 @@ int wifi_get_status(wifi_status_t* out) {
     out->connecting = st->connecting ? 1 : 0;
     out->last_error = st->last_error;
     out->status = st->last_status;
-    spin_unlock_irqrestore(&g_net_lock, flags);
     return 0;
+}
+
+int wifi_get_status(wifi_status_t* out) {
+    wifi_ensure_init();
+    if (!out) return -NEKO_EINVAL;
+    uint64_t flags = spin_lock_irqsave(&g_net_lock);
+    int rc = wifi_get_status_locked(out);
+    spin_unlock_irqrestore(&g_net_lock, flags);
+    return rc;
 }

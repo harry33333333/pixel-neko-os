@@ -85,7 +85,7 @@ static const pdv_kernel_api_t* g_kapi;
 #define AR5416_EEPROM_S          2
 #define AR_EEPROM_DATA_VAL_M     0x0000FFFFu
 #define AR_EEPROM_DATA_BUSY      0x00010000u
-#define AR_EEPROM_DATA_PROT      0x00020000u
+#define AR_EEPROM_DATA_PROT      0x00040000u
 #define AR5416_EEPROM_MAGIC      0xA55Au
 #define AR5416_EEPROM_START_OFF  0x0100u
 #define AR5416_EEPMISC_BIG_END   0x01u
@@ -611,6 +611,8 @@ static void ar9280_write_mac(const uint8_t mac[6]) {
 /* ------------------------------------------------------------------------- */
 /* MAC / PHY bring-up                                                        */
 /* ------------------------------------------------------------------------- */
+static void ar9280_init_pll(int is_2ghz);
+
 static int ar9280_reset_power_on(void) {
     ath_w32(AR_RTC_FORCE_WAKE,
             AR_RTC_FORCE_WAKE_EN | AR_RTC_FORCE_WAKE_ON_INT);
@@ -653,6 +655,9 @@ static int ar9280_reset(void) {
 static int ar9280_set_power_awake(void) {
     if ((ath_r32(AR_RTC_STATUS) & AR_RTC_STATUS_M) == AR_RTC_STATUS_SHUTDOWN) {
         if (ar9280_reset_power_on() != 0) return -1;
+        /* Match athn_set_power_awake(): program the PLL (2.4 GHz default)
+         * right after power-on reset, before any EEPROM/RTC access. */
+        ar9280_init_pll(1);
     }
     ath_setbits(AR_RTC_FORCE_WAKE, AR_RTC_FORCE_WAKE_EN);
     ath_sync();

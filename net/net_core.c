@@ -437,7 +437,8 @@ static void snapshot_locked(net_info_t* out) {
         if (g_netifs[i] && g_netifs[i]->type == NEKO_NET_IFACE_TYPE_WIFI) {
             wifi_status_t ws;
             memset(&ws, 0, sizeof(ws));
-            if (wifi_get_status(&ws) == 0) {
+            /* g_net_lock is already held by the caller of snapshot_locked(). */
+            if (wifi_get_status_locked(&ws) == 0) {
                 out->wifi_enabled = ws.enabled ? 1 : 0;
                 out->wifi_rssi = ws.rssi;
                 out->wifi_channel = ws.channel;

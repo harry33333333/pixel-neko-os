@@ -1,4 +1,4 @@
-# 网络（v26A453c）
+# 网络（v26A453d）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -28,7 +28,12 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   因此被动扫描可以在真实硬件上列出周围网络；v26A453c 修复控制面板 Wi-Fi 页把异步 `WIFI_SCAN`
   的初始 `count=0` 误判为“未发现热点”的问题，改为轮询 `WIFI_SCAN_GET` 实时展示已发现网络并在
   进入 Wi-Fi 页时自动加载内核缓存列表，内核 `wifi_scan_*`/`wifi_get_status` 亦补齐 `g_net_lock`
-  锁保护。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
+  锁保护。v26A453d 修复该锁保护引入的启动自死锁：`net_get_info()` 的快照路径本身已持有
+  `g_net_lock`，当 AR9280 注册 `wlan#` 后，桌面合成器首帧读取状态栏网络图标会再次进入
+  `wifi_get_status()` 获取同一把 ticket 自旋锁，导致系统在显示桌面前冻结；现新增
+  `wifi_get_status_locked()` 供持锁快照调用，公开 `wifi_get_status()` 保持自行加锁。
+  同时校正 AR9280 的 EEPROM 状态寄存器协议错误位，并在 RTC 上电复位后先编程 PLL 再读取
+  EEPROM/初始化 PHY。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
   TX / 加密 / 数据面尚未实现，**仍属于实验性 Wi-Fi 支持**。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /

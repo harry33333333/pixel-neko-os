@@ -119,6 +119,11 @@ int  wifi_connect(const char* ssid, const char* password, uint8_t security,
                   int remember, int auto_connect);
 int  wifi_disconnect(void);
 int  wifi_get_status(wifi_status_t* out);
+/* Same as wifi_get_status(), but the caller must already hold g_net_lock.
+ * Callers that already hold g_net_lock must use this variant; calling
+ * wifi_get_status() while holding the lock self-deadlocks the ticket
+ * spinlock (net_get_info()'s snapshot path runs under that lock). */
+int  wifi_get_status_locked(wifi_status_t* out);
 void wifi_forget(const char* ssid);
 int  wifi_derive_pmk(const char* password, const uint8_t* ssid, uint8_t ssid_len,
                      uint8_t pmk[32]);
