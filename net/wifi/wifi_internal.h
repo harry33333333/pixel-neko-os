@@ -236,6 +236,8 @@ typedef struct {
     uint64_t tx_pn;
     uint64_t rx_pn[4];
     int      keys_installed;
+    int      gtk_miss_logged;
+    uint32_t rx_decrypt_errors;
     int      key_id;
     int      key_version;
     uint64_t deadline_ns;
@@ -342,6 +344,17 @@ typedef struct {
     uint64_t    last_scan_ns;
     uint64_t    connected_ns;
     int         last_connect_auto;
+    /* v26A453e: link verification (ICMP echo) state. */
+    int         online;
+    int         online_probe;
+    uint32_t    online_target;
+    uint32_t    online_attempts;
+    uint32_t    online_successes;
+    uint32_t    online_failures;
+    uint32_t    online_target_idx;
+    uint64_t    online_probe_ns;
+    uint64_t    online_next_ns;
+    uint64_t    online_token;
     mlme_state_t mlme;
     rsn_state_t rsn;
 } wifi_state_t;

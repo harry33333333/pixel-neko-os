@@ -274,6 +274,18 @@ typedef struct {
 #define NEKO_WIFI_SEC_WPA2_SHA256    2
 #define NEKO_WIFI_SEC_WPA3_SAE       3
 
+/* NEKO_NET_CTRL_WIFI_STATUS result bitmask (v26A453e).
+ * L2_CONNECTED is set after the 4-way handshake / open association.
+ * IPV4_READY is set once DHCP/static IPv4 is configured on the wlan netif.
+ * ONLINE is set only after an ICMP echo probe succeeds.  The UI must only
+ * show "connected" when ONLINE is set.
+ * CONNECTING is set while a scan/auth/assoc/handshake is in progress.
+ * For WIFI_STATUS, mode carries the last error as a signed value. */
+#define NEKO_WIFI_STATE_L2_CONNECTED 0x00000001u
+#define NEKO_WIFI_STATE_IPV4_READY   0x00000002u
+#define NEKO_WIFI_STATE_ONLINE       0x00000004u
+#define NEKO_WIFI_STATE_CONNECTING   0x00000008u
+
 typedef struct {
     uint32_t iface_id;
     uint32_t type;

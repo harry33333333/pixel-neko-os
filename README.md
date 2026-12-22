@@ -2,21 +2,21 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A453d - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A453e - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A453d**：修复 **加载 AR9280 后开机卡死在显示桌面之前** 的问题——v26A453c 为
-`wifi_get_status()` 补上 `g_net_lock` 后，桌面合成器首帧通过 `net_get_info()` 读取状态栏网络
-图标时会在已持有 `g_net_lock` 的状态下再次调用 `wifi_get_status()`；AR9280 注册 `wlan#` 后
-触发 ticket 自旋锁自死锁（中断已关闭），系统冻结在桌面显示之前。现新增
-`wifi_get_status_locked()` 供持锁快照路径使用，公开的 `wifi_get_status()` 继续负责加锁。
-同时修正 **AR9280** 驱动 EEPROM 状态寄存器协议错误位（`0x00040000`），并在 RTC 上电复位后先
-编程 PLL 再访问 EEPROM/初始化 PHY。本次不处理 6600LE 的 3D 加速问题。
-另含此前全部 v26A452–v26A453c 修复。
+**最新版本 v26A453e**：修复 **AR9280 能扫描但无法真正连接 Wi-Fi** 的问题——补齐 AR9280
+发送路径（128B TX 描述符环、BE 队列、2.4 GHz CCK / 5 GHz OFDM 速率映射与回退、MAC SIFS/slot/
+ACK 超时/USEC 时钟寄存器），修正 5 GHz 关联请求误带 CCK 速率的问题，并完成 WPA2 四次握手、
+CCMP 数据收发与 GTK 组播解密（DHCP 广播可用）；修正 RSN 握手过早计时。**控制面板 Wi-Fi 页**
+改为按状态位显示正在连接 / 关联 / 等待 DHCP / ICMP 验证，只有 ping 成功（`ONLINE`）后才显示
+“已连接”，并显示 IP；密码输入框按真实字体宽度计算光标，修复 TrueType 字体下输入越来越歪；
+认证 / 关联 / RSN / TX / 网络验证日志已增强。本次仍不修复 6600LE 的 3D 加速问题。
+另含此前全部 v26A452–v26A453d 修复。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A453d 更新速览
+### 🆕 v26A452a → v26A453e 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -70,6 +70,12 @@
   `g_net_lock` 时调用会自动加锁的 `wifi_get_status()`，存在 `wlan#` 时于桌面首帧前自死锁；
   新增 `wifi_get_status_locked()` 并在快照中复用。AR9280 校正 EEPROM 状态协议错误位并在
   RTC 上电复位后先配置 PLL；本轮不修复 6600LE 3D 加速。
+- **v26A453e**：**AR9280 真实连接与 Wi-Fi 状态修复**——补齐硬件 TX 队列 / 128B 描述符、
+  2.4 GHz / 5 GHz 速率与 MAC 定时寄存器，5 GHz 关联请求只携带 OFDM 速率；WPA2 握手改为
+  关联完成后才开始计时，CCMP 发送、接收与 GTK 组播（DHCP Offer/Ack）可用；新增 ICMP 网关
+  ping 验证，`WIFI_STATUS.result` 改为状态位（L2 / IPv4 / ONLINE / CONNECTING，`mode` 返回
+  最近错误）。控制面板 Wi-Fi 页据此展示连接进度与 IP，仅在 ping 成功后才显示已连接；修复
+  TrueType 字体下密码输入光标错位。未修复 6600LE 3D 加速。
 
 ---
 
@@ -168,18 +174,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453d.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453e.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A453d.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A453e.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453d.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453e.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -188,8 +194,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453d.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453d：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A453d）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453e：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A453e）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

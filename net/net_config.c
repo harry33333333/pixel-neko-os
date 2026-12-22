@@ -799,12 +799,26 @@ int net_ctrl_dispatch(uint32_t owner, neko_net_ctrl_t* req) {
             (void)wifi_get_status(&ws);
             req->wifi_enabled = ws.enabled ? 1 : 0;
             req->count = (uint32_t)ws.scan_count;
-            req->result = ws.connected ? 1 : 0;
+            uint32_t state = 0;
+            if (ws.connected) state |= NEKO_WIFI_STATE_L2_CONNECTED;
+            if (ws.connected && ws.ip) state |= NEKO_WIFI_STATE_IPV4_READY;
+            if (ws.online) state |= NEKO_WIFI_STATE_ONLINE;
+            if (ws.connecting) state |= NEKO_WIFI_STATE_CONNECTING;
+            req->result = state;
+            /* WIFI_STATUS carries the last error in mode (signed) so the
+             * control panel can show why an attempt failed without changing
+             * the public neko_net_ctrl_t layout. */
+            req->mode = (uint32_t)(int32_t)ws.last_error;
             req->ssid[0] = 0;
             cfg_copy(req->ssid, sizeof(req->ssid), ws.ssid);
             req->security = ws.security;
             req->rssi = ws.rssi;
             req->channel = ws.channel;
+            req->ip = ws.ip;
+            req->netmask = ws.netmask;
+            req->gateway = ws.gateway;
+            req->dns1 = ws.dns1;
+            req->dns2 = ws.dns2;
             return 0;
         }
         case NEKO_NET_CTRL_WIFI_FORGET:

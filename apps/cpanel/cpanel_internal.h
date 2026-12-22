@@ -256,6 +256,14 @@ typedef struct {
     int32_t connected_rssi;
     uint32_t connected_channel;
     uint32_t connected_security;
+    /* v26A453e: kernel WIFI_STATUS state machine. */
+    int connecting;
+    uint32_t link_state;       /* PXE_WIFI_STATE_* bitmask */
+    int last_error;            /* signed kernel error from WIFI_STATUS.mode */
+    uint32_t iface_ip, iface_netmask, iface_gateway, iface_dns1, iface_dns2;
+    char target_ssid[33];
+    int have_target;
+    uint64_t status_poll_ns;
 
     /* Password modal */
     int modal;

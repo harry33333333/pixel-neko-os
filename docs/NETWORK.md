@@ -1,4 +1,4 @@
-# 网络（v26A453d）
+# 网络（v26A453e）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -33,13 +33,36 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   `wifi_get_status()` 获取同一把 ticket 自旋锁，导致系统在显示桌面前冻结；现新增
   `wifi_get_status_locked()` 供持锁快照调用，公开 `wifi_get_status()` 保持自行加锁。
   同时校正 AR9280 的 EEPROM 状态寄存器协议错误位，并在 RTC 上电复位后先编程 PLL 再读取
-  EEPROM/初始化 PHY。当前仅完成 RX 方向：MLME 发出的探测请求以及关联后的
-  TX / 加密 / 数据面尚未实现，**仍属于实验性 Wi-Fi 支持**。
+  EEPROM/初始化 PHY。v26A453e 补齐 **发送路径**：16 槽 128B TX 描述符环（BE 队列 0，轮询完成
+  状态）、2.4 GHz CCK / 5 GHz OFDM 硬件速率映射与 4 级回退、MAC SIFS/slot/ACK-CTS 超时/
+  `AR_USEC` 时钟配置（2.4 GHz 20 us slot、5 GHz 9 us）；支持软件 CCMP 发送与接收、GTK 组播
+  解密（DHCP Offer/Ack 广播帧可解）；5 GHz 关联请求只携带 802.11a OFDM 速率并省略
+  short slot/preamble 以匹配驱动定时。MLME 改为只有在关联完成后才启动 RSN 4-way 计时，
+  避免扫描/认证阶段出现虚假的 `RSN handshake timeout`；日志覆盖认证/关联请求与响应、
+  M1–M4、TX 完成/失败与 ICMP 验证。至此 AR9280 支持 2.4 GHz/5 GHz WPA2-PSK 关联、四次握手、
+  DHCP 与 ping 验证；HT/40 MHz/聚合、WPA3-SAE/PMF、硬件加密与 TX 功率校准仍待实现。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /
 `kapi->wifi_receive()` 接入并得到 `wlan#` netif。此版本不承诺支持 VMXNET3、E1000e 或 AMD PCnet。
 云端测试使用 QEMU，不等同于实机验证。
+
+## 连接状态与 Wi-Fi 验证（v26A453e）
+
+`NEKO_NET_CTRL_WIFI_STATUS` 的 `result` 在 v26A453e 起是状态位掩码（SDK 侧为
+`PXE_WIFI_STATE_*`）：
+
+| 位 | 含义 |
+| :--- | :--- |
+| `L2_CONNECTED` (`0x1`) | 开放网络关联或 WPA2 四次握手完成 |
+| `IPV4_READY` (`0x2`) | DHCP 或静态 IPv4 已在 `wlan#` 上就绪 |
+| `ONLINE` (`0x4`) | 网关/备用 DNS 的 ICMP Echo 已收到回复 |
+| `CONNECTING` (`0x8`) | 扫描 / 认证 / 关联 / RSN 握手进行中 |
+
+同一响应的 `mode` 字段承载最近一次有符号错误码，`ip`/`netmask`/`gateway`/`dns1`/`dns2`
+返回当前 `wlan#` 配置。内核网络工作线程在链路建立并取得 IP 后周期发送 ICMP 探针（在线后每
+15 秒复核；扫描期间暂停），只有 `ONLINE` 置位后控制面板 Wi-Fi 页才显示“已连接”。这样可避免
+“WIFI_CONNECT 返回 0 但实际认证/关联/RSN 失败”时界面提前显示成功。
 
 ## 配置与使用
 

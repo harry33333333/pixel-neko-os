@@ -228,6 +228,10 @@ int      pxe_net_resolve_all(const char* host, uint32_t* out_ips, int max_ips,
 #define PXE_WIFI_SEC_WPA2_PSK       1
 #define PXE_WIFI_SEC_WPA2_SHA256    2
 #define PXE_WIFI_SEC_WPA3_SAE       3
+#define PXE_WIFI_STATE_L2_CONNECTED 0x00000001u
+#define PXE_WIFI_STATE_IPV4_READY   0x00000002u
+#define PXE_WIFI_STATE_ONLINE       0x00000004u
+#define PXE_WIFI_STATE_CONNECTING   0x00000008u
 
 typedef struct {
     uint32_t iface_id;

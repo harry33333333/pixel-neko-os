@@ -3,6 +3,7 @@
 #include "string.h"
 #include "cpu.h"
 #include "random.h"
+#include "wifi.h"
 
 struct __attribute__((packed)) ipv4_header {
     uint8_t version_ihl, tos;
@@ -88,6 +89,7 @@ static void icmp_input(netif_t* nif, uint32_t src, const uint8_t mac[6],
         net_ipv4_send_raw(nif, nif->ip, src, 1, reply, len, mac);
     } else if (icmp->type == 0 && len >= sizeof(*icmp)) {
         net_legacy_ping_reply(src, icmp->token);
+        wifi_ping_reply(src, icmp->token);
     }
 }
 

@@ -325,6 +325,9 @@ static void wifi_netif_poll(netif_t* nif) {
 void wifi_link_up_changed(wifi_state_t* st, int up) {
     if (!st) return;
     netif_t* nif = &st->nif;
+    st->online = 0;
+    st->online_probe = 0;
+    st->online_next_ns = 0;
     if (!st->netif_registered) return;
     if (up) {
         nif->link_up = 1;
@@ -735,15 +738,29 @@ int wifi_get_status_locked(wifi_status_t* out) {
     out->scanning = (st->mlme.scan_active || st->scanning) ? 1 : 0;
     out->scan_count = st->bss_count;
     out->connected = dev->connected ? 1 : 0;
-    memcpy(out->ssid, dev->ssid, 33);
+    if (dev->connected) {
+        memcpy(out->ssid, dev->ssid, 33);
+    } else if (st->connecting && st->target_valid) {
+        memcpy(out->ssid, st->target_ssid, sizeof(out->ssid));
+    } else if (st->mlme.phase != MLME_IDLE && st->mlme.ssid[0]) {
+        memcpy(out->ssid, st->mlme.ssid, sizeof(out->ssid));
+    }
     out->ssid[32] = '\0';
-    out->security = dev->security;
+    out->security = dev->connected ? dev->security
+                                   : (st->connecting && st->target_valid
+                                          ? st->target_security : 0);
     out->rssi = dev->rssi;
     out->channel = dev->channel;
     memcpy(out->mac, dev->mac, 6);
     out->connecting = st->connecting ? 1 : 0;
     out->last_error = st->last_error;
     out->status = st->last_status;
+    out->online = (dev->connected && st->online) ? 1 : 0;
+    out->ip = st->nif.ip;
+    out->netmask = st->nif.netmask;
+    out->gateway = st->nif.gateway;
+    out->dns1 = st->nif.dns1;
+    out->dns2 = st->nif.dns2;
     return 0;
 }
 
@@ -754,4 +771,130 @@ int wifi_get_status(wifi_status_t* out) {
     int rc = wifi_get_status_locked(out);
     spin_unlock_irqrestore(&g_net_lock, flags);
     return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Link verification: ICMP echo probe to the gateway / DNS            */
+/* ------------------------------------------------------------------ */
+static uint32_t g_wifi_probe_seq;
+
+static void wifi_probe_log_target(const char* what, uint32_t ip) {
+    log_printf("[WIFI] network verify: %s %u.%u.%u.%u\n", what,
+               ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
+}
+
+/* Called from net-worker tick with g_net_lock held. */
+void wifi_connectivity_tick_all(uint64_t now) {
+    for (int i = 0; i < WIFI_MAX_DEVICES; i++) {
+        wifi_state_t* st = &g_wifi_states[i];
+        if (!st->used || !st->dev || !st->nif.link_up) continue;
+        wifi_dev_t* dev = st->dev;
+        netif_t* nif = &st->nif;
+        if (!dev->connected) {
+            if (st->online || st->online_probe) {
+                st->online = 0;
+                st->online_probe = 0;
+            }
+            continue;
+        }
+        /* Channel hopping for a scan would make a gateway ping time out;
+         * keep the last verified state until the radio settles again. */
+        if (st->mlme.scan_active || st->scanning) {
+            if (st->online_probe) {
+                st->online_probe = 0;
+                st->online_next_ns = now + 1000ULL * NET_MS;
+            }
+            continue;
+        }
+        if (st->online_probe) {
+            if (now - st->online_probe_ns < 1500ULL * NET_MS) continue;
+            uint32_t target = st->online_target;
+            int was_online = st->online;
+            st->online_probe = 0;
+            st->online_failures++;
+            st->online = 0;
+            st->last_error = -NEKO_ETIMEDOUT;
+            st->online_next_ns = now + 1000ULL * NET_MS;
+            if (was_online || st->online_failures == 1 ||
+                (st->online_failures % 5u) == 0u) {
+                wifi_probe_log_target("timeout waiting for ICMP reply from", target);
+                log_printf("[WIFI] network verify: failures=%u (will retry)\n",
+                           (unsigned)st->online_failures);
+            }
+            continue;
+        }
+        if (!nif->ip || !nif->netmask) {
+            st->online = 0;
+            st->online_next_ns = now + 300ULL * NET_MS;
+            continue;
+        }
+        if (now < st->online_next_ns) continue;
+
+        uint32_t targets[3];
+        int ntargets = 0;
+        if (nif->gateway) targets[ntargets++] = nif->gateway;
+        if (nif->dns1) targets[ntargets++] = nif->dns1;
+        targets[ntargets++] = 0xDF050505u; /* 223.5.5.5 fallback */
+        uint32_t target = st->online ? targets[0]
+                                     : targets[st->online_target_idx % (uint32_t)ntargets];
+        uint32_t hop = net_route_next_hop(nif, target);
+        if (!hop) hop = nif->gateway;
+        if (!hop) {
+            st->online_next_ns = now + 1000ULL * NET_MS;
+            continue;
+        }
+        uint8_t mac[6];
+        if (!net_arp_resolve(nif, hop, mac, now)) {
+            st->online_next_ns = now + 300ULL * NET_MS;
+            continue;
+        }
+        uint64_t token = ((uint64_t)0x57494649u << 32) |
+                         (uint64_t)(++g_wifi_probe_seq);
+        st->online_token = token;
+        st->online_target = target;
+        st->online_target_idx++;
+        st->online_probe_ns = now;
+        st->online_probe = 1;
+        st->online_attempts++;
+        st->online_next_ns = now + (st->online ? 15000ULL : 1000ULL) * NET_MS;
+        int rc = net_ping_send_raw(nif, nif->ip, target, mac, token);
+        if (rc == 0) {
+            if (st->online_attempts == 1 || (st->online_attempts % 20u) == 1u) {
+                wifi_probe_log_target("ICMP echo ->", target);
+                log_printf("[WIFI] network verify: attempt=%u SSID=%s iface=%s\n",
+                           (unsigned)st->online_attempts,
+                           dev->ssid[0] ? dev->ssid : "?",
+                           nif->name[0] ? nif->name : "wlan");
+            }
+        } else {
+            st->online_probe = 0;
+            st->online_next_ns = now + 1000ULL * NET_MS;
+            if (st->online_attempts == 1 || (st->online_attempts % 20u) == 1u) {
+                log_printf("[WIFI] network verify: ping TX failed (%d)\n", rc);
+            }
+        }
+    }
+}
+
+/* Called by the IPv4 ICMP input path for every Echo Reply. */
+void wifi_ping_reply(uint32_t src, uint64_t token) {
+    uint64_t now = cpu_monotonic_ns();
+    for (int i = 0; i < WIFI_MAX_DEVICES; i++) {
+        wifi_state_t* st = &g_wifi_states[i];
+        if (!st->used || !st->online_probe || st->online_token != token) continue;
+        if (src != st->online_target) continue;
+        uint64_t rtt_ns = now >= st->online_probe_ns ? now - st->online_probe_ns : 0;
+        uint32_t rtt_ms = (uint32_t)(rtt_ns / NET_MS);
+        st->online_probe = 0;
+        st->online = 1;
+        st->online_successes++;
+        st->last_error = 0;
+        st->online_next_ns = now + 15000ULL * NET_MS;
+        log_printf("[WIFI] network verify: ICMP reply from %u.%u.%u.%u in %u ms "
+                   "(SSID=%s) -> ONLINE\n",
+                   src >> 24, (src >> 16) & 255u, (src >> 8) & 255u, src & 255u,
+                   (unsigned)rtt_ms,
+                   st->dev && st->dev->ssid[0] ? st->dev->ssid : "?");
+        return;
+    }
 }

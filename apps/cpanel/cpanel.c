@@ -272,6 +272,19 @@ void cpanel_draw_toggle(const pxe_win_surface_t* surf, int x, int y, int w, int 
     pxe_draw_choice_btn(surf, x, y, w, h, label, active, 1);
 }
 
+/* Measure a NUL-terminated prefix of a display string with the same metrics
+ * pxe_draw_text_small() uses (TrueType ClearType when available, otherwise
+ * the 6/12px pixel font).  Do not assume 6px per ASCII char: the Wi-Fi
+ * password caret drifted away from the asterisks under the TTF font. */
+static int cpanel_prefix_width_small(const char* s, int bytes) {
+    if (!s || bytes <= 0) return 0;
+    char tmp[CPANEL_EDIT_MAX * 2 + 1];
+    if (bytes > (int)sizeof(tmp) - 1) bytes = (int)sizeof(tmp) - 1;
+    memcpy(tmp, s, (size_t)bytes);
+    tmp[bytes] = '\0';
+    return pxe_text_width_small(tmp);
+}
+
 void cpanel_draw_field(const pxe_win_surface_t* surf, int x, int y, int w, int h,
                        const cpanel_edit_t* e, int masked, int focused, int bad) {
     pxe_draw_bevel_box(surf, x, y, w, h, 1, PXE_COL_WHITE);
@@ -281,29 +294,31 @@ void cpanel_draw_field(const pxe_win_surface_t* surf, int x, int y, int w, int h
     }
     if (!e) return;
 
-    char disp[CPANEL_EDIT_MAX * 2];
+    char disp[CPANEL_EDIT_MAX * 2 + 1];
     int di = 0;
-    int cursor_px = 0;
+    int cursor_chars = 0;
     const char* p = e->text;
     int off = 0;
     while (*p) {
         const char* prev = p;
         uint32_t cp = utf8_decode_next(&p);
         int adv = (int)(p - prev);
-        int w_px = 0;
         if (masked) {
             if (di + 1 < (int)sizeof(disp)) disp[di++] = '*';
-            w_px = 6;
         } else {
             if (di + adv < (int)sizeof(disp)) {
-                for (int k = 0; k < adv; k++) disp[di++] = prev[k];
+                memcpy(disp + di, prev, (size_t)adv);
+                di += adv;
             }
-            w_px = (cp < 0x80u) ? 6 : 12;
         }
-        if (off < e->cursor) cursor_px += w_px;
+        (void)cp;
+        if (off < e->cursor) cursor_chars++;
         off += adv;
     }
     disp[di] = '\0';
+    int cursor_off = masked ? cursor_chars
+                            : (e->cursor < di ? e->cursor : di);
+    int cursor_px = cpanel_prefix_width_small(disp, cursor_off);
 
     int text_x = x + 5;
     int text_w = w - 10;
@@ -311,19 +326,37 @@ void cpanel_draw_field(const pxe_win_surface_t* surf, int x, int y, int w, int h
 
     int skip_px = 0;
     int skip_i = 0;
-    const char* q = disp;
-    while (*q && cursor_px - skip_px > text_w - 4) {
-        const char* prev = q;
-        uint32_t cp = utf8_decode_next(&q);
-        int adv = (int)(q - prev);
-        skip_px += (masked ? 6 : ((cp < 0x80u) ? 6 : 12));
-        skip_i += adv;
+    while (skip_i < di && cursor_px - skip_px > text_w - 4) {
+        const char* q = disp + skip_i;
+        (void)utf8_decode_next(&q);
+        int next = (int)(q - disp);
+        if (next <= skip_i) next = skip_i + 1;
+        skip_i = next;
+        skip_px = cpanel_prefix_width_small(disp, skip_i);
     }
 
-    const char* slice = disp + skip_i;
-    int ty = cpanel_text_y(y, h, (*slice ? slice : "A"), 1);
-    cpanel_draw_text_clipped(surf, text_x, ty, text_w, slice, PXE_COL_BLACK, 1);
-    (void)q;
+    /* Build the visible slice with real font metrics so the clipped right
+     * edge matches the caret calculations above. */
+    char vis[CPANEL_EDIT_MAX * 2 + 1];
+    int vi = 0;
+    const char* q = disp + skip_i;
+    while (*q) {
+        const char* prev = q;
+        (void)utf8_decode_next(&q);
+        int adv = (int)(q - prev);
+        if (vi + adv >= (int)sizeof(vis)) break;
+        memcpy(vis + vi, prev, (size_t)adv);
+        vi += adv;
+        vis[vi] = '\0';
+        if (cpanel_prefix_width_small(vis, vi) > text_w) {
+            vi -= adv;
+            vis[vi] = '\0';
+            break;
+        }
+    }
+    vis[vi] = '\0';
+    int ty = cpanel_text_y(y, h, vis[0] ? vis : "A", 1);
+    if (vis[0]) pxe_draw_text_small(surf, text_x, ty, vis, PXE_COL_BLACK);
 
     if (focused) {
         int cx = text_x + (cursor_px - skip_px);

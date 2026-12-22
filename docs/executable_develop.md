@@ -1,8 +1,8 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A453d`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A453e`）
 
-本指南对应当前 **`v26A453d`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+本指南对应当前 **`v26A453e`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
 
-> ⚠️ **先读：应用二进制兼容性（v26A453d）**
+> ⚠️ **先读：应用二进制兼容性（v26A453e）**
 >
 > **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
 > / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
@@ -15,7 +15,7 @@
 > 2. 重新编译你的源码（容器由 `sdk/tools/mkpxe.py` 重新打包）——不要复用旧的 `.pxe`；
 > 3. 若你的代码直接调用 `NEKO_SYSCALL_*` 或使用硬编码的结构体偏移/尺寸，改为使用
 >    `<pxe/*.h>` 的 libpxe 包装函数，并对所有 ABI 结构体先 `memset(&x, 0, sizeof x)`；
-> 4. 参考下文 §3.6 的“v26A415b → v26A453d 新增能力速查”把旧应用真正更新到新能力。
+> 4. 参考下文 §3.6 的“v26A415b → v26A453e 新增能力速查”把旧应用真正更新到新能力。
 >
 > `PXE_ABI_VERSION_1_0 (0x0100)` 是 `*.pxe` 容器格式版本，**不等于**应用/内核的完整兼容
 > 承诺。结构体只允许在尾部追加字段（旧字段偏移保持不变），因此必须用 `sizeof()` 并
@@ -204,7 +204,7 @@ row15 = ................
 - **用户态 .pth 库（classic / posix R3 均可链接）**：`.pth` 是 UTF-8 INI 文件（≤16 KiB，单行 ≤320 字节，最多 64 个扫描条目）。`pxe_theme_parse_file / pxe_theme_parse_buf / pxe_theme_serialize / pxe_theme_desc_validate / pxe_theme_desc_default / pxe_theme_builtin_desc / pxe_theme_builtin_name / pxe_theme_scan / pxe_theme_save_file / pxe_theme_delete_file / pxe_theme_dir / pxe_theme_path_for_name / pxe_theme_path_expand / pxe_theme_name_validate` 等；错误详情用 `pxe_theme_error_t`，扫描条目为 `pxe_theme_entry_t`（`kind` 为 `PXE_THEME_ITEM_BUILTIN / USER / BROKEN`）。
 - **文件对话框**：`int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts, char* out_path, size_t out_cap)`（`opts.mode` = `PXE_FDLG_OPEN (0)` / `PXE_FDLG_SAVE (1)`，可选 `title / initial_path / default_name / filter_label / filter_exts`（`;` 分隔、不带点，如 `"bmp;png;jpg"`）与 `zh`）。返回 1 = 已选择（`out_path` 写入完整路径）、0 = 取消、<0 = 错误。该调用会打开独立的模态 Windows 风格文件管理窗口，期间应用窗口事件循环阻塞直到对话框关闭。
 
-### 3.6 v26A415b → v26A453d 变更速查（升级旧应用必读）
+### 3.6 v26A415b → v26A453e 变更速查（升级旧应用必读）
 
 | 版本 | 新增 / 变化 | 头文件 |
 | :--- | :--- | :--- |
@@ -218,6 +218,7 @@ row15 = ................
 | v26A453b | API/ABI 无变化。NV43 修复 NV40_3D `DMA_*`（`0x0180..0x019C`）需经 RAMHT 句柄查找且 DMA 类为 `0x003D` 的实机故障、修复 `fp_blur_separable`/`fp_crystal_glass` 缺失目的寄存器与 `0x02BC` 空洞方法、3D 故障时重置/重绑 PFIFO+PGRAPH 2D 引擎并加 SMP 自旋锁；AR9280 修复 `AR_RXS8_KEY_MISS` 误丢弃全部未加密信标帧，新增 EEPROM（MAC/天线开关/链掩码）读取、`AR_PHY_CCA` 噪声底加载与 NF 校准及调谐后驻留计时 | `nvg7x.pdv`、`ar9280.pdv`、`net/wifi/mlme.c` |
 | v26A453c | API/ABI 无变化。控制面板 Wi-Fi 页适配内核异步扫描，轮询 `WIFI_SCAN_GET` 实时列出已发现热点并在切入页面时同步内核扫描缓存，`wifi_scan_*`/`wifi_get_status` 补齐 `g_net_lock` 并发保护；NV43 修复实机 `PGRAPH INVALID_STATE / DMA_WIDTH_B`（绑定全部 `DMA_COLOR1..3`/`VTXBUF1`/`FENCE`/`QUERY`、为 `COLOR1..3` 编程有效 64B pitch、初始化 `ANTI_ALIASING_CONTROL` 与 `TRANSFORM_TIMEOUT` 等静态状态、清除 `TEX_FORMAT`/`TEX_SWIZZLE` 的 NV30 专属位、修正 `COL1` 顶点输出 `o[2]`/`VP_RESULT_EN` bit1 并拆分诊断日志避免截断） | `cpanel.pxe`、`net/wifi`、`nvg7x.pdv` |
 | v26A453d | API/ABI 无变化。修复 v26A453c 引入的 Wi-Fi 状态查询自死锁：`net_get_info()` 已持 `g_net_lock`，AR9280 注册 `wlan#` 后桌面首帧读取网络状态会再次调用自动加锁的 `wifi_get_status()`，在显示桌面前冻结；新增 `wifi_get_status_locked()` 供持锁快照使用。AR9280 校正 EEPROM 状态寄存器协议错误位，并在 RTC 上电复位后先编程 PLL。未修复 6600LE 3D 加速 | `net/net_core.c`、`net/wifi/ieee80211_core.c`、`include/wifi.h`、`ar9280.pdv` |
+| v26A453e | API/ABI 结构体无布局变化。`NEKO_NET_CTRL_WIFI_STATUS` 的 `result` 改为状态位掩码（`PXE_WIFI_STATE_L2_CONNECTED` / `IPV4_READY` / `ONLINE` / `CONNECTING`，新增于 `pxe/sys.h`），`mode` 承载最近错误码，并返回 `ip/netmask/gateway/dns1/dns2`；控制面板 Wi-Fi 页仅在 `ONLINE`（ICMP ping 成功）后显示已连接。AR9280 补齐 TX 队列/描述符、2.4/5 GHz 速率与 MAC 定时寄存器、GTK 组播解密并修正 5 GHz 关联速率；修复 TrueType 字体下密码输入光标错位 | `net/wifi`、`ar9280.pdv`、`cpanel.pxe` |
 
 > 注：v26A410a 起，`NEKO_SYSCALL_*` 编号只允许在尾部追加（102 `FONT_GET_SHM`、103 `THEME_CTL` 等）。**不要直接写 syscall 编号**，请统一调用 libpxe 的 `pxe_*` 包装。
 > 自 v26A410a（Neko Browse v3 / POSIX runtime）之后，旧的 `*.pxe` 二进制不再保证能在当前内核启动；**请用当前 `sdk/` 重新编译**（详见本文开头的兼容性说明）。

@@ -123,14 +123,48 @@ static void wifi_set_status(cpanel_wifi_t* w, int kind, const char* text) {
     cpanel_strlcpy(w->status, sizeof(w->status), text, sizeof(w->status) - 1);
 }
 
-static void wifi_refresh_status(cpanel_wifi_t* w) {
+static int wifi_refresh_status(cpanel_wifi_t* w) {
     pxe_net_ctrl_t req;
     pxe_net_ctrl_init(&req, PXE_NET_CTRL_WIFI_STATUS);
-    if (pxe_net_ctrl(&req) < 0) return;
-    w->wifi_enabled = req.wifi_enabled ? 1 : 0;
+    if (pxe_net_ctrl(&req) < 0) return 0;
+
+    int enabled = req.wifi_enabled ? 1 : 0;
+    uint32_t state = req.result;
+    int err = (int32_t)req.mode;
     char ssid[33];
     cpanel_strlcpy(ssid, sizeof(ssid), req.ssid, sizeof(req.ssid) - 1);
+
+    int changed = 0;
+    if (enabled != w->wifi_enabled || state != w->link_state ||
+        err != w->last_error || req.ip != w->iface_ip ||
+        req.netmask != w->iface_netmask || req.gateway != w->iface_gateway ||
+        req.dns1 != w->iface_dns1 || req.dns2 != w->iface_dns2 ||
+        (w->connected && (req.rssi != w->connected_rssi ||
+                          req.channel != w->connected_channel))) {
+        changed = 1;
+    }
+    w->wifi_enabled = enabled;
+    w->link_state = state;
+    w->last_error = err;
+    w->connecting = (state & PXE_WIFI_STATE_CONNECTING) ? 1 : 0;
+    w->iface_ip = req.ip;
+    w->iface_netmask = req.netmask;
+    w->iface_gateway = req.gateway;
+    w->iface_dns1 = req.dns1;
+    w->iface_dns2 = req.dns2;
     if (ssid[0]) {
+        if (strcmp(w->target_ssid, ssid) != 0) changed = 1;
+        cpanel_strlcpy(w->target_ssid, sizeof(w->target_ssid),
+                       ssid, sizeof(ssid) - 1);
+        w->have_target = 1;
+    }
+
+    /* Only ONLINE (ICMP ping verified) is considered "connected".  The
+     * kernel reports L2 association and IPv4 separately; showing success as
+     * soon as WIFI_CONNECT returned was the v26A453d false-positive bug. */
+    int online = (state & PXE_WIFI_STATE_ONLINE) != 0;
+    if (online && ssid[0]) {
+        if (!w->connected || strcmp(w->connected_ssid, ssid) != 0) changed = 1;
         w->connected = 1;
         cpanel_strlcpy(w->connected_ssid, sizeof(w->connected_ssid),
                        ssid, sizeof(ssid) - 1);
@@ -138,9 +172,144 @@ static void wifi_refresh_status(cpanel_wifi_t* w) {
         w->connected_channel = req.channel;
         w->connected_security = req.security;
     } else {
+        if (w->connected) changed = 1;
         w->connected = 0;
         w->connected_ssid[0] = '\0';
     }
+    return changed;
+}
+
+static void wifi_ip_text(uint32_t ip, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (ip) cpanel_format_ipv4(ip, out, cap);
+}
+
+/* Update the bottom status text only on real state transitions so scan and
+ * action messages are not overwritten every poll. */
+static int wifi_apply_state_message(cpanel_wifi_t* w, uint32_t old_state,
+                                    int old_error) {
+    uint32_t state = w->link_state;
+    if (state == old_state && w->last_error == old_error) return 0;
+    char ip[24];
+    wifi_ip_text(w->iface_ip, ip, sizeof(ip));
+    const char* ssid = w->connected_ssid[0] ? w->connected_ssid
+                                            : (w->target_ssid[0] ? w->target_ssid : "?");
+    char msg[192];
+    int kind = 0;
+    if (!w->wifi_enabled) {
+        snprintf(msg, sizeof(msg), "%s", w->zh ? "Wi-Fi 已关闭。" : "Wi-Fi is off.");
+    } else if (state & PXE_WIFI_STATE_ONLINE) {
+        if (ip[0]) {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "Wi-Fi 已连接并通过 ICMP ping 验证：%s (IP %s)。"
+                           : "Wi-Fi connected and ICMP-verified: %s (IP %s).",
+                     ssid, ip);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "Wi-Fi 已连接并通过 ICMP ping 验证：%s。"
+                           : "Wi-Fi connected and ICMP-verified: %s.",
+                     ssid);
+        }
+        kind = 1;
+    } else if (state & PXE_WIFI_STATE_L2_CONNECTED) {
+        if (state & PXE_WIFI_STATE_IPV4_READY) {
+            if (w->last_error < 0) {
+                snprintf(msg, sizeof(msg),
+                         w->zh ? "已关联 %s 并获取 IP %s，但 ping 验证失败 (错误 %d)。"
+                               : "Associated to %s with IP %s, but ping verification failed (%d).",
+                         ssid, ip[0] ? ip : "?", w->last_error);
+                kind = 2;
+            } else {
+                snprintf(msg, sizeof(msg),
+                         w->zh ? "已关联 %s 并获取 IP %s，正在等待 ICMP ping 验证..."
+                               : "Associated to %s with IP %s; waiting for ICMP ping verification...",
+                         ssid, ip[0] ? ip : "?");
+            }
+        } else {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "已关联 %s，正在通过 DHCP 获取 IP..."
+                           : "Associated to %s; waiting for a DHCP address...",
+                     ssid);
+        }
+    } else if (state & PXE_WIFI_STATE_CONNECTING) {
+        snprintf(msg, sizeof(msg),
+                 w->zh ? "正在连接 %s：认证 / 关联 / RSN 握手中..."
+                       : "Connecting to %s: auth / assoc / RSN handshake...",
+                 ssid);
+    } else if (old_state & PXE_WIFI_STATE_CONNECTING) {
+        if (w->last_error < 0) {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "连接 %s 失败 (错误 %d)。"
+                           : "Connection to %s failed (error %d).",
+                     ssid, w->last_error);
+            kind = 2;
+        } else {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "连接 %s 已取消或断开。" : "Connection to %s was cancelled or dropped.",
+                     ssid);
+            kind = 2;
+        }
+    } else if (old_state & (PXE_WIFI_STATE_ONLINE | PXE_WIFI_STATE_L2_CONNECTED)) {
+        snprintf(msg, sizeof(msg), "%s", w->zh ? "Wi-Fi 连接已断开。" : "Wi-Fi disconnected.");
+        kind = 2;
+    } else {
+        return 0;
+    }
+    wifi_set_status(w, kind, msg);
+    return 1;
+}
+
+static void wifi_connection_line(const cpanel_wifi_t* w, char* out, size_t cap,
+                                 uint32_t* color) {
+    char ip[24];
+    wifi_ip_text(w->iface_ip, ip, sizeof(ip));
+    const char* ssid = w->connected_ssid[0] ? w->connected_ssid
+                                            : (w->target_ssid[0] ? w->target_ssid : "?");
+    uint32_t col = PXE_COL_DARK_GRAY;
+    if (!w->wifi_enabled) {
+        snprintf(out, cap, "%s", w->zh ? "Wi-Fi 已关闭" : "Wi-Fi is off");
+        col = PXE_COL_BROWN;
+    } else if (w->link_state & PXE_WIFI_STATE_ONLINE) {
+        if (ip[0]) {
+            snprintf(out, cap,
+                     w->zh ? "已连接: %s (IP %s, 信号 %d dBm, 信道 %u, ping 成功)"
+                           : "Connected: %s (IP %s, %d dBm, ch %u, ping OK)",
+                     ssid, ip, (int)w->connected_rssi,
+                     (unsigned)w->connected_channel);
+        } else {
+            snprintf(out, cap,
+                     w->zh ? "已连接: %s (信号 %d dBm, 信道 %u, ping 成功)"
+                           : "Connected: %s (%d dBm, ch %u, ping OK)",
+                     ssid, (int)w->connected_rssi,
+                     (unsigned)w->connected_channel);
+        }
+        col = PXE_COL_DARK_GREEN;
+    } else if (w->link_state & PXE_WIFI_STATE_L2_CONNECTED) {
+        if (w->link_state & PXE_WIFI_STATE_IPV4_READY) {
+            snprintf(out, cap,
+                     w->zh ? "网络验证中: %s (IP %s, 等待 ping 响应)"
+                           : "Verifying network: %s (IP %s, waiting for ping)",
+                     ssid, ip[0] ? ip : "?");
+        } else {
+            snprintf(out, cap,
+                     w->zh ? "正在获取 IP: %s (已关联，等待 DHCP)"
+                           : "Getting IP: %s (associated, waiting for DHCP)",
+                     ssid);
+        }
+        col = PXE_COL_DARK_BLUE;
+    } else if (w->link_state & PXE_WIFI_STATE_CONNECTING) {
+        snprintf(out, cap, w->zh ? "正在连接: %s ..." : "Connecting: %s ...", ssid);
+        col = PXE_COL_DARK_BLUE;
+    } else if (w->last_error < 0 && w->target_ssid[0]) {
+        snprintf(out, cap,
+                 w->zh ? "连接失败: %s (错误 %d)" : "Connection failed: %s (error %d)",
+                 ssid, w->last_error);
+        col = PXE_COL_DARK_RED;
+    } else {
+        snprintf(out, cap, "%s", w->zh ? "未连接" : "Not connected");
+    }
+    if (color) *color = col;
 }
 
 static void wifi_refresh_known(cpanel_wifi_t* w) {
@@ -206,6 +375,7 @@ void cpanel_wifi_init(cpanel_wifi_t* w, int zh) {
     wifi_refresh_status(w);
     wifi_refresh_known(w);
     wifi_sync_scan_state(w);
+    w->status_poll_ns = pxe_get_time_ns();
 }
 
 void cpanel_wifi_on_show(cpanel_wifi_t* w) {
@@ -214,9 +384,13 @@ void cpanel_wifi_on_show(cpanel_wifi_t* w) {
     if (w->known_count > 0 && w->known_sel >= 0 && w->known_sel < w->known_count) {
         cpanel_strlcpy(keep, sizeof(keep), w->known[w->known_sel].ssid, sizeof(keep) - 1);
     }
-    wifi_refresh_status(w);
+    uint32_t old_state = w->link_state;
+    int old_error = w->last_error;
+    (void)wifi_refresh_status(w);
+    wifi_apply_state_message(w, old_state, old_error);
     wifi_refresh_known_select(w, keep);
     wifi_sync_scan_state(w);
+    w->status_poll_ns = pxe_get_time_ns();
 }
 
 static void wifi_add_ap(cpanel_wifi_t* w, const pxe_net_ctrl_t* req) {
@@ -256,6 +430,7 @@ static void wifi_sort_aps(cpanel_wifi_t* w) {
 
 #define WIFI_SCAN_POLL_NS     150000000ULL   /* 150 ms between kernel polls */
 #define WIFI_SCAN_TIMEOUT_NS  25000000000ULL /* 25 s safety timeout */
+#define WIFI_STATUS_POLL_NS   200000000ULL   /* WIFI_STATUS progress poll */
 
 static void wifi_finish_scan(cpanel_wifi_t* w) {
     w->scanning = 0;
@@ -391,12 +566,21 @@ static void wifi_start_scan(cpanel_wifi_t* w) {
 }
 
 int cpanel_wifi_tick(cpanel_wifi_t* w) {
-    if (!w->scanning) return 0;
+    int dirty = 0;
     uint64_t now = pxe_get_time_ns();
+    if (w->status_poll_ns == 0 || now < w->status_poll_ns ||
+        now - w->status_poll_ns >= WIFI_STATUS_POLL_NS) {
+        w->status_poll_ns = now;
+        uint32_t old_state = w->link_state;
+        int old_error = w->last_error;
+        if (wifi_refresh_status(w)) dirty = 1;
+        if (wifi_apply_state_message(w, old_state, old_error)) dirty = 1;
+    }
+    if (!w->scanning) return dirty;
     if (w->scan_last_poll_ns != 0 &&
         now >= w->scan_last_poll_ns &&
         now - w->scan_last_poll_ns < WIFI_SCAN_POLL_NS) {
-        return 0;
+        return dirty;
     }
     w->scan_last_poll_ns = now;
 
@@ -427,7 +611,7 @@ int cpanel_wifi_tick(cpanel_wifi_t* w) {
         wifi_set_status(w, 0, msg);
         return 1;
     }
-    return 0;
+    return dirty;
 }
 
 static void wifi_toggle_enabled(cpanel_wifi_t* w) {
@@ -443,6 +627,15 @@ static void wifi_toggle_enabled(cpanel_wifi_t* w) {
             w->scanning = 0;
             w->connected = 0;
             w->connected_ssid[0] = '\0';
+            w->connecting = 0;
+            w->link_state = 0;
+            w->last_error = 0;
+            w->have_target = 0;
+            w->target_ssid[0] = '\0';
+            w->iface_ip = w->iface_netmask = w->iface_gateway = 0;
+            w->iface_dns1 = w->iface_dns2 = 0;
+        } else {
+            (void)wifi_refresh_status(w);
         }
         wifi_set_status(w, 1, want ? (w->zh ? "Wi-Fi 已开启。" : "Wi-Fi enabled.")
                                    : (w->zh ? "Wi-Fi 已关闭。" : "Wi-Fi disabled."));
@@ -489,21 +682,23 @@ static void wifi_do_connect(cpanel_wifi_t* w) {
     int rc = pxe_net_ctrl(&req);
     char msg[192];
     if (rc >= 0) {
+        uint32_t old_state = w->link_state;
+        int old_error = w->last_error;
         wifi_close_modal(w);
-        wifi_refresh_status(w);
-        if (!w->connected) {
-            w->connected = 1;
-            cpanel_strlcpy(w->connected_ssid, sizeof(w->connected_ssid),
-                           ap.ssid, sizeof(ap.ssid) - 1);
-            w->connected_rssi = ap.rssi;
-            w->connected_channel = ap.channel;
-            w->connected_security = ap.security;
+        w->connecting = 1;
+        w->last_error = 0;
+        w->have_target = 1;
+        cpanel_strlcpy(w->target_ssid, sizeof(w->target_ssid),
+                       ap.ssid, sizeof(ap.ssid) - 1);
+        (void)wifi_refresh_status(w);
+        if (!wifi_apply_state_message(w, old_state, old_error)) {
+            snprintf(msg, sizeof(msg),
+                     w->zh ? "正在连接 %s：认证 / 关联 / RSN 握手中，等待 ping 验证..."
+                           : "Connecting to %s: auth / assoc / RSN handshake, waiting for ping...",
+                     ap.ssid);
+            wifi_set_status(w, 0, msg);
         }
-        snprintf(msg, sizeof(msg),
-                 w->zh ? "已提交连接 %s 的请求。" : "Connection request sent for %s.",
-                 ap.ssid);
-        wifi_set_status(w, 1, msg);
-        wifi_refresh_known_select(w, w->connected_ssid);
+        wifi_refresh_known_select(w, ap.ssid);
     } else {
         snprintf(w->modal_msg, sizeof(w->modal_msg),
                  w->zh ? "连接失败 (错误 %d)。" : "Connect failed (error %d).", rc);
@@ -619,22 +814,9 @@ void cpanel_wifi_render(cpanel_wifi_t* w, const pxe_win_surface_t* surf) {
 
     /* Connection status line */
     {
-        char st[160];
+        char st[192];
         uint32_t col = PXE_COL_DARK_GRAY;
-        if (!w->wifi_enabled) {
-            snprintf(st, sizeof(st), "%s", w->zh ? "Wi-Fi 已关闭" : "Wi-Fi is off");
-            col = PXE_COL_BROWN;
-        } else if (w->connected && w->connected_ssid[0]) {
-            snprintf(st, sizeof(st),
-                     w->zh ? "已连接: %s (信号 %d dBm, 信道 %u)"
-                           : "Connected: %s (%d dBm, ch %u)",
-                     w->connected_ssid, (int)w->connected_rssi,
-                     (unsigned)w->connected_channel);
-            col = PXE_COL_DARK_GREEN;
-        } else {
-            snprintf(st, sizeof(st), "%s", w->zh ? "未连接" : "Not connected");
-            col = PXE_COL_DARK_GRAY;
-        }
+        wifi_connection_line(w, st, sizeof(st), &col);
         cpanel_draw_text_clipped(surf, 10, WIFI_STATUS_Y, surf->width - 20,
                                  st, col, 1);
     }

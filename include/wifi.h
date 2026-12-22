@@ -101,6 +101,13 @@ typedef struct {
     int      connecting;
     int      last_error;
     uint16_t status;
+    /* v26A453e: appended kernel-internal fields (not a userspace ABI). */
+    int      online;      /* ICMP echo probe to the gateway succeeded */
+    uint32_t ip;
+    uint32_t netmask;
+    uint32_t gateway;
+    uint32_t dns1;
+    uint32_t dns2;
 } wifi_status_t;
 
 void wifi_init(void);
@@ -124,6 +131,8 @@ int  wifi_get_status(wifi_status_t* out);
  * wifi_get_status() while holding the lock self-deadlocks the ticket
  * spinlock (net_get_info()'s snapshot path runs under that lock). */
 int  wifi_get_status_locked(wifi_status_t* out);
+void wifi_connectivity_tick_all(uint64_t now);
+void wifi_ping_reply(uint32_t src, uint64_t token);
 void wifi_forget(const char* ssid);
 int  wifi_derive_pmk(const char* password, const uint8_t* ssid, uint8_t ssid_len,
                      uint8_t pmk[32]);

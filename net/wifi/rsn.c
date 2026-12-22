@@ -746,6 +746,23 @@ int rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
     const uint8_t* ccmp = frame + hdr_len;
     if (!(ccmp[3] & 0x20)) return -NEKO_EINVAL;
     int key_id = ccmp[3] & 0x03;
+    /* Broadcast/multicast frames from the AP use the group temporal key
+     * (GTK) delivered in M3 or the group-key handshake; unicast frames use
+     * the pairwise TK.  DHCP Offer/Ack (client sets the broadcast flag) and
+     * other group traffic arrive encrypted with the GTK. */
+    int group = (frame[4] & 0x01) != 0;
+    const uint8_t* ckey = r->tk;
+    if (group) {
+        if (r->gtk_len < 16) {
+            if (!r->gtk_miss_logged) {
+                r->gtk_miss_logged = 1;
+                log_printf("[WIFI] RSN: group frame before GTK installed "
+                           "(keyid=%d) - dropped\n", key_id);
+            }
+            return -NEKO_ENOTCONN;
+        }
+        ckey = r->gtk;
+    }
     uint64_t pn = (uint64_t)ccmp[0] | ((uint64_t)ccmp[1] << 8) |
                   ((uint64_t)ccmp[4] << 16) | ((uint64_t)ccmp[5] << 24) |
                   ((uint64_t)ccmp[6] << 32) | ((uint64_t)ccmp[7] << 40);
@@ -760,9 +777,17 @@ int rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
     if (payload_len > sizeof(plain)) return -NEKO_EINVAL;
     uint8_t nonce[13];
     ccmp_make_nonce(frame + 10, pn, priority, nonce);
-    if (ccmp_ccm_decrypt(r->tk, nonce, aad, aad_len, frame + hdr_len + 8,
+    if (ccmp_ccm_decrypt(ckey, nonce, aad, aad_len, frame + hdr_len + 8,
                          payload_len, frame + len - 8, plain,
                          sizeof(plain)) != 0) {
+        r->rx_decrypt_errors++;
+        if (r->rx_decrypt_errors == 1 ||
+            (r->rx_decrypt_errors % 16u) == 0u) {
+            log_printf("[WIFI] RSN: CCMP decrypt failed (%s keyid=%d "
+                       "len=%u errors=%u)\n",
+                       group ? "group" : "pairwise", key_id,
+                       (unsigned)len, (unsigned)r->rx_decrypt_errors);
+        }
         return -NEKO_EPERM;
     }
     r->rx_pn[key_id] = pn;
@@ -906,7 +931,9 @@ void rsn_4way_start_pmk(wifi_dev_t* dev, const uint8_t pmk[32],
     memcpy(r->ssid, ssid_copy, 33);
     r->ssid_len = slen;
     r->rsn_ie_len = (uint8_t)rsn_build_ie(sec, r->rsn_ie, sizeof(r->rsn_ie));
-    rsn_handshake_begin(dev);
+    /* The actual 4-way handshake starts after the association response;
+     * starting its timeout here produced a spurious "RSN handshake timeout"
+     * while the MLME was still authenticating/associating. */
 }
 
 void rsn_reset(wifi_dev_t* dev) {
@@ -935,14 +962,19 @@ void rsn_tick(wifi_dev_t* dev, uint64_t now) {
     if (!st) return;
     rsn_state_t* r = &st->rsn;
     if (!r->active || r->state == RSN_STATE_DONE) return;
+    if (st->mlme.phase != MLME_WAIT_M1) return;
     if (now < r->deadline_ns) return;
+    int fail_state = (int)r->state;
     r->active = 0;
     r->state = RSN_STATE_IDLE;
     r->keys_installed = 0;
     r->handshake_failures++;
     st->last_error = -NEKO_ETIMEDOUT;
-    log_printf("[WIFI] RSN handshake timeout on %s\n",
-               dev->driver[0] ? dev->driver : "wifi");
+    log_printf("[WIFI] RSN handshake timeout on %s (state=%d m1=%u m2=%u m3=%u m4=%u)\n",
+               dev->driver[0] ? dev->driver : "wifi", fail_state,
+               (unsigned)r->m1_count, (unsigned)r->m2_count,
+               (unsigned)r->m3_count, (unsigned)r->m4_count);
+    mlme_fail_connection(dev, -NEKO_ETIMEDOUT);
 }
 
 static int rsn_send_eapol(wifi_dev_t* dev, const uint8_t* eapol, size_t len) {
@@ -1009,6 +1041,9 @@ static void rsn_handle_m1(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     wifi_state_t* st = wifi_state_for_dev(dev);
     if (!st) return;
     rsn_state_t* r = &st->rsn;
+    log_printf("[WIFI] RSN M1 rx keyinfo=0x%04x replay=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+               (unsigned)key_info, eapol[9], eapol[10], eapol[11], eapol[12],
+               eapol[13], eapol[14], eapol[15], eapol[16]);
     const uint8_t* nonce = eapol + 17;
     const uint8_t* replay = eapol + 9;
     uint8_t rsn_ie[64];
@@ -1046,7 +1081,12 @@ static void rsn_handle_m1(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     r->state = RSN_STATE_WAIT_M3;
     r->active = 1;
     r->deadline_ns = cpu_monotonic_ns() + 4500ULL * NET_MS;
-    rsn_send_eapol(dev, msg, total);
+    int tx_rc = rsn_send_eapol(dev, msg, total);
+    if (tx_rc != 0) {
+        log_printf("[WIFI] RSN: M2 TX failed (%d) - AP will retransmit M1\n", tx_rc);
+    } else {
+        log_printf("[WIFI] RSN M2 tx (rsn_ie=%u bytes)\n", (unsigned)rsn_ie_len);
+    }
     (void)len;
 }
 
@@ -1058,6 +1098,8 @@ static void rsn_handle_m3(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     if (r->state != RSN_STATE_WAIT_M3 && r->state != RSN_STATE_DONE) return;
     int version = key_info & WIFI_KEY_INFO_VERSION_MASK;
     if (rsn_verify_mic(r, eapol, len, version, eapol + 81) != 0) {
+        log_printf("[WIFI] RSN M3 MIC verify failed (keyinfo=0x%04x ver=%d)\n",
+                   (unsigned)key_info, version);
         return;
     }
     /* Replay counter check: accept retransmission of the current M3. */
@@ -1083,16 +1125,8 @@ static void rsn_handle_m3(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     }
     rsn_parse_key_data(r, plain, (size_t)plain_len);
     memcpy(r->replay_ctr, eapol + 9, 8);
-    rsn_install_keys(dev);
-    dev->connected = 1;
-    dev->rssi = st->mlme.last_rssi;
-    st->connecting = 0;
-    st->last_error = 0;
-    st->last_status = 0;
-    st->connected_ns = cpu_monotonic_ns();
-    memcpy(dev->ssid, st->mlme.ssid, 33);
-    dev->ssid_len = st->mlme.ssid_len;
-    dev->security = st->target_security;
+    log_printf("[WIFI] RSN M3 rx keyinfo=0x%04x kd=%u gtk_len=%d\n",
+               (unsigned)key_info, (unsigned)kd_len, r->gtk_len);
     /* Build and send M4. */
     uint8_t msg[128];
     memset(msg, 0, sizeof(msg));
@@ -1108,8 +1142,22 @@ static void rsn_handle_m3(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
     rsn_compute_mic(r, msg, 99, version, mic);
     memcpy(msg + 81, mic, 16);
     r->m4_count++;
-    rsn_send_eapol(dev, msg, 99);
-    log_printf("[WIFI] RSN 4-way handshake complete (SSID=%s)\n",
+    int tx_rc = rsn_send_eapol(dev, msg, 99);
+    if (tx_rc != 0) {
+        log_printf("[WIFI] RSN: M4 TX failed (%d) - M3 will be retried\n", tx_rc);
+        return;
+    }
+    rsn_install_keys(dev);
+    dev->connected = 1;
+    dev->rssi = st->mlme.last_rssi;
+    st->connecting = 0;
+    st->last_error = 0;
+    st->last_status = 0;
+    st->connected_ns = cpu_monotonic_ns();
+    memcpy(dev->ssid, st->mlme.ssid, 33);
+    dev->ssid_len = st->mlme.ssid_len;
+    dev->security = st->target_security;
+    log_printf("[WIFI] RSN 4-way handshake complete (SSID=%s, M4 tx)\n",
                st->mlme.ssid[0] ? st->mlme.ssid : "?");
 }
 
@@ -1118,8 +1166,13 @@ static void rsn_handle_group_m1(wifi_dev_t* dev, const uint8_t* eapol,
     wifi_state_t* st = wifi_state_for_dev(dev);
     if (!st) return;
     rsn_state_t* r = &st->rsn;
+    log_printf("[WIFI] RSN group-key message rx keyinfo=0x%04x\n",
+               (unsigned)key_info);
     int version = key_info & WIFI_KEY_INFO_VERSION_MASK;
-    if (rsn_verify_mic(r, eapol, len, version, eapol + 81) != 0) return;
+    if (rsn_verify_mic(r, eapol, len, version, eapol + 81) != 0) {
+        log_printf("[WIFI] RSN group-key MIC verify failed\n");
+        return;
+    }
     uint16_t kd_len = wifi_be16(eapol + 97);
     if ((size_t)kd_len + 99 > len) return;
     uint8_t plain[256];
@@ -1147,7 +1200,13 @@ static void rsn_handle_group_m1(wifi_dev_t* dev, const uint8_t* eapol,
     uint8_t mic[16];
     rsn_compute_mic(r, msg, 99, version, mic);
     memcpy(msg + 81, mic, 16);
-    rsn_send_eapol(dev, msg, 99);
+    int tx_rc = rsn_send_eapol(dev, msg, 99);
+    if (tx_rc != 0) {
+        log_printf("[WIFI] RSN: group-key ACK TX failed (%d)\n", tx_rc);
+    } else {
+        log_printf("[WIFI] RSN group-key ACK tx (gtk_len=%d keyid=%d)\n",
+                   r->gtk_len, r->gtk_key_id);
+    }
 }
 
 int rsn_rx_eapol(wifi_dev_t* dev, const uint8_t* frame, size_t len) {

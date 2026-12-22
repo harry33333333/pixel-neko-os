@@ -8,10 +8,9 @@
 #include "log.h"
 #include "string.h"
 
-/* AR9280 currently performs passive scanning only (TX/probe requests are not
- * implemented yet).  Dwell longer than the 102.4 ms beacon interval so each
- * channel is guaranteed to hear a beacon even after the driver's channel
- * switch/radio settle time. */
+/* Dwell longer than the 102.4 ms beacon interval so each channel is
+ * guaranteed to hear a beacon even after the driver's channel switch/radio
+ * settle time.  Active probe requests are sent as well (v26A453e AR9280 TX). */
 #define WIFI_SCAN_DWELL_MS        180
 #define WIFI_SCAN_TUNE_MS         35
 #define WIFI_SCAN_PROBE2_OFFSET   45
@@ -26,6 +25,8 @@
 
 static const uint8_t wifi_rates_basic[] = { 0x82, 0x84, 0x8b, 0x96 };
 static const uint8_t wifi_rates_ext[] = { 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c };
+/* 802.11a OFDM rates (6/9/12/18/24/36/48/54 Mbps), basic rates flagged. */
+static const uint8_t wifi_rates_5g[] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
 
 static const uint8_t wifi_5g_channels[] = {
     36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
@@ -40,6 +41,46 @@ static uint16_t wifi_channel_to_freq(uint16_t channel) {
         /* 6 GHz channel numbering overlaps 2.4 GHz; caller usually knows. */
     }
     return 0;
+}
+
+static int mlme_channel_is_5g(uint16_t channel) {
+    return channel >= 36;
+}
+
+/* Append supported-rates IEs without exceeding the frame capacity.  The
+ * first IE carries up to 8 rates, the rest go into Extended Supported Rates
+ * (same layout the APs advertise, and mandatory for 5 GHz association). */
+static size_t mlme_append_rates(uint8_t* f, size_t pos, size_t cap,
+                                const uint8_t* rates, int nr) {
+    if (!f || !rates || nr <= 0) return pos;
+    int first = nr > 8 ? 8 : nr;
+    if (pos + 2u + (size_t)first <= cap) {
+        f[pos++] = WIFI_IE_RATES;
+        f[pos++] = (uint8_t)first;
+        memcpy(f + pos, rates, (size_t)first);
+        pos += (size_t)first;
+    }
+    int ext = nr - first;
+    if (ext > 0 && pos + 2u + (size_t)ext <= cap) {
+        f[pos++] = WIFI_IE_EXT_RATES;
+        f[pos++] = (uint8_t)ext;
+        memcpy(f + pos, rates + first, (size_t)ext);
+        pos += (size_t)ext;
+    }
+    return pos;
+}
+
+static size_t mlme_append_default_rates(uint8_t* f, size_t pos, size_t cap,
+                                        int is_5g) {
+    if (is_5g) {
+        return mlme_append_rates(f, pos, cap, wifi_rates_5g,
+                                 (int)sizeof(wifi_rates_5g));
+    }
+    uint8_t all[sizeof(wifi_rates_basic) + sizeof(wifi_rates_ext)];
+    memcpy(all, wifi_rates_basic, sizeof(wifi_rates_basic));
+    memcpy(all + sizeof(wifi_rates_basic), wifi_rates_ext,
+           sizeof(wifi_rates_ext));
+    return mlme_append_rates(f, pos, cap, all, (int)sizeof(all));
 }
 
 /* ------------------------------------------------------------------ */
@@ -233,9 +274,14 @@ static void mlme_update_bss(wifi_state_t* st, const uint8_t* frame, size_t len,
         parsed.security = NEKO_WIFI_SEC_WPA2_PSK;
     }
     if (parsed.rate_count == 0) {
-        static const uint8_t def_rates[] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24 };
-        memcpy(parsed.rates, def_rates, sizeof(def_rates));
-        parsed.rate_count = sizeof(def_rates);
+        if (mlme_channel_is_5g(parsed.channel)) {
+            memcpy(parsed.rates, wifi_rates_5g, sizeof(wifi_rates_5g));
+            parsed.rate_count = (uint8_t)sizeof(wifi_rates_5g);
+        } else {
+            static const uint8_t def_rates[] = { 0x82,0x84,0x8b,0x96,0x0c,0x12,0x18,0x24 };
+            memcpy(parsed.rates, def_rates, sizeof(def_rates));
+            parsed.rate_count = (uint8_t)sizeof(def_rates);
+        }
     }
     wifi_bss_t* slot = mlme_bss_slot(st, bssid);
     /* Preserve a previously learned SSID if this frame used a hidden SSID. */
@@ -292,6 +338,10 @@ static void mlme_fill_hdr(uint8_t* f, uint8_t subtype, const uint8_t* addr1,
 static void mlme_send_probe_request(wifi_dev_t* dev, const uint8_t* ssid,
                                     uint8_t ssid_len) {
     static const uint8_t bcast[6] = { 0xff,0xff,0xff,0xff,0xff,0xff };
+    wifi_state_t* st = wifi_state_for_dev(dev);
+    uint16_t ch = (st && st->mlme.scan_active && st->mlme.scan_channel)
+                      ? st->mlme.scan_channel : (uint16_t)dev->channel;
+    int is5g = mlme_channel_is_5g(ch);
     uint8_t f[128];
     mlme_fill_hdr(f, WIFI_ST_PROBE_REQ, bcast, dev->mac, bcast);
     size_t pos = 24;
@@ -299,15 +349,7 @@ static void mlme_send_probe_request(wifi_dev_t* dev, const uint8_t* ssid,
     f[pos++] = WIFI_IE_SSID;
     f[pos++] = ssid_len;
     if (ssid_len) { memcpy(f + pos, ssid, ssid_len); pos += ssid_len; }
-    f[pos++] = WIFI_IE_RATES;
-    f[pos++] = sizeof(wifi_rates_basic);
-    memcpy(f + pos, wifi_rates_basic, sizeof(wifi_rates_basic));
-    pos += sizeof(wifi_rates_basic);
-    f[pos++] = WIFI_IE_EXT_RATES;
-    f[pos++] = sizeof(wifi_rates_ext);
-    memcpy(f + pos, wifi_rates_ext, sizeof(wifi_rates_ext));
-    pos += sizeof(wifi_rates_ext);
-    wifi_state_t* st = wifi_state_for_dev(dev);
+    pos = mlme_append_default_rates(f, pos, sizeof(f), is5g);
     if (st) st->mlme.tx_mgmt_probe++;
     (void)wifi_tx_mgmt_frame(dev, f, pos, 2);
 }
@@ -322,7 +364,11 @@ static void mlme_send_auth(wifi_dev_t* dev) {
     wifi_put_le16(f + 26, 1);
     wifi_put_le16(f + 28, 0);
     st->mlme.tx_mgmt_auth++;
-    (void)wifi_tx_mgmt_frame(dev, f, sizeof(f), 2);
+    int rc = wifi_tx_mgmt_frame(dev, f, sizeof(f), 2);
+    log_printf("[WIFI] auth tx bssid=%02x:%02x:%02x:%02x:%02x:%02x try=%u rc=%d\n",
+               st->mlme.bssid[0], st->mlme.bssid[1], st->mlme.bssid[2],
+               st->mlme.bssid[3], st->mlme.bssid[4], st->mlme.bssid[5],
+               (unsigned)(st->mlme.auth_tries ? st->mlme.auth_tries : 1), rc);
 }
 
 static void mlme_send_assoc_req(wifi_dev_t* dev) {
@@ -331,37 +377,39 @@ static void mlme_send_assoc_req(wifi_dev_t* dev) {
     uint8_t f[256];
     memset(f, 0, sizeof(f));
     mlme_fill_hdr(f, WIFI_ST_ASSOC_REQ, st->mlme.bssid, dev->mac, st->mlme.bssid);
+    int is5g = mlme_channel_is_5g(st->mlme.channel);
     size_t pos = 24;
-    uint16_t cap = (uint16_t)(WIFI_CAP_ESS | WIFI_CAP_SHORT_PREAMBLE |
-                              WIFI_CAP_SHORT_SLOT);
+    uint16_t cap = WIFI_CAP_ESS;
     if (st->mlme.security != NEKO_WIFI_SEC_OPEN) cap |= WIFI_CAP_PRIVACY;
-    if (st->mlme.rate_count > 0) {
-        int has_ofdm = 0;
-        for (int i = 0; i < st->mlme.rate_count; i++) {
-            if ((st->mlme.rates[i] & 0x7f) > 22) has_ofdm = 1;
-        }
-        if (has_ofdm) cap |= WIFI_CAP_SHORT_SLOT;
-    }
+    /* Deliberately omit SHORT_PREAMBLE / SHORT_SLOT: the driver programs
+     * long-preamble CCK and 20 us (2.4 GHz) / 9 us (5 GHz) slot timing. */
     wifi_put_le16(f + pos, cap); pos += 2;
     wifi_put_le16(f + pos, 10); pos += 2; /* listen interval */
     f[pos++] = WIFI_IE_SSID;
     f[pos++] = st->mlme.ssid_len;
     memcpy(f + pos, st->mlme.ssid, st->mlme.ssid_len);
     pos += st->mlme.ssid_len;
-    f[pos++] = WIFI_IE_RATES;
-    f[pos++] = sizeof(wifi_rates_basic);
-    memcpy(f + pos, wifi_rates_basic, sizeof(wifi_rates_basic));
-    pos += sizeof(wifi_rates_basic);
-    f[pos++] = WIFI_IE_EXT_RATES;
-    f[pos++] = sizeof(wifi_rates_ext);
-    memcpy(f + pos, wifi_rates_ext, sizeof(wifi_rates_ext));
-    pos += sizeof(wifi_rates_ext);
+    /* Advertise the AP's own supported-rate set; 5 GHz APs reject CCK rates
+     * in an association request and only accept 802.11a OFDM rates. */
+    if (st->mlme.rate_count > 0) {
+        pos = mlme_append_rates(f, pos, sizeof(f), st->mlme.rates,
+                                st->mlme.rate_count);
+    } else {
+        pos = mlme_append_default_rates(f, pos, sizeof(f), is5g);
+    }
     if (st->mlme.security != NEKO_WIFI_SEC_OPEN) {
         int n = rsn_build_ie(st->mlme.security, f + pos, sizeof(f) - pos);
         if (n > 0) pos += (size_t)n;
     }
     st->mlme.tx_mgmt_assoc++;
-    (void)wifi_tx_mgmt_frame(dev, f, pos, 2);
+    int rc = wifi_tx_mgmt_frame(dev, f, pos, 2);
+    log_printf("[WIFI] assoc tx bssid=%02x:%02x:%02x:%02x:%02x:%02x ch=%u "
+               "band=%s rates=%u try=%u rc=%d\n",
+               st->mlme.bssid[0], st->mlme.bssid[1], st->mlme.bssid[2],
+               st->mlme.bssid[3], st->mlme.bssid[4], st->mlme.bssid[5],
+               (unsigned)st->mlme.channel, is5g ? "5G" : "2.4G",
+               (unsigned)st->mlme.rate_count,
+               (unsigned)(st->mlme.assoc_tries ? st->mlme.assoc_tries : 1), rc);
 }
 
 static void mlme_send_disassoc(wifi_dev_t* dev, uint8_t subtype, uint16_t reason) {
@@ -436,7 +484,8 @@ static void mlme_scan_finish(wifi_dev_t* dev, uint64_t now) {
         if (dev->set_channel) (void)dev->set_channel(dev, m->home_channel);
         dev->channel = m->home_channel;
     }
-    log_printf("[WIFI] scan complete: %d network(s)\n", st->bss_count);
+    log_printf("[WIFI] scan complete: %d network(s) purpose=%d\n",
+               st->bss_count, purpose);
     if (purpose == WIFI_SCAN_PURPOSE_CONNECT) {
         if (st->target_valid) {
             wifi_bss_t* bss = mlme_find_bss(st, (const uint8_t*)st->target_ssid,
@@ -485,6 +534,8 @@ void mlme_scan_start_purpose(wifi_dev_t* dev, int purpose) {
         return;
     }
     mlme_scan_start_channel(dev, now);
+    log_printf("[WIFI] scan start purpose=%d channels=%d bands=0x%x\n",
+               purpose, m->scan_channel_count, dev->caps.bands);
 }
 
 void mlme_scan_start(wifi_dev_t* dev) {
@@ -577,9 +628,15 @@ void mlme_fail_connection(wifi_dev_t* dev, int error) {
     wifi_state_t* st = wifi_state_for_dev(dev);
     if (!st) return;
     mlme_state_t* m = &st->mlme;
+    mlme_phase_t fail_phase = m->phase;
     uint64_t now = cpu_monotonic_ns();
     int was_up = dev->connected || st->nif.link_up;
     dev->connected = 0;
+    dev->ssid[0] = '\0';
+    dev->ssid_len = 0;
+    dev->security = 0;
+    st->online = 0;
+    st->online_probe = 0;
     if (was_up) wifi_link_up_changed(st, 0);
     st->connecting = 0;
     st->last_error = error;
@@ -587,8 +644,13 @@ void mlme_fail_connection(wifi_dev_t* dev, int error) {
     if (m->want_connect) {
         mlme_schedule_reconnect(dev, now);
     }
-    log_printf("[WIFI] connection to %s failed (%d)\n",
-               m->ssid[0] ? m->ssid : "?", error);
+    log_printf("[WIFI] connection to %s failed (%d) phase=%d ch=%u "
+               "mgmt_tx=%u/%u auth_ok=%u assoc_ok=%u m1=%u m3=%u\n",
+               m->ssid[0] ? m->ssid : "?", error, (int)fail_phase,
+               (unsigned)m->channel, (unsigned)m->mgmt_tx,
+               (unsigned)m->mgmt_tx_fail, (unsigned)m->auth_ok,
+               (unsigned)m->assoc_ok, (unsigned)st->rsn.m1_count,
+               (unsigned)st->rsn.m3_count);
 }
 
 void mlme_connection_lost(wifi_dev_t* dev) {
@@ -603,6 +665,8 @@ void mlme_connection_lost(wifi_dev_t* dev) {
     dev->ssid[0] = '\0';
     dev->ssid_len = 0;
     dev->security = 0;
+    st->online = 0;
+    st->online_probe = 0;
     if (was_up) wifi_link_up_changed(st, 0);
     /* Drop data keys; keep the PMK so the reconnect can redo the handshake. */
     st->rsn.keys_installed = 0;
@@ -650,10 +714,11 @@ void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss) {
     m->phase = MLME_AUTH_WAIT;
     m->phase_start_ns = now;
     m->phase_deadline_ns = now + (uint64_t)WIFI_AUTH_TIMEOUT_MS * NET_MS;
-    memset(dev->ssid, 0, sizeof(dev->ssid));
-    memcpy(dev->ssid, m->ssid, 33);
-    dev->ssid_len = m->ssid_len;
-    dev->security = m->security;
+    /* Keep dev->ssid empty until the association + RSN handshake completes;
+     * the UI/status would otherwise report a failed attempt as connected. */
+    dev->ssid[0] = '\0';
+    dev->ssid_len = 0;
+    dev->security = 0;
     dev->channel = m->channel;
     dev->rssi = bss->rssi;
     if (dev->set_channel) (void)dev->set_channel(dev, m->channel);
@@ -683,13 +748,16 @@ void mlme_begin_connect(wifi_dev_t* dev, wifi_bss_t* bss) {
             mlme_fail_connection(dev, -NEKO_EINVAL);
             return;
         }
-        rsn_handshake_begin(dev);
     }
     st->connecting = 1;
     st->last_error = 0;
-    log_printf("[WIFI] connecting to '%s' ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
-               m->ssid, (unsigned)m->channel, m->bssid[0], m->bssid[1],
-               m->bssid[2], m->bssid[3], m->bssid[4], m->bssid[5]);
+    log_printf("[WIFI] connecting to '%s' ch=%u band=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x "
+               "security=%u rates=%u\n",
+               m->ssid, (unsigned)m->channel,
+               mlme_channel_is_5g(m->channel) ? "5G" : "2.4G",
+               m->bssid[0], m->bssid[1], m->bssid[2], m->bssid[3],
+               m->bssid[4], m->bssid[5], (unsigned)m->security,
+               (unsigned)m->rate_count);
 }
 
 int mlme_connect(wifi_dev_t* dev, const uint8_t* ssid, uint8_t ssid_len,
@@ -720,7 +788,10 @@ int mlme_connect(wifi_dev_t* dev, const uint8_t* ssid, uint8_t ssid_len,
     st->connecting = 1;
     st->last_error = 0;
     /* If a scan for a previous request is in flight, restart it for this one. */
+    int had_scan = m->scan_active;
     if (m->scan_active) mlme_scan_cancel(dev);
+    log_printf("[WIFI] connection request SSID=%s security=%u scan=%s\n",
+               m->ssid, (unsigned)security, had_scan ? "restart" : "cached");
     wifi_bss_t* bss = NULL;
     for (int i = 0; i < st->bss_count; i++) {
         wifi_bss_t* b = &st->bss[i];
@@ -830,6 +901,8 @@ static void mlme_autoconnect_try(wifi_dev_t* dev, uint64_t now) {
     }
     if (!have_auto) return;
     m->auto_attempts++;
+    log_printf("[WIFI] auto-connect: scanning for known networks (attempt %u)\n",
+               (unsigned)m->auto_attempts);
     mlme_scan_start_purpose(dev, WIFI_SCAN_PURPOSE_AUTO);
 }
 
@@ -872,6 +945,8 @@ void mlme_handle_frame(wifi_dev_t* dev, const uint8_t* frame, size_t len,
         uint16_t alg = wifi_le16(frame + 24);
         uint16_t seq = wifi_le16(frame + 26);
         uint16_t status = wifi_le16(frame + 28);
+        log_printf("[WIFI] auth response alg=%u seq=%u status=%u\n",
+                   (unsigned)alg, (unsigned)seq, (unsigned)status);
         if (alg != 0) return;
         if (status != 0) {
             st->last_status = status;
@@ -896,6 +971,10 @@ void mlme_handle_frame(wifi_dev_t* dev, const uint8_t* frame, size_t len,
         if (m->phase != MLME_ASSOC_WAIT && m->phase != MLME_RECONNECT_WAIT)
             return;
         uint16_t status = wifi_le16(frame + 26);
+        uint16_t aid = (uint16_t)(wifi_le16(frame + 28) & 0x3fff);
+        log_printf("[WIFI] assoc response status=%u aid=%u band=%s\n",
+                   (unsigned)status, (unsigned)aid,
+                   mlme_channel_is_5g(m->channel) ? "5G" : "2.4G");
         if (status != 0) {
             st->last_status = status;
             mlme_fail_connection(dev, -NEKO_EPERM);
@@ -963,8 +1042,11 @@ void mlme_tick(wifi_dev_t* dev, uint64_t now) {
         st->connecting = 0;
         st->last_error = 0;
         wifi_link_up_changed(st, 1);
-        log_printf("[WIFI] connected to '%s' ch=%u rssi=%d\n",
-                   m->ssid, (unsigned)m->channel, (int)dev->rssi);
+        log_printf("[WIFI] link up: SSID=%s ch=%u band=%s rssi=%d; "
+                   "DHCP started, waiting for ICMP verification\n",
+                   m->ssid, (unsigned)m->channel,
+                   mlme_channel_is_5g(m->channel) ? "5G" : "2.4G",
+                   (int)dev->rssi);
     }
 
     switch (m->phase) {

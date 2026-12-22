@@ -12,16 +12,19 @@
  * initialization sequence (PCIe SerDes setup, RTC/PLL reset, modal and common
  * initvals, RX/TX gain tables, synthesizer programming, AGC offset calibration)
  * and owns a real 64-entry DMA receive ring.  Received 802.11 frames are handed
- * to the kernel 802.11 core through kapi->wifi_receive(); this makes passive
- * scanning (beacons/probe responses) work on real hardware without requiring
- * the optional EEPROM calibration tables.  The register programming sequence
+ * to the kernel 802.11 core through kapi->wifi_receive(); active probing plus
+ * beacon reception makes scanning work on real hardware without requiring the
+ * optional EEPROM calibration tables.  The register programming sequence
  * and initval tables are derived from the permissively licensed OpenBSD athn(4)
  * driver (see ar9280_initvals.h and docs/THIRD_PARTY_NOTICES.md).
  *
- * TX is still deliberately closed (-ENODEV): probe requests sent by the MLME
- * are ignored, but passive scanning still discovers nearby access points.  The
- * hardware datapath (TX queues, key cache and EEPROM-derived TX power tables)
- * remains a follow-up for association/data transfer.
+ * v26A453e adds a 16-entry 128-byte TX descriptor ring on the AC_BE queue.
+ * Management frames, EAPOL and data frames are transmitted by the hardware;
+ * CCMP encryption/decryption (including GTK for group-addressed frames) is
+ * done by the kernel SoftMAC stack, so the TX descriptor encryption type is
+ * CLEAR.  Per-channel MAC timing (SIFS/slot/ACK timeout/USEC) and 2.4 GHz CCK
+ * / 5 GHz OFDM rate mapping are programmed as well.  HT/40 MHz, aggregation,
+ * TX power calibration and the hardware key cache remain follow-ups.
  */
 
 #include <pdv/ddk.h>
@@ -113,6 +116,8 @@ static const pdv_kernel_api_t* g_kapi;
 #define AR_DEF_ANTENNA           0x8058
 #define AR_BSSMSKL               0x80E0
 #define AR_BSSMSKU               0x80E4
+#define AR_TIME_OUT              0x8014
+#define AR_USEC                  0x801C
 #define AR_PHY_ERR               0x810C
 #define AR_FILT_OFDM             0x8124
 #define AR_FILT_CCK              0x8128
@@ -162,6 +167,77 @@ static const pdv_kernel_api_t* g_kapi;
 
 #define AR_PCU_MISC_MODE2_HWWAR1 0x00100000u
 #define AR_RSSI_THR_BM_THR_M     0x0000FF00u
+
+/* ------------------------------------------------------------------------- */
+/* TX queues and AR5008-family 128-byte TX descriptors                       */
+/* ------------------------------------------------------------------------- */
+#define AR_QTXDP(i)              (0x0800u + (uint32_t)(i) * 4u)
+#define AR_Q_TXE                 0x0840
+#define AR_Q_TXD                 0x0880
+#define AR_QMISC(i)              (0x09C0u + (uint32_t)(i) * 4u)
+#define AR_DLCL_IFS(i)           (0x1040u + (uint32_t)(i) * 4u)
+#define AR_DRETRY_LIMIT(i)       (0x1080u + (uint32_t)(i) * 4u)
+#define AR_DMISC(i)              (0x1100u + (uint32_t)(i) * 4u)
+#define AR_D_GBL_IFS_SIFS        0x1030
+#define AR_D_GBL_IFS_SLOT        0x1070
+
+#define AR_TIME_OUT_ACK_M        0x00003FFFu
+#define AR_TIME_OUT_CTS_M        0x3FFF0000u
+#define AR_TIME_OUT_CTS_S        16
+#define AR_USEC_USEC_M           0x0000007Fu
+
+#define AR9280_TX_QID            0u
+#define AR9280_TX_QUEUES         8u
+#define AR9280_TX_DESC_COUNT     16u
+#define AR9280_TX_BUF_SIZE       4096u
+#define AR9280_TX_RING_BYTES     (AR9280_TX_DESC_COUNT * 128u)
+#define AR_MAX_RATE_POWER        63u
+
+#define AR_TXC0_FRAME_LEN_M      0x00000FFFu
+#define AR_TXC0_XMIT_POWER_M     0x003F0000u
+#define AR_TXC0_XMIT_POWER_S     16
+#define AR_TXC0_CLR_DEST_MASK    0x01000000u
+#define AR_TXC0_INTR_REQ         0x20000000u
+#define AR_TXC1_BUF_LEN_M        0x00000FFFu
+#define AR_TXC1_NO_ACK           0x01000000u
+#define AR_TXC2_DUR_UPDATE_ENA   0x00008000u
+#define AR_TXC2_XMIT_DATA_TRIES0_S 16
+#define AR_TXC2_XMIT_DATA_TRIES1_S 20
+#define AR_TXC2_XMIT_DATA_TRIES2_S 24
+#define AR_TXC2_XMIT_DATA_TRIES3_S 28
+#define AR_TXC4_PACKET_DUR0_M    0x00007FFFu
+#define AR_TXC4_PACKET_DUR1_S    16
+#define AR_TXC5_PACKET_DUR2_S    0
+#define AR_TXC5_PACKET_DUR3_S    16
+#define AR_TXC7_CHAIN_SEL0_M     0x0000001Cu
+#define AR_TXC7_CHAIN_SEL0_S     2
+#define AR_TXC7_CHAIN_SEL1_M     0x00000380u
+#define AR_TXC7_CHAIN_SEL1_S     7
+#define AR_TXC7_CHAIN_SEL2_M     0x00007000u
+#define AR_TXC7_CHAIN_SEL2_S     12
+#define AR_TXC7_CHAIN_SEL3_M     0x000E0000u
+#define AR_TXC7_CHAIN_SEL3_S     17
+#define AR_TXC9_XMIT_POWER1_S    24
+#define AR_TXC10_XMIT_POWER2_S   24
+#define AR_TXC11_XMIT_POWER3_S   24
+
+#define AR_TXS1_FRM_XMIT_OK      0x00000001u
+#define AR_TXS1_EXCESSIVE_RETRIES 0x00000002u
+#define AR_TXS1_FIFO_UNDERRUN    0x00000004u
+#define AR_TXS1_FILTERED         0x00000008u
+#define AR_TXS1_DATA_FAIL_CNT_M  0x00000F00u
+#define AR_TXS1_DATA_FAIL_CNT_S  8
+#define AR_TXS1_TX_DELIM_UNDERRUN 0x00010000u
+#define AR_TXS1_TX_DATA_UNDERRUN 0x00020000u
+#define AR_TXS9_DONE             0x00000001u
+
+#define AR_Q_MISC_DCU_EARLY_TERM_REQ 0x00000800u
+#define AR_D_MISC_BKOFF_THRESH_M 0x0000003Fu
+#define AR_D_MISC_CW_BKOFF_EN    0x00001000u
+#define AR_D_MISC_FRAG_WAIT_EN   0x00000100u
+#define AR_D_RETRY_LIMIT_FR_SH_M 0x0000000Fu
+#define AR_D_RETRY_LIMIT_STA_SH_S 8
+#define AR_D_RETRY_LIMIT_STA_LG_S 14
 
 /* ------------------------------------------------------------------------- */
 /* PHY / baseband registers                                                  */
@@ -271,6 +347,38 @@ typedef struct {
     uint32_t pad[3];
 } __attribute__((packed, aligned(4))) ar9280_rx_desc_t;
 
+/* One 128-byte TX descriptor (AR5008/AR9002 hardware layout). */
+typedef struct {
+    uint32_t ds_link;
+    uint32_t ds_data;
+    uint32_t ds_ctl0;
+    uint32_t ds_ctl1;
+    uint32_t ds_ctl2;
+    uint32_t ds_ctl3;
+    uint32_t ds_ctl4;
+    uint32_t ds_ctl5;
+    uint32_t ds_ctl6;
+    uint32_t ds_ctl7;
+    uint32_t ds_ctl8;
+    uint32_t ds_ctl9;
+    uint32_t ds_ctl10;
+    uint32_t ds_ctl11;
+    uint32_t ds_status0;
+    uint32_t ds_status1;
+    uint32_t ds_tstamp;
+    uint32_t ds_ba_bitmap_lo;
+    uint32_t ds_ba_bitmap_hi;
+    uint32_t ds_evm0;
+    uint32_t ds_evm1;
+    uint32_t ds_evm2;
+    uint32_t ds_status8;
+    uint32_t ds_status9;
+    uint32_t pad[8];
+} __attribute__((packed, aligned(4))) ar9280_tx_desc_t;
+
+_Static_assert(sizeof(ar9280_tx_desc_t) == 128,
+               "AR9280 TX descriptor must be 128 bytes");
+
 #define AR_RXC1_BUF_LEN_M        0x00000FFFu
 #define AR_RXC1_BUF_LEN_S        0
 #define AR_RXS1_DATA_LEN_M       0x00000FFFu
@@ -361,6 +469,23 @@ static uint32_t g_rx_done_total;
 static uint32_t g_rx_last_status8;
 static int g_rx_logged;
 static int g_diag_logged;
+
+/* TX descriptor ring + per-slot diagnostics (single BE queue, polled). */
+static pdv_dma_buffer_t g_tx_desc_dma;
+static pdv_dma_buffer_t g_tx_buf_dma;
+static int g_tx_ready;
+static uint32_t g_tx_head;
+static uint32_t g_tx_tail;
+static uint32_t g_tx_pending;
+static uint16_t g_tx_len[AR9280_TX_DESC_COUNT];
+static uint8_t g_tx_rate[AR9280_TX_DESC_COUNT];
+static uint8_t g_tx_mgmt[AR9280_TX_DESC_COUNT];
+static uint32_t g_tx_ok;
+static uint32_t g_tx_fail;
+static uint32_t g_tx_excessive;
+static uint32_t g_tx_underrun;
+static uint32_t g_tx_full;
+static uint32_t g_tx_ok_logged;
 
 static inline uint32_t ath_r32(uint32_t reg) {
     return pdv_mmio_read32(g_mmio + reg);
@@ -701,6 +826,34 @@ static void ar9280_init_pll(int is_2ghz) {
 static void ar9280_set_rf_mode(int is_2ghz) {
     uint32_t reg = is_2ghz ? AR_PHY_MODE_DYNAMIC : AR_PHY_MODE_OFDM;
     ath_w32(AR_PHY_MODE, reg);
+    ath_sync();
+}
+
+/* Program the MAC's microsecond clock and SIFS/slot/ACK timeouts.  These
+ * registers are not part of the initval tables; leaving them at reset values
+ * makes the hardware time out ACKs immediately (TX retries, no association).
+ * The association request intentionally does not advertise short slot or
+ * short preamble, so 2.4 GHz uses 20 us slots (20 us slot + 10 us SIFS);
+ * 5 GHz uses its native 9 us slot and 16 us SIFS. */
+static void ar9280_set_mac_timing(int is_2ghz) {
+    uint32_t clk = is_2ghz ? 44u
+                           : ((g_eep_valid && g_eep_fast_clk_5g) ? 44u : 40u);
+    uint32_t sifs = is_2ghz ? 10u : 16u;
+    uint32_t slot = is_2ghz ? 20u : 9u;
+    uint32_t ackto = sifs + slot;
+    if (is_2ghz) ackto += 64u - sifs - slot; /* early-ACK workaround */
+    uint32_t ctsto = ackto + 48u - sifs - slot;
+
+    ath_w32(AR_D_GBL_IFS_SIFS, (sifs - 2u) * clk);
+    ath_w32(AR_D_GBL_IFS_SLOT, slot * clk);
+    uint32_t to = ath_r32(AR_TIME_OUT);
+    to &= ~(AR_TIME_OUT_ACK_M | AR_TIME_OUT_CTS_M);
+    to |= (ackto * clk) & AR_TIME_OUT_ACK_M;
+    to |= ((ctsto * clk) & 0x3FFFu) << AR_TIME_OUT_CTS_S;
+    ath_w32(AR_TIME_OUT, to);
+    uint32_t usec = ath_r32(AR_USEC);
+    usec = (usec & ~AR_USEC_USEC_M) | ((clk - 1u) & AR_USEC_USEC_M);
+    ath_w32(AR_USEC, usec);
     ath_sync();
 }
 
@@ -1060,12 +1213,256 @@ static void ar9280_rx_process(void) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* TX path (software-encrypted 802.11 frames, single polled AC_BE queue)     */
+/* ------------------------------------------------------------------------- */
+static ar9280_tx_desc_t* ar9280_tx_desc(uint32_t idx) {
+    return &((ar9280_tx_desc_t*)g_tx_desc_dma.virt)[idx];
+}
+
+static uint32_t ar9280_tx_desc_addr(uint32_t idx) {
+    return (uint32_t)(g_tx_desc_dma.dma_addr +
+                      (uint64_t)idx * sizeof(ar9280_tx_desc_t));
+}
+
+static uint8_t* ar9280_tx_buf(uint32_t idx) {
+    return (uint8_t*)g_tx_buf_dma.virt + (size_t)idx * AR9280_TX_BUF_SIZE;
+}
+
+/* Map an 802.11 rate (500 kbps units) to the AR9280 hardware rate byte. */
+static uint8_t ar9280_hw_rate(uint8_t rate, int is_5g) {
+    if (is_5g && rate <= 22u) rate = 12u;
+    switch (rate) {
+        case 2:   return 0x1b; /* 1 Mbps DSSS */
+        case 4:   return 0x1a; /* 2 Mbps DSSS */
+        case 11:  return 0x19; /* 5.5 Mbps DSSS */
+        case 22:  return 0x18; /* 11 Mbps DSSS */
+        case 12:  return 0x0b; /* 6 Mbps OFDM */
+        case 18:  return 0x0f; /* 9 Mbps */
+        case 24:  return 0x0a; /* 12 Mbps */
+        case 36:  return 0x0e; /* 18 Mbps */
+        case 48:  return 0x09; /* 24 Mbps */
+        case 72:  return 0x0d; /* 36 Mbps */
+        case 96:  return 0x08; /* 48 Mbps */
+        case 108: return 0x0c; /* 54 Mbps */
+        default:  return is_5g ? 0x0b : 0x1b;
+    }
+}
+
+/* Pick the rate for one of the four hardware retry series. */
+static uint8_t ar9280_pick_rate(uint8_t req, int is_5g, unsigned int series) {
+    static const uint8_t ofdm[] = { 108, 96, 72, 48, 36, 24, 18, 12 };
+    static const uint8_t cck[]  = { 22, 11, 4, 2 };
+    const uint8_t* tab;
+    int n;
+    if (is_5g) {
+        if (req < 12u || req > 108u) req = 12u;
+        tab = ofdm; n = (int)sizeof(ofdm);
+    } else if (req >= 12u) {
+        if (req > 108u) req = 108u;
+        tab = ofdm; n = (int)sizeof(ofdm);
+    } else {
+        tab = cck; n = (int)sizeof(cck);
+    }
+    int idx = n - 1;
+    for (int i = 0; i < n; i++) {
+        if (tab[i] <= req) { idx = i; break; }
+    }
+    idx += (int)series;
+    if (idx >= n) idx = n - 1;
+    return tab[idx];
+}
+
+static uint16_t ar9280_tx_duration(uint16_t len, uint8_t rate, int is_5g) {
+    (void)is_5g;
+    uint32_t txtime;
+    if (rate >= 12u) {
+        txtime = (8u + 4u * (uint32_t)len + 3u) / rate;
+        txtime = 16u + 4u + 4u * txtime + 16u;
+    } else {
+        if (rate == 0u) rate = 2u;
+        txtime = (16u * (uint32_t)len) / rate;
+        txtime += 144u + 48u; /* long preamble */
+        txtime += 10u;        /* SIFS */
+    }
+    if (txtime > 0x7FFFu) txtime = 0x7FFFu;
+    return (uint16_t)txtime;
+}
+
+static void ar9280_tx_prepare(uint32_t idx, const void* frame_ptr, size_t len,
+                              uint8_t req_rate, int is_mgmt) {
+    const uint8_t* frame = (const uint8_t*)frame_ptr;
+    ar9280_tx_desc_t* ds = ar9280_tx_desc(idx);
+    uint8_t* buf = ar9280_tx_buf(idx);
+    int is_5g = (g_band == PDV_WIFI_BAND_5G);
+    int no_ack = (frame[4] & 0x01u) != 0; /* addr1 is multicast/broadcast */
+    uint8_t base = is_5g ? 12u : 2u;
+    uint8_t hw[4];
+    uint16_t dur[4];
+
+    memcpy(buf, frame, len);
+    for (unsigned int i = 0; i < 4u; i++) {
+        uint8_t rate = (is_mgmt || no_ack)
+                           ? base
+                           : ar9280_pick_rate(req_rate ? req_rate : base,
+                                              is_5g, i);
+        hw[i] = ar9280_hw_rate(rate, is_5g);
+        uint8_t resp_rate = (rate >= 12u) ? 12u : 2u;
+        uint32_t d = ar9280_tx_duration((uint16_t)(len + 4u), rate, is_5g);
+        if (!no_ack) d += ar9280_tx_duration(14u, resp_rate, is_5g);
+        dur[i] = (uint16_t)(d > 0x7FFFu ? 0x7FFFu : d);
+    }
+
+    memset(ds, 0, sizeof(*ds));
+    ds->ds_data = (uint32_t)(g_tx_buf_dma.dma_addr +
+                             (uint64_t)idx * AR9280_TX_BUF_SIZE);
+    ds->ds_ctl0 = ((uint32_t)(len + 4u) & AR_TXC0_FRAME_LEN_M) |
+                  (AR_MAX_RATE_POWER << AR_TXC0_XMIT_POWER_S) |
+                  AR_TXC0_CLR_DEST_MASK | AR_TXC0_INTR_REQ;
+    ds->ds_ctl1 = ((uint32_t)len & AR_TXC1_BUF_LEN_M) |
+                  (no_ack ? AR_TXC1_NO_ACK : 0u);
+    ds->ds_ctl2 = (2u << AR_TXC2_XMIT_DATA_TRIES0_S) |
+                  (2u << AR_TXC2_XMIT_DATA_TRIES1_S) |
+                  (2u << AR_TXC2_XMIT_DATA_TRIES2_S) |
+                  (4u << AR_TXC2_XMIT_DATA_TRIES3_S) |
+                  AR_TXC2_DUR_UPDATE_ENA;
+    ds->ds_ctl3 = (uint32_t)hw[0] | ((uint32_t)hw[1] << 8) |
+                  ((uint32_t)hw[2] << 16) | ((uint32_t)hw[3] << 24);
+    ds->ds_ctl4 = (uint32_t)dur[0] | ((uint32_t)dur[1] << AR_TXC4_PACKET_DUR1_S);
+    ds->ds_ctl5 = (uint32_t)dur[2] | ((uint32_t)dur[3] << AR_TXC5_PACKET_DUR3_S);
+    ds->ds_ctl6 = 0; /* software crypto: hardware encryption type CLEAR */
+    uint32_t chains = (uint32_t)(g_eep_tx_mask ? (g_eep_tx_mask & 0x7u) : 0x3u);
+    ds->ds_ctl7 = (chains << AR_TXC7_CHAIN_SEL0_S) |
+                  (chains << AR_TXC7_CHAIN_SEL1_S) |
+                  (chains << AR_TXC7_CHAIN_SEL2_S) |
+                  (chains << AR_TXC7_CHAIN_SEL3_S);
+    ds->ds_ctl9  = AR_MAX_RATE_POWER << AR_TXC9_XMIT_POWER1_S;
+    ds->ds_ctl10 = AR_MAX_RATE_POWER << AR_TXC10_XMIT_POWER2_S;
+    ds->ds_ctl11 = AR_MAX_RATE_POWER << AR_TXC11_XMIT_POWER3_S;
+    ds->ds_link = 0;
+
+    g_tx_len[idx] = (uint16_t)len;
+    g_tx_rate[idx] = ar9280_hw_rate((is_mgmt || no_ack)
+                                        ? base
+                                        : (req_rate ? req_rate : base),
+                                    is_5g) & 0x7Fu;
+    g_tx_mgmt[idx] = is_mgmt ? 1u : 0u;
+}
+
+/* Reap completed descriptors (hardware ACK/retry result is in status1). */
+static void ar9280_tx_reap(void) {
+    if (!g_tx_ready || !g_tx_pending || !g_kapi) return;
+    g_kapi->dma_sync_for_cpu(&g_tx_desc_dma);
+    while (g_tx_pending > 0) {
+        uint32_t idx = g_tx_head;
+        ar9280_tx_desc_t* ds = ar9280_tx_desc(idx);
+        uint32_t s9 = ds->ds_status9;
+        if (!(s9 & AR_TXS9_DONE)) break;
+        uint32_t s1 = ds->ds_status1;
+        if (s1 & AR_TXS1_FRM_XMIT_OK) {
+            g_tx_ok++;
+            if (g_tx_ok_logged < 8u) {
+                g_tx_ok_logged++;
+                klog("ar9280: TX ok #%u %s len=%u rate=0x%02x ch=%u",
+                     (unsigned)g_tx_ok,
+                     g_tx_mgmt[idx] ? "mgmt" : "data",
+                     (unsigned)g_tx_len[idx], (unsigned)g_tx_rate[idx],
+                     (unsigned)g_wdev.channel);
+            }
+        } else {
+            g_tx_fail++;
+            if (s1 & AR_TXS1_EXCESSIVE_RETRIES) g_tx_excessive++;
+            if (s1 & (AR_TXS1_FIFO_UNDERRUN | AR_TXS1_TX_DELIM_UNDERRUN |
+                      AR_TXS1_TX_DATA_UNDERRUN)) g_tx_underrun++;
+            if (g_tx_fail <= 8u || (g_tx_fail % 64u) == 0u) {
+                klog("ar9280: TX fail #%u %s len=%u rate=0x%02x s1=0x%08x "
+                     "s9=0x%08x data_retries=%u excessive=%u underrun=%u ch=%u",
+                     (unsigned)g_tx_fail,
+                     g_tx_mgmt[idx] ? "mgmt" : "data",
+                     (unsigned)g_tx_len[idx], (unsigned)g_tx_rate[idx],
+                     s1, s9,
+                     (unsigned)((s1 & AR_TXS1_DATA_FAIL_CNT_M) >>
+                                AR_TXS1_DATA_FAIL_CNT_S),
+                     (unsigned)g_tx_excessive, (unsigned)g_tx_underrun,
+                     (unsigned)g_wdev.channel);
+            }
+        }
+        ds->ds_status9 = 0;
+        g_tx_head = (g_tx_head + 1u) % AR9280_TX_DESC_COUNT;
+        g_tx_pending--;
+    }
+}
+
+static void ar9280_init_tx_queues(void) {
+    for (uint32_t q = 0; q < AR9280_TX_QUEUES; q++) {
+        ath_w32(AR_DRETRY_LIMIT(q),
+                (32u << AR_D_RETRY_LIMIT_STA_SH_S) |
+                (32u << AR_D_RETRY_LIMIT_STA_LG_S) |
+                (10u & AR_D_RETRY_LIMIT_FR_SH_M));
+        ath_w32(AR_QMISC(q), AR_Q_MISC_DCU_EARLY_TERM_REQ);
+        ath_w32(AR_DMISC(q),
+                (2u & AR_D_MISC_BKOFF_THRESH_M) |
+                AR_D_MISC_CW_BKOFF_EN | AR_D_MISC_FRAG_WAIT_EN);
+    }
+    ath_sync();
+}
+
+static void ar9280_tx_quiesce(void) {
+    if (!g_tx_ready) return;
+    ath_w32(AR_Q_TXD, 1u << AR9280_TX_QID);
+    ath_sync();
+    g_tx_head = 0;
+    g_tx_tail = 0;
+    g_tx_pending = 0;
+}
+
+static void ar9280_tx_ring_reinit(void) {
+    if (!g_tx_ready) return;
+    memset(g_tx_desc_dma.virt, 0, AR9280_TX_RING_BYTES);
+    g_kapi->dma_sync_for_device(&g_tx_desc_dma);
+    g_tx_head = 0;
+    g_tx_tail = 0;
+    g_tx_pending = 0;
+    ath_w32(AR_QTXDP(AR9280_TX_QID), 0);
+    ath_w32(AR_Q_TXD, 0);
+    ath_sync();
+}
+
+static int ar9280_tx_alloc(void) {
+    if (g_tx_ready) return 0;
+    memset(&g_tx_desc_dma, 0, sizeof(g_tx_desc_dma));
+    memset(&g_tx_buf_dma, 0, sizeof(g_tx_buf_dma));
+    if (g_kapi->dma_alloc(AR9280_TX_RING_BYTES, PDV_DMA_BIT_MASK(32),
+                          PDV_PAGE_SIZE, &g_tx_desc_dma) != 0) {
+        return -1;
+    }
+    if (g_kapi->dma_alloc((size_t)AR9280_TX_DESC_COUNT * AR9280_TX_BUF_SIZE,
+                          PDV_DMA_BIT_MASK(32), PDV_PAGE_SIZE,
+                          &g_tx_buf_dma) != 0) {
+        g_kapi->dma_free(&g_tx_desc_dma);
+        memset(&g_tx_desc_dma, 0, sizeof(g_tx_desc_dma));
+        return -1;
+    }
+    memset(g_tx_desc_dma.virt, 0, AR9280_TX_RING_BYTES);
+    memset(g_tx_buf_dma.virt, 0,
+           (size_t)AR9280_TX_DESC_COUNT * AR9280_TX_BUF_SIZE);
+    g_tx_head = 0;
+    g_tx_tail = 0;
+    g_tx_pending = 0;
+    g_tx_ready = 1;
+    klog("ar9280: TX ring ready (%u x 128B descriptors, %u-byte buffers)",
+         (unsigned)AR9280_TX_DESC_COUNT, (unsigned)AR9280_TX_BUF_SIZE);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Channel / full hardware reconfiguration                                   */
 /* ------------------------------------------------------------------------- */
 static int ar9280_hw_reset_channel(const ar9280_channel_t* ch) {
     int is_2ghz = (ch->band == PDV_WIFI_BAND_2G);
 
     if (ar9280_set_power_awake() != 0) return -1;
+    /* Stop and discard any in-flight TX from the previous channel. */
+    ar9280_tx_quiesce();
     uint32_t def_ant = ath_r32(AR_DEF_ANTENNA);
     if (def_ant == 0) def_ant = 1;
 
@@ -1076,7 +1473,10 @@ static int ar9280_hw_reset_channel(const ar9280_channel_t* ch) {
 
     ar9280_init_pll(is_2ghz);
     ar9280_set_rf_mode(is_2ghz);
+    ar9280_set_mac_timing(is_2ghz);
     ar9280_write_initvals(is_2ghz);
+    ar9280_init_tx_queues();
+    ar9280_tx_ring_reinit();
     ar9280_apply_eeprom_modal(is_2ghz);
 
     ar9280_write_mac(g_wdev.mac);
@@ -1137,15 +1537,48 @@ static int ar9280_set_channel(pdv_wifi_dev_t* dev, uint16_t channel) {
 
 static int ar9280_tx(pdv_wifi_dev_t* dev, const void* frame, size_t len,
                      uint8_t rate) {
-    (void)dev; (void)frame; (void)len; (void)rate;
-    /* TX queues and EEPROM-derived per-rate power tables are not brought up
-     * yet.  Passive scanning only needs the receiver. */
-    return -1;
+    (void)dev;
+    if (!g_hw_ready || !g_tx_ready || !g_mmio || !frame) return -1;
+    if (len < 10u || len > AR9280_TX_BUF_SIZE - 4u) return -1;
+    const uint8_t* f = (const uint8_t*)frame;
+    ar9280_tx_reap();
+    if (g_tx_pending >= AR9280_TX_DESC_COUNT) {
+        g_tx_full++;
+        if (g_tx_full == 1u || (g_tx_full % 256u) == 0u) {
+            klog("ar9280: TX ring full (pending=%u ok=%u fail=%u full=%u)",
+                 (unsigned)g_tx_pending, (unsigned)g_tx_ok,
+                 (unsigned)g_tx_fail, (unsigned)g_tx_full);
+        }
+        return -1;
+    }
+    uint32_t idx = (g_tx_head + g_tx_pending) % AR9280_TX_DESC_COUNT;
+    int is_mgmt = (f[0] & 0x0Cu) == 0x00u;
+    ar9280_tx_prepare(idx, f, len, rate, is_mgmt);
+    uint32_t desc_addr = ar9280_tx_desc_addr(idx);
+    g_kapi->dma_sync_for_device(&g_tx_buf_dma);
+    if (g_tx_pending == 0u) {
+        g_tx_tail = idx;
+        g_tx_pending = 1;
+        g_kapi->dma_sync_for_device(&g_tx_desc_dma);
+        ath_sync();
+        ath_w32(AR_QTXDP(AR9280_TX_QID), desc_addr);
+    } else {
+        ar9280_tx_desc_t* last = ar9280_tx_desc(g_tx_tail);
+        last->ds_link = desc_addr;
+        g_tx_tail = idx;
+        g_tx_pending++;
+        g_kapi->dma_sync_for_device(&g_tx_desc_dma);
+        ath_sync();
+    }
+    ath_w32(AR_Q_TXE, 1u << AR9280_TX_QID);
+    ath_sync();
+    return 0;
 }
 
 static void ar9280_poll(pdv_wifi_dev_t* dev) {
     (void)dev;
     if (!g_hw_ready || !g_mmio) return;
+    ar9280_tx_reap();
     uint32_t isr = ath_r32(AR_ISR);
     if (isr != 0u) ath_w32(AR_ISR, isr);
     ar9280_rx_process();
@@ -1205,6 +1638,10 @@ static int ar9280_init(void) {
 
     if (ar9280_rx_alloc() != 0) {
         klog("ar9280: RX DMA allocation failed");
+        return -1;
+    }
+    if (ar9280_tx_alloc() != 0) {
+        klog("ar9280: TX DMA allocation failed");
         return -1;
     }
 
