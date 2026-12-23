@@ -16,6 +16,18 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinclude scripts/test_dns_parse.c \
     net/dns_parse.c -o "$OUT/test_dns_parse.exe" &&
     "$OUT/test_dns_parse.exe" || RC=1
 
+echo "== test_wifi_ccmp =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -I. -Iscripts/wifi_test_stubs \
+    -Iinclude -Inet -Inet/wifi -Iarch/x86_64 scripts/test_wifi_ccmp.c \
+    -o "$OUT/test_wifi_ccmp.exe" &&
+    "$OUT/test_wifi_ccmp.exe" || RC=1
+
+echo "== test_ar9280_tx =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -I. -Iscripts/wifi_test_stubs \
+    -Iinclude -Isdk/ddk/include scripts/test_ar9280_tx.c \
+    -o "$OUT/test_ar9280_tx.exe" &&
+    "$OUT/test_ar9280_tx.exe" || RC=1
+
 echo "== test_time_logic =="
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iscripts/host_stubs -Iinclude \
     scripts/test_time_logic.c kernel/time/time.c -o "$OUT/test_time_logic.exe" &&

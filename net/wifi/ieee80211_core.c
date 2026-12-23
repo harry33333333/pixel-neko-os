@@ -81,13 +81,22 @@ uint16_t wifi_seq_next(wifi_state_t* st) {
 
 static uint8_t wifi_choose_rate(wifi_state_t* st) {
     if (!st) return 22;
-    uint8_t best = 0;
+    uint8_t best_basic = 0;
+    uint8_t best_low = 0;
     for (int i = 0; i < st->mlme.rate_count; i++) {
-        uint8_t r = st->mlme.rates[i] & 0x7f;
-        if (r > best) best = r;
+        uint8_t raw = st->mlme.rates[i];
+        uint8_t r = raw & 0x7f;
+        if (r < 2) continue;
+        if ((raw & 0x80) && r <= 24 && r > best_basic) best_basic = r;
+        if (r <= 12 && r > best_low) best_low = r;
     }
-    if (best < 2) best = 22;
-    return best;
+    /* There is no per-link rate-control loop yet.  Jumping straight to the
+     * highest advertised rate (54 Mbps on this AP) makes DHCP/ARP depend on
+     * the most fragile rate; start from the highest basic rate instead and
+     * leave higher rates to the hardware retry series / future rate control. */
+    if (best_basic) return best_basic;
+    if (best_low) return best_low;
+    return 22;
 }
 
 /* ------------------------------------------------------------------ */
@@ -243,6 +252,14 @@ void ieee80211_rx(wifi_dev_t* dev, const uint8_t* frame, size_t len, int8_t rssi
     if (len < 24) { st->mlme.rx_drop++; return; }
     /* Address filter: frames to us, broadcast or multicast. */
     if (memcmp(frame + 4, dev->mac, 6) != 0 && !(frame[4] & 0x01)) {
+        st->mlme.rx_drop++;
+        return;
+    }
+    /* AP-to-STA data frames carry the BSSID in addr2.  Multicast from other
+     * BSSes on the same channel is received in promiscuous mode, but it is
+     * encrypted with that BSS's GTK and can never be decrypted with ours. */
+    if ((fc1 & WIFI_FC1_FROM_DS) && st->mlme.have_bss &&
+        memcmp(frame + 10, st->mlme.bssid, 6) != 0) {
         st->mlme.rx_drop++;
         return;
     }

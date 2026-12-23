@@ -235,6 +235,7 @@ typedef struct {
     uint8_t  last_m1_replay[8];
     uint64_t tx_pn;
     uint64_t rx_pn[4];
+    uint64_t rx_gtk_pn[4];
     int      keys_installed;
     int      gtk_miss_logged;
     uint32_t rx_decrypt_errors;

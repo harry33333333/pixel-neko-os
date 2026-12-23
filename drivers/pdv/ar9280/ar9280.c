@@ -22,9 +22,10 @@
  * Management frames, EAPOL and data frames are transmitted by the hardware;
  * CCMP encryption/decryption (including GTK for group-addressed frames) is
  * done by the kernel SoftMAC stack, so the TX descriptor encryption type is
- * CLEAR.  Per-channel MAC timing (SIFS/slot/ACK timeout/USEC) and 2.4 GHz CCK
- * / 5 GHz OFDM rate mapping are programmed as well.  HT/40 MHz, aggregation,
- * TX power calibration and the hardware key cache remain follow-ups.
+ * CLEAR.  Per-channel MAC timing (SIFS/slot/ACK timeout/USEC), 2.4 GHz CCK
+ * / 5 GHz OFDM rate mapping and per-rate TX power from the EEPROM
+ * calibration targets are programmed as well.  HT/40 MHz, aggregation and
+ * the hardware key cache remain follow-ups.
  */
 
 #include <pdv/ddk.h>
@@ -92,6 +93,15 @@ static const pdv_kernel_api_t* g_kapi;
 #define AR5416_EEPROM_MAGIC      0xA55Au
 #define AR5416_EEPROM_START_OFF  0x0100u
 #define AR5416_EEPMISC_BIG_END   0x01u
+/* Byte offsets inside the packed AR5416/AR9280 EEPROM image:
+ * base header 64 + custData 64 + 2 modal headers 208 + frequency piers 12
+ * + calPierData5G (3 chains x 8 piers x 40) 960 + calPierData2G
+ * (3 chains x 4 piers x 40) 480 = 1788.  The 5 GHz target table is 8 x 5
+ * bytes, followed by the HT20/HT40 tables; calTargetPowerCck starts at
+ * 1972 (3 x 5 bytes) and calTargetPower2G at 1987 (4 x 5 bytes). */
+#define AR9280_EEPROM_TPOW_5G_OFF   1788u
+#define AR9280_EEPROM_TPOW_2G_OFF   1972u
+#define AR9280_EEPROM_TPOW_2G_END   2008u
 #define AR_EEPROM_RFSILENT_EN    0x0001u
 #define AR_EEPROM_RFSILENT_POL_S 1
 #define AR_EEPROM_RFSILENT_PIN_S 2
@@ -279,6 +289,11 @@ static const pdv_kernel_api_t* g_kapi;
 #define AR_PHY_SWITCH_CHAIN_1    0xA960
 #define AR_PHY_XPA_CFG           0xA3D8
 #define AR_AN_TOP2               0x7894
+#define AR_PHY_POWER_TX_RATE1    0x9934
+#define AR_PHY_POWER_TX_RATE2    0x9938
+#define AR_PHY_POWER_TX_RATE3    0xA234
+#define AR_PHY_POWER_TX_RATE4    0xA238
+#define AR_PHY_POWER_TX_SUB      0xA3C8
 
 #define AR_PHY_ACTIVE_EN         0x00000001u
 #define AR_PHY_FC_HT_EN          0x00000040u
@@ -439,6 +454,8 @@ typedef struct {
     int8_t   pga_desired_size;
     uint8_t  thresh62;
     uint8_t  xpa_bias_lvl;
+    uint8_t  pwr_decrease_2chain;
+    uint8_t  pwr_decrease_3chain;
 } ar9280_eep_modal_t;
 
 static volatile uint8_t* g_mmio;
@@ -456,7 +473,13 @@ static uint8_t g_eep_rx_mask = 0x3u;
 static uint8_t g_eep_tx_mask = 0x3u;
 static uint8_t g_eep_fast_clk_5g;
 static uint16_t g_eep_rf_silent;
+static uint8_t g_eep_pwr_table_offset;
+static uint8_t g_eep_tpow5g[8][5];
+static uint8_t g_eep_tpow_cck[3][5];
+static uint8_t g_eep_tpow2g[4][5];
+static int g_eep_tpow_valid;
 static ar9280_eep_modal_t g_eep_modal[2]; /* [0]=5GHz, [1]=2.4GHz */
+static int g_txpower_logged[2];
 
 static pdv_dma_buffer_t g_rx_desc_dma;
 static pdv_dma_buffer_t g_rx_buf_dma;
@@ -534,6 +557,22 @@ static int ar9280_eeprom_read_word(uint32_t off, uint16_t* out) {
         ar9280_delay_us(10);
     }
     return -1;
+}
+
+/* Read an even-aligned range of EEPROM bytes (word-addressed flash). */
+static int ar9280_eeprom_read_region(uint32_t byte_off, uint8_t* out,
+                                     size_t len, int swap_words) {
+    if ((byte_off & 1u) != 0 || (len & 1u) != 0) return -1;
+    for (size_t i = 0; i < len; i += 2u) {
+        uint16_t w = 0;
+        if (ar9280_eeprom_read_word(AR5416_EEPROM_START_OFF +
+                                    ((byte_off + (uint32_t)i) >> 1), &w) != 0)
+            return -1;
+        if (swap_words) w = ar9280_bswap16(w);
+        out[i] = (uint8_t)(w & 0xFFu);
+        out[i + 1u] = (uint8_t)(w >> 8);
+    }
+    return 0;
 }
 
 static uint16_t ar9280_eep_u16(const uint8_t* buf, size_t off, int big_end) {
@@ -615,6 +654,7 @@ static void ar9280_load_eeprom(void) {
     if (!g_eep_tx_mask) g_eep_tx_mask = 0x3u;
     g_eep_rf_silent = ar9280_eep_u16(hdr, 20, big_end);
     if ((version & 0x0FFFu) >= 0x0010u) g_eep_fast_clk_5g = hdr[32];
+    g_eep_pwr_table_offset = hdr[41];
 
     for (int b = 0; b < 2; ++b) {
         const uint8_t* m = hdr + 128u + (size_t)b * 104u;
@@ -627,7 +667,32 @@ static void ar9280_load_eeprom(void) {
         g_eep_modal[b].pga_desired_size  = (int8_t)m[27];
         g_eep_modal[b].thresh62          = m[34];
         g_eep_modal[b].xpa_bias_lvl      = m[49];
+        g_eep_modal[b].pwr_decrease_2chain = m[50];
+        g_eep_modal[b].pwr_decrease_3chain = m[51];
     }
+
+    /* Per-rate calibration targets follow the calibration pier data.  Read
+     * the legacy CCK/OFDM tables so ar9280_apply_txpower() can replace the
+     * very conservative initval per-rate power values (54 Mbps defaults to
+     * 5 dBm, which is not enough to reach the AP for data frames). */
+    g_eep_tpow_valid = 0;
+    if (length >= AR9280_EEPROM_TPOW_2G_END) {
+        uint8_t tail[AR9280_EEPROM_TPOW_2G_END - AR9280_EEPROM_TPOW_2G_OFF];
+        if (ar9280_eeprom_read_region(AR9280_EEPROM_TPOW_5G_OFF,
+                                      &g_eep_tpow5g[0][0],
+                                      sizeof(g_eep_tpow5g), swap_words) == 0 &&
+            ar9280_eeprom_read_region(AR9280_EEPROM_TPOW_2G_OFF, tail,
+                                      sizeof(tail), swap_words) == 0) {
+            for (int i = 0; i < 3; ++i)
+                memcpy(g_eep_tpow_cck[i], tail + (size_t)i * 5u, 5u);
+            for (int i = 0; i < 4; ++i)
+                memcpy(g_eep_tpow2g[i], tail + 15u + (size_t)i * 5u, 5u);
+            g_eep_tpow_valid = 1;
+        }
+    }
+    klog("ar9280: EEPROM TX power targets %s (pwrTableOffset=%d)",
+         g_eep_tpow_valid ? "loaded" : "unavailable, using initvals",
+         (int)(int8_t)g_eep_pwr_table_offset);
 
     g_eep_valid = 1;
     klog("ar9280: EEPROM ver=0x%04x rxmask=0x%x txmask=0x%x fast5g=%u rfsilent=0x%04x gpio=0x%08x",
@@ -676,6 +741,105 @@ static void ar9280_apply_eeprom_modal(int is_2ghz) {
         ar9280_delay_us(100);
     }
     ath_sync();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-rate TX power from the EEPROM calibration targets                     */
+/* ------------------------------------------------------------------------- */
+static uint8_t ar9280_power_clamp(int value) {
+    if (value < 0) return 0;
+    if (value > (int)AR_MAX_RATE_POWER) return (uint8_t)AR_MAX_RATE_POWER;
+    return (uint8_t)value;
+}
+
+static uint8_t ar9280_eep_fbin(const ar9280_channel_t* ch) {
+    if (ch->band == PDV_WIFI_BAND_2G)
+        return (uint8_t)(ch->freq_mhz - 2300u);
+    return (uint8_t)((ch->freq_mhz - 4800u) / 5u);
+}
+
+static int ar9280_eep_interp(int x, int x1, int y1, int x2, int y2) {
+    if (x1 == x2) return y1;
+    return y1 + ((x - x1) * (y2 - y1)) / (x2 - x1);
+}
+
+/* Interpolate one 4-rate target-power table at the channel's frequency bin.
+ * Each entry is { bChannel, tPow2x[4] }. */
+static void ar9280_eep_get_tpow(const uint8_t tbl[][5], int count,
+                                uint8_t fbin, uint8_t out[4]) {
+    int i;
+    for (i = 0; i < count; i++) {
+        if (tbl[i][0] == 0xFFu || tbl[i][0] > fbin) break;
+    }
+    int hi = i;
+    int lo = hi - 1;
+    if (lo < 0) lo = hi;
+    else if (hi == count || tbl[hi][0] == 0xFFu) hi = lo;
+    if (lo >= count) lo = count - 1;
+    if (hi >= count) hi = count - 1;
+    for (int r = 0; r < 4; r++) {
+        out[r] = (uint8_t)ar9280_eep_interp(fbin, tbl[lo][0], tbl[lo][1 + r],
+                                            tbl[hi][0], tbl[hi][1 + r]);
+    }
+}
+
+/* Program AR_PHY_POWER_TX_RATE1..4 and AR_PHY_POWER_TX_SUB like athn(4).
+ * The initval tables leave 24..54 Mbps at only 5..6.5 dBm, so an
+ * uncalibrated AR9280 transmits management/CCK frames fine but can never
+ * get an ACK for OFDM data frames (DHCP, ARP, ping). */
+static void ar9280_apply_txpower(const ar9280_channel_t* ch) {
+    if (!g_eep_valid || !g_eep_tpow_valid || !ch) return;
+    int is_2ghz = (ch->band == PDV_WIFI_BAND_2G);
+    uint8_t fbin = ar9280_eep_fbin(ch);
+    uint8_t ofdm[4] = {0}, cck[4] = {0};
+    if (is_2ghz) {
+        ar9280_eep_get_tpow(g_eep_tpow_cck, 3, fbin, cck);
+        ar9280_eep_get_tpow(g_eep_tpow2g, 4, fbin, ofdm);
+    } else {
+        ar9280_eep_get_tpow(g_eep_tpow5g, 8, fbin, ofdm);
+        memcpy(cck, ofdm, sizeof(cck));
+    }
+
+    /* EEPROM v14.x stores half-dBm targets relative to the -5 dB table
+     * offset; newer revisions carry pwrTableOffset explicitly. */
+    int pwroff = ((g_eep_version & 0x0FFFu) >= 0x0015u)
+                     ? (int)(int8_t)g_eep_pwr_table_offset : -5;
+    int adjust = -pwroff * 2;
+    uint8_t p_ofdm[4], p_cck[4];
+    for (int i = 0; i < 4; i++) {
+        p_ofdm[i] = ar9280_power_clamp((int)ofdm[i] + adjust);
+        p_cck[i] = ar9280_power_clamp((int)cck[i] + adjust);
+    }
+
+    /* RATE1: OFDM 6/9/12/18 Mbps; RATE2: OFDM 24/36/48/54 Mbps.
+     * RATE3: CCK 1/2 Mbps (+ OFDM XR); RATE4: CCK 5.5/11 Mbps. */
+    ath_w32(AR_PHY_POWER_TX_RATE1,
+            (uint32_t)p_ofdm[0] * 0x01010101u);
+    ath_w32(AR_PHY_POWER_TX_RATE2,
+            (uint32_t)p_ofdm[0] | ((uint32_t)p_ofdm[1] << 8) |
+            ((uint32_t)p_ofdm[2] << 16) | ((uint32_t)p_ofdm[3] << 24));
+    ath_w32(AR_PHY_POWER_TX_RATE3,
+            (uint32_t)p_cck[0] | ((uint32_t)p_ofdm[0] << 8) |
+            ((uint32_t)p_cck[1] << 16) | ((uint32_t)p_cck[1] << 24));
+    ath_w32(AR_PHY_POWER_TX_RATE4,
+            (uint32_t)p_cck[2] | ((uint32_t)p_cck[2] << 8) |
+            ((uint32_t)p_cck[3] << 16) | ((uint32_t)p_cck[3] << 24));
+
+    const ar9280_eep_modal_t* m = &g_eep_modal[is_2ghz ? 1 : 0];
+    ath_w32(AR_PHY_POWER_TX_SUB,
+            (((uint32_t)m->pwr_decrease_3chain & 0x3Fu) << 6) |
+            ((uint32_t)m->pwr_decrease_2chain & 0x3Fu));
+    ath_sync();
+
+    int band_idx = is_2ghz ? 1 : 0;
+    if (!g_txpower_logged[band_idx]) {
+        g_txpower_logged[band_idx] = 1;
+        klog("ar9280: TX power %s ofdm(6-24/36/48/54)=%u/%u/%u/%u "
+             "cck(1/2/5/11)=%u/%u/%u/%u ch=%u",
+             is_2ghz ? "2.4G" : "5G", p_ofdm[0], p_ofdm[1], p_ofdm[2],
+             p_ofdm[3], p_cck[0], p_cck[1], p_cck[2], p_cck[3],
+             (unsigned)ch->channel);
+    }
 }
 
 static const ar9280_channel_t* ar9280_find_channel(uint16_t channel) {
@@ -1301,10 +1465,17 @@ static void ar9280_tx_prepare(uint32_t idx, const void* frame_ptr, size_t len,
 
     memcpy(buf, frame, len);
     for (unsigned int i = 0; i < 4u; i++) {
-        uint8_t rate = (is_mgmt || no_ack)
-                           ? base
-                           : ar9280_pick_rate(req_rate ? req_rate : base,
-                                              is_5g, i);
+        uint8_t rate;
+        if (is_mgmt || no_ack) {
+            rate = base;
+        } else if (i == 3u) {
+            /* Last retry series always falls back to the most robust rate
+             * (1 Mbps CCK on 2.4 GHz, 6 Mbps OFDM on 5 GHz) so a single bad
+             * high-rate attempt cannot starve DHCP/ARP completely. */
+            rate = base;
+        } else {
+            rate = ar9280_pick_rate(req_rate ? req_rate : base, is_5g, i);
+        }
         hw[i] = ar9280_hw_rate(rate, is_5g);
         uint8_t resp_rate = (rate >= 12u) ? 12u : 2u;
         uint32_t d = ar9280_tx_duration((uint16_t)(len + 4u), rate, is_5g);
@@ -1478,6 +1649,7 @@ static int ar9280_hw_reset_channel(const ar9280_channel_t* ch) {
     ar9280_init_tx_queues();
     ar9280_tx_ring_reinit();
     ar9280_apply_eeprom_modal(is_2ghz);
+    ar9280_apply_txpower(ch);
 
     ar9280_write_mac(g_wdev.mac);
     ath_w32(AR_BSS_ID0, 0);

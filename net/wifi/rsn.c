@@ -769,7 +769,13 @@ int rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
     uint64_t pn = (uint64_t)ccmp[0] | ((uint64_t)ccmp[1] << 8) |
                   ((uint64_t)ccmp[4] << 16) | ((uint64_t)ccmp[5] << 24) |
                   ((uint64_t)ccmp[6] << 32) | ((uint64_t)ccmp[7] << 40);
-    if (pn == 0 || pn <= r->rx_pn[key_id]) return -NEKO_EPERM;
+    /* Pairwise and group keys have independent replay counters even when both
+     * use key ID 0 (the common case for AP-to-STA CCMP).  Sharing one counter
+     * lets broadcast traffic (DHCP Offer/ARP) advance the pairwise PN window
+     * and silently discards later, smaller-PN unicast frames (and vice
+     * versa). */
+    uint64_t* rx_pn = group ? &r->rx_gtk_pn[key_id] : &r->rx_pn[key_id];
+    if (pn == 0 || pn <= *rx_pn) return -NEKO_EPERM;
     size_t payload_len = len - hdr_len - 8 - 8;
     if (payload_len == 0) return -NEKO_EINVAL;
     uint8_t aad[32], priority = 0;
@@ -793,7 +799,7 @@ int rsn_rx_data(wifi_dev_t* dev, const uint8_t* frame, size_t len,
         }
         return -NEKO_EPERM;
     }
-    r->rx_pn[key_id] = pn;
+    *rx_pn = pn;
     memcpy(out, frame, hdr_len);
     out[1] &= (uint8_t)~WIFI_FC1_PROTECTED;
     memcpy(out + hdr_len, plain, payload_len);
@@ -970,6 +976,7 @@ void rsn_install_keys(wifi_dev_t* dev) {
     r->keys_installed = 1;
     r->tx_pn = 0;
     memset(r->rx_pn, 0, sizeof(r->rx_pn));
+    memset(r->rx_gtk_pn, 0, sizeof(r->rx_gtk_pn));
     r->state = RSN_STATE_DONE;
 }
 

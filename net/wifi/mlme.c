@@ -759,6 +759,7 @@ void mlme_connection_lost(wifi_dev_t* dev) {
     st->rsn.active = 0;
     st->rsn.tx_pn = 0;
     memset(st->rsn.rx_pn, 0, sizeof(st->rsn.rx_pn));
+    memset(st->rsn.rx_gtk_pn, 0, sizeof(st->rsn.rx_gtk_pn));
     st->connecting = 1;
     if (m->want_connect) {
         mlme_schedule_reconnect(dev, now);

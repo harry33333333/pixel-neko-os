@@ -2,23 +2,23 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A453h - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A453I - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A453h**：继续修复 **实机 GeForce 6600 LE（NV43）3D DWM 自检失败**——日志中的
-`PGRAPH intr=00100000 nstatus=01000000 nsource=00000004 class=4097 subc=7 mthd=01a4 data=00001214`
-（ERROR / INVALID_STATE / PROTECTION_ERROR）来自 `NV40_3D` 的 `DMA_FENCE` 槽位：它不接受普通的
-VRAM DMA 对象，而要求一块 VRAM 地址 4KiB 对齐（DMA 对象 `adjust=0`）的专用 fence notifier。
-v26A453c 把包括 FENCE 在内的全部 DMA 槽位都绑定到共享的 `0x80000021 -> 0x1214` 普通 DMA 对象，
-于是触发该校验。本版像旧版 Mesa NV40 驱动一样把 `DMA_FENCE` 绑定为 null handle（本驱动不使用
-`FENCE_OFFSET`/`FENCE_VALUE`），其余 DMA 槽位保持绑定；同时按 `nv04_dmaobj_bind` 的规范把 NV4x
-DMA 对象的第 3 个字设为与第 2 个字相同的 frame|flags 值（2，2D VRAM / ring 与 3D 对象同步修正），
-并在 DMA_FENCE 再次出错时打印 DMA 对象字段便于下一轮定位。另含此前全部 v26A452–v26A453g 修复
-（包括 ASUS-6600 的 RSN PRF / KEK 修复）；6600LE 3D 自检是否最终通过仍待实机日志确认。
+**最新版本 v26A453I**：修复 **AR9280 已完成 WPA2 四次握手、但 DHCP 获取失败，手动设置静态
+IPv4 也不可用** 的问题——根因是加密数据帧按 54 Mbps 发送时硬件每速率 TX 功率默认只有
+5–6.5 dBm，AP 收不到帧导致重试耗尽；管理帧与 11 Mbps EAPOL 走 CCK 所以能完成关联/握手。
+现在从 EEPROM 校准表插值计算并写入 AR9280 的每速率 TX 功率（2.4 GHz / 5 GHz），TX 重试序列
+末级回退到 1 Mbps CCK（2.4 GHz）或 6 Mbps OFDM（5 GHz），数据帧初始速率改用 AP 支持的最高
+基础速率（上限 24 Mbps）；软件 CCMP 把成对密钥与组密钥的 RX PN 重放计数分开，并按 AP BSSID
+过滤同信道其他 BSS 的组播帧，消除 `CCMP decrypt failed (group ...)` 刷屏以及广播帧推进单播
+重放窗口导致单播被误丢的问题。DHCP、静态 IPv4、ARP 与 PING 的数据面随之恢复。
+本轮不修改 6600LE 驱动；仓库已包含 v26A453h 的 DMA_FENCE 槽位修复，其实机 3D 自检结果仍待日志确认。
+另含此前全部 v26A452–v26A453h 修复（包括 v26A453g 的 ASUS-6600 RSN PRF/KEK 修复）。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A453h 更新速览
+### 🆕 v26A452a → v26A453I 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -97,6 +97,12 @@ DMA 对象的第 3 个字设为与第 2 个字相同的 frame|flags 值（2，2D
   NV4x DMA 对象第 3 个字补成与第 2 个字相同的 frame|flags=2（2D VRAM/ring、3D 对象），
   更新 `scripts/test_nv43.c` 断言，并新增 `DMA_FENCE` 陷阱的 DMA 对象字段诊断日志。
   3D 自检结果仍需下一份实机日志确认。
+- **v26A453I**：**AR9280 CCMP 数据帧 TX/RX 与 DHCP/静态 IPv4 修复**——读取 EEPROM
+  `calTargetPowerCck/2G/5G` 校准表按信道频率插值，写入 `AR_PHY_POWER_TX_RATE1..4` 与
+  `AR_PHY_POWER_TX_SUB`（修复 24–54 Mbps 默认 5–6.5 dBm 导致 DHCP/ARP 数据帧无 ACK）；
+  TX 4 级重试末级回退 1 Mbps CCK / 6 Mbps OFDM；数据帧初始速率改为最高基础速率；
+  软件 CCMP 将成对密钥与组密钥的 RX PN 重放计数分开，并按 AP BSSID 过滤同信道其他 BSS 的组播帧。
+  未修改 6600LE 3D 驱动。
 
 ---
 
@@ -195,18 +201,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453h.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453I.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A453h.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A453I.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453h.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453I.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -215,8 +221,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453h.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453h：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A453h）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453I：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A453I）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

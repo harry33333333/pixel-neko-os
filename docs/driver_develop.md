@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453h`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453I`）
 
-在当前 `main` 主干（**`v26A453h`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453I`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453h`）
+## 一、 核心架构与规范（`v26A453I`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -614,6 +614,11 @@ VRAM DMA 对象。现按旧 Mesa NV40 驱动绑定 null handle（本驱动不使
 `FENCE_VALUE`）。同时把 NV4x DMA 对象 dword 3 补成与 dword 2 相同的 frame|flags（2；2D
 VRAM/ring 与 3D 对象同步修正），`scripts/test_nv43.c` 已覆盖这两点；并在 `DMA_FENCE`
 故障日志中输出 DMA 对象字段便于下一轮实机定位。
+v26A453I 起 AR9280 从 EEPROM 校准表（`calTargetPowerCck/2G/5G`）计算并写入
+`AR_PHY_POWER_TX_RATE1..4` 与 `AR_PHY_POWER_TX_SUB`，修复 24–54 Mbps 默认仅 5–6.5 dBm
+导致数据帧无 ACK 的问题；TX 重试序列最后一级回退到 1 Mbps CCK（2.4 GHz）/ 6 Mbps OFDM
+（5 GHz）；软件 CCMP 的成对密钥与组密钥使用独立 RX PN 重放计数，并按 AP BSSID 过滤组播帧；
+数据帧初始速率改为 AP 基础速率中的最高可用值而非固定 54 Mbps。
 
 ---
 

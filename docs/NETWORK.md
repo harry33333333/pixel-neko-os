@@ -1,4 +1,4 @@
-# 网络（v26A453h）
+# 网络（v26A453I）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -40,7 +40,7 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   short slot/preamble 以匹配驱动定时。MLME 改为只有在关联完成后才启动 RSN 4-way 计时，
   避免扫描/认证阶段出现虚假的 `RSN handshake timeout`；日志覆盖认证/关联请求与响应、
   M1–M4、TX 完成/失败与 ICMP 验证。至此 AR9280 支持 2.4 GHz/5 GHz WPA2-PSK 关联、四次握手、
-  DHCP 与 ping 验证；HT/40 MHz/聚合、WPA3-SAE/PMF、硬件加密与 TX 功率校准仍待实现。
+  DHCP 与 ping 验证；HT/40 MHz/聚合、WPA3-SAE/PMF 与硬件加密仍待实现。
   v26A453f 修复实机 ASUS-6600 点选后仍失败的问题：WPA1 vendor IE 排在 RSN IE 之前的合法
   信标会把 BSS 误标为不支持，现在在全部 IE 解析完成后按最终 RSN 能力重算兼容性；扫描开始时
   不再清空 BSS 缓存（保留旧结果并原位更新），连接请求优先选用缓存中兼容且 RSSI 最高的 BSS，
@@ -59,6 +59,18 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   n > 42 的大 key data 解包，以及合成 M3 → M4 → GTK 安装 → 已连接的完整路径；RSN IE 解析
   也补了 `elen + 2 <= sizeof(rsn_ie)` 边界检查。日志中的 `angela` 是输错密码（M1 重传、M3
   永不出现）属于预期，不应视为缺陷。以上为宿主测试结论，实机联网结果仍以设备日志为准。
+  v26A453I 修复关联/四次握手完成后 **DHCP 获取失败与手动静态 IPv4 也不可用** 的问题：
+  AR9280 初始化表把 24–54 Mbps 的每速率功率留在 5–6.5 dBm，管理帧与 11 Mbps EAPOL 走
+  CCK 可以到达 AP，但 DHCP/ARP 等加密数据帧按 54 Mbps 发送时收不到 ACK（日志表现为
+  `TX fail ... data len=476 rate=0x0c ... excessive`）。现在读取 EEPROM 的
+  `calTargetPowerCck/2G/5G` 校准目标并按信道频率插值（含 AR9280 v14 的 -5 dB 表偏移与
+  `AR_PHY_POWER_TX_SUB` 链数降功率），写入 `AR_PHY_POWER_TX_RATE1..4`；同时 TX 重试序列
+  的第四级固定回退到 1 Mbps CCK（2.4 GHz）或 6 Mbps OFDM（5 GHz）。软件 CCMP 方面，
+  成对密钥（TK）与组密钥（GTK）改用独立 RX PN 重放计数（此前二者共用 keyid 0 的计数，
+  广播帧会把单播的重放窗口推高并静默丢弃后续单播帧），接收数据帧时还会按 AP BSSID 过滤，
+  不再尝试解密同信道其他 BSS 的组播帧而刷出 `CCMP decrypt failed (group ...)` 日志。
+  802.11 数据帧初始速率改为 AP 支持的基础速率中的最高可用值（上限 24 Mbps），避免无速率
+  控制时直接使用最脆弱的 54 Mbps；发送失败后仍由驱动重试回退。6600LE 3D 驱动本轮不再修改。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /
