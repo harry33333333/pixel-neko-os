@@ -538,6 +538,13 @@ static void nv43_3d_fault(const char* reason) {
               reason, pf_intr, pf_cache, pf_get, pf_put);
     klog_info("[NV43] 3D PGRAPH intr=%08x nstatus=%08x nsource=%08x class=%04x subc=%u mthd=%04x data=%08x",
               pg_intr, pg_nstatus, pg_nsource, pg_class, pg_subc, pg_mthd, pg_data);
+    if (pg_mthd == NV43_3D_M_DMA_FENCE && g_nv43.pramin) {
+        uint32_t dbase = (NV43_3D_DMA_INST - 0x1000U) * 4U;
+        klog_info("[NV43] 3D DMA_FENCE data=0x%08x (null handle is 0) "
+                  "DMA object w0=%08x w1=%08x w2=%08x w3=%08x\n",
+                  pg_data, g_nv43.pramin[dbase], g_nv43.pramin[dbase + 1U],
+                  g_nv43.pramin[dbase + 2U], g_nv43.pramin[dbase + 3U]);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -745,7 +752,9 @@ static int nv43_3d_init_object(void) {
     nv43_instance_word(NV43_3D_DMA_INST, 1,
                        g_nv43.work_off + NV43_SCRATCH_BYTES - 1U);
     nv43_instance_word(NV43_3D_DMA_INST, 2, 2U);
-    nv43_instance_word(NV43_3D_DMA_INST, 3, 0U);
+    /* Dwords 2 and 3 are both the frame+flags word (nouveau nv04_dmaobj_bind
+     * writes flags2|offset to 0x08 and 0x0c alike). */
+    nv43_instance_word(NV43_3D_DMA_INST, 3, 2U);
     pdv_mmio_write32(g_nv43.pramin + dhash * 2U, NV43_HANDLE_3D_DMA);
     pdv_mmio_write32(g_nv43.pramin + dhash * 2U + 1U, NV43_3D_DMA_INST);
 
@@ -882,17 +891,26 @@ static int nv43_3d_emit_static(void) {
         !nv43_3d_upload_glass_atlas(g_nv43_3d.atlas_off + NV43_3D_AT_GLASS_TEX))
         return 0;
 
-    /* Select the NV40_3D object on subchannel 7 and bind every DMA slot via
+    /* Select the NV40_3D object on subchannel 7 and bind the DMA slots via
      * its RAMHT handle (methods 0x0180..0x01FC are translated by PFIFO).
-     * Binding COLOR1..COLOR3, VTXBUF1, FENCE and QUERY avoids uninitialized
-     * zero DMA slots in PGRAPH after reset without a preloaded grctx. */
+     * Binding COLOR1..COLOR3, VTXBUF1 and QUERY avoids uninitialized zero DMA
+     * slots in PGRAPH after reset without a preloaded grctx.
+     *
+     * DMA_FENCE is the exception: real NV43 PGRAPH rejects the ordinary VRAM
+     * DMA object with NSOURCE=PROTECTION_ERROR (0x4) / NSTATUS=INVALID_STATE
+     * at method 0x01a4.  It requires a fence notifier whose VRAM address is
+     * 4KiB aligned (the DMA object's "adjust" field must be 0); Mesa allocates
+     * a dedicated notifier for that.  We never use FENCE_OFFSET / FENCE_VALUE,
+     * so bind the null handle exactly like Mesa's older nv40 driver did,
+     * leaving the slot unbound. */
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(0x0000U, 1U), NV43_HANDLE_3D,
             NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 4U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
-            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 6U), NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_COLOR0, 4U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
-            NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_FENCE, 1U), 0U,
+            NV43_3D_P(NV43_3D_M_DMA_QUERY, 1U), NV43_HANDLE_3D_DMA,
             NV43_3D_P(NV43_3D_M_DMA_COLOR2, 2U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA))
         return 0;

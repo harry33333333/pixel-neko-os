@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453g)
+# Pixel Neko OS Desktop (v26A453h)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -128,6 +128,18 @@ DMA bindings, MRT pitches, NV40 texture encodings, and `COL1` VP routing. In
 addition, the WM forces one full composite for the first window present
 following a mouse-button edge, and the NVIDIA driver descriptor is named
 `NVIDIA PCIe GPU`.
+
+**NV43 (GeForce 6600LE) DMA_FENCE fix (v26A453h)** — the next 6600LE hardware
+log faulted at `mthd=01a4` (`NV40_3D DMA_FENCE`) with `intr=00100000
+nstatus=01000000 INVALID_STATE nsource=00000004 PROTECTION_ERROR`. PGRAPH
+rejects the shared class-0x003D VRAM DMA object in that slot: `DMA_FENCE`
+requires a fence notifier whose VRAM address is 4KiB aligned (DMA object
+`adjust` == 0). The driver never uses `FENCE_OFFSET`/`FENCE_VALUE`, so it now
+binds the null handle there like Mesa's older nv40 driver, while the other DMA
+slots stay bound. NV4x DMA descriptors also repeat the frame/flags word in
+dword 3 equal to dword 2 (2 for the 2D VRAM/ring and 3D objects, following
+`nv04_dmaobj_bind`); the fault log dumps the DMA object fields when
+`DMA_FENCE` traps again. `scripts/test_nv43.c` asserts both changes.
 
 ## Live mode
 

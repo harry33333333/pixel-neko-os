@@ -2,22 +2,23 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A453g - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A453h - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A453g**：修复 **实机 ASUS-6600 WPA2-PSK 四次握手最后一步（M3 密钥数据解包）失败**——
-`rsn_prf()` 的 HMAC 消息缓冲区只有 96 字节，而 `Pairwise key expansion` + 76 字节 MAC/Nonce 数据 +
-计数器实际需要 100 字节；越界写使第一个块之后的 PRF 结果（PTK 第 20 字节起）错误。KCK 仍正确，
-所以 M3 的 MIC 校验通过，但由 PTK[16..31] 得到的 KEK 错误，`rsn_aes_key_unwrap()` 必然失败，
-日志停在 `RSN: key data unwrap failed` 并在 4 次重传后掉线。现扩大消息缓冲区，新增
-`scripts/test_rsn.c` 宿主回归测试（独立 Python/OpenSSL 参考向量 + 合成 M3→M4 完整路径）并接入 CI；
-同时修正 RFC 3394 Key Unwrap 在超大 key data（n > 42，t > 255）时的 64 位计数器截断和 RSN IE
-解析边界检查。`angela` 是输入的密码错误，其 M1 重传属于预期，不在本次修复范围内。
-另含此前全部 v26A452–v26A453f 修复；6600LE 的 3D 加速问题仍未修复。
+**最新版本 v26A453h**：继续修复 **实机 GeForce 6600 LE（NV43）3D DWM 自检失败**——日志中的
+`PGRAPH intr=00100000 nstatus=01000000 nsource=00000004 class=4097 subc=7 mthd=01a4 data=00001214`
+（ERROR / INVALID_STATE / PROTECTION_ERROR）来自 `NV40_3D` 的 `DMA_FENCE` 槽位：它不接受普通的
+VRAM DMA 对象，而要求一块 VRAM 地址 4KiB 对齐（DMA 对象 `adjust=0`）的专用 fence notifier。
+v26A453c 把包括 FENCE 在内的全部 DMA 槽位都绑定到共享的 `0x80000021 -> 0x1214` 普通 DMA 对象，
+于是触发该校验。本版像旧版 Mesa NV40 驱动一样把 `DMA_FENCE` 绑定为 null handle（本驱动不使用
+`FENCE_OFFSET`/`FENCE_VALUE`），其余 DMA 槽位保持绑定；同时按 `nv04_dmaobj_bind` 的规范把 NV4x
+DMA 对象的第 3 个字设为与第 2 个字相同的 frame|flags 值（2，2D VRAM / ring 与 3D 对象同步修正），
+并在 DMA_FENCE 再次出错时打印 DMA 对象字段便于下一轮定位。另含此前全部 v26A452–v26A453g 修复
+（包括 ASUS-6600 的 RSN PRF / KEK 修复）；6600LE 3D 自检是否最终通过仍待实机日志确认。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A453g 更新速览
+### 🆕 v26A452a → v26A453h 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -89,6 +90,13 @@
   新增 `scripts/test_rsn.c`（独立参考向量 + 合成 M3→M4→GTK 安装→连接的宿主测试）并在 CI 中执行；
   同时修复 RFC 3394 unwrap 的 64 位计数器截断（n > 42）与 RSN IE 解析边界检查。`angela` 为错误
   密码（本就不应连接成功）。未修复 6600LE 3D 加速。
+- **v26A453h**：**NV43（6600LE）3D `DMA_FENCE` 槽位修复**——实机日志在 `mthd=01a4`
+  （`DMA_FENCE`）上报 `intr=00100000 nstatus=01000000 nsource=00000004`（INVALID_STATE /
+  PROTECTION_ERROR）。该槽位要求 4KiB 对齐的专用 fence notifier，不能复用共享普通 VRAM DMA
+  对象；改为与旧 Mesa NV40 驱动相同的 null handle 绑定（本驱动未使用硬件 fence）。同时把
+  NV4x DMA 对象第 3 个字补成与第 2 个字相同的 frame|flags=2（2D VRAM/ring、3D 对象），
+  更新 `scripts/test_nv43.c` 断言，并新增 `DMA_FENCE` 陷阱的 DMA 对象字段诊断日志。
+  3D 自检结果仍需下一份实机日志确认。
 
 ---
 
@@ -187,18 +195,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453g.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453h.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A453g.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A453h.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453g.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453h.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -207,8 +215,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453g.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453g：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A453g）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453h：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A453h）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

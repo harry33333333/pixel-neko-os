@@ -327,12 +327,16 @@ static void nv43_init_objects(void) {
     nv43_instance_word(NV43_DMA_VRAM_INST, 0, 0x00003000U);
     nv43_instance_word(NV43_DMA_VRAM_INST, 1, g_nv43.work_off + NV43_SCRATCH_BYTES - 1U);
     nv43_instance_word(NV43_DMA_VRAM_INST, 2, 2U);
-    nv43_instance_word(NV43_DMA_VRAM_INST, 3, 0);
+    /* NV4x DMA objects repeat the frame/flags word in dwords 2 and 3
+     * (nv04_dmaobj_bind writes flags2|offset to both).  Keep dword 3 equal
+     * to dword 2 so the 16-byte DMA object has the canonical layout. */
+    nv43_instance_word(NV43_DMA_VRAM_INST, 3, 2U);
     nv43_instance_word(NV43_DMA_RING_INST, 0, 0x00003002U);
     nv43_instance_word(NV43_DMA_RING_INST, 1, NV43_CMD_BYTES - 1U);
-    nv43_instance_word(NV43_DMA_RING_INST, 2,
-                       (g_nv43.work_off + NV43_SCRATCH_BYTES + NV43_CURSOR_BYTES) | 2U);
-    nv43_instance_word(NV43_DMA_RING_INST, 3, 0);
+    uint32_t ring_addr =
+        (g_nv43.work_off + NV43_SCRATCH_BYTES + NV43_CURSOR_BYTES) | 2U;
+    nv43_instance_word(NV43_DMA_RING_INST, 2, ring_addr);
+    nv43_instance_word(NV43_DMA_RING_INST, 3, ring_addr);
     for (unsigned int i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i) {
         uint32_t h = objects[i].handle;
         uint32_t inst = objects[i].inst;
