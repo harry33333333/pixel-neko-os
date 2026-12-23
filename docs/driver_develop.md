@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453I`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453J`）
 
-在当前 `main` 主干（**`v26A453I`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453J`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453I`）
+## 一、 核心架构与规范（`v26A453J`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -619,6 +619,15 @@ v26A453I 起 AR9280 从 EEPROM 校准表（`calTargetPowerCck/2G/5G`）计算并
 导致数据帧无 ACK 的问题；TX 重试序列最后一级回退到 1 Mbps CCK（2.4 GHz）/ 6 Mbps OFDM
 （5 GHz）；软件 CCMP 的成对密钥与组密钥使用独立 RX PN 重放计数，并按 AP BSSID 过滤组播帧；
 数据帧初始速率改为 AP 基础速率中的最高可用值而非固定 54 Mbps。
+v26A453J 修复 NV43（6600LE）3D 自检在 `DMA_FENCE` 之后仍失败的问题：实机日志显示
+`PFIFO intr=00000001`（CACHE_ERROR）、`PGRAPH intr=0`，最后一条 PGRAPH 方法为
+`0x01A0`（`DMA_VTXBUF1`）。`0x0180..0x01FC` 的对象参数都经 RAMHT 解析，而 `DMA_FENCE`
+绑定的方法值 0 没有对应的 RAMHT 表项（2D surface 对象的哈希正好占用了 slot 0），
+PFIFO 在 `0x01A4` 处先触发 NO_HASH。现在按 NV4x 线性探测规则注册真正的
+NV01_NULL_CLASS（0x0030）对象，实例字为 `0x00001030` / `0xFFFFFFFF`，`DMA_FENCE` 绑定
+到该 handle 0；不再绑定未使用的 `DMA_QUERY`（该槽期望 query/notifier 对象而不是通用
+VRAM DMA 对象）。PFIFO 故障日志新增 `CACHE1_GET`、`PULL0/PULL1/HASH` 与失败 cache
+方法/数据诊断，`scripts/test_nv43.c` 已改为模拟 RAMHT 线性探测并断言这些对象字。
 
 ---
 

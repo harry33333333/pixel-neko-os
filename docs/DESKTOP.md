@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453I)
+# Pixel Neko OS Desktop (v26A453J)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -140,6 +140,21 @@ slots stay bound. NV4x DMA descriptors also repeat the frame/flags word in
 dword 3 equal to dword 2 (2 for the 2D VRAM/ring and 3D objects, following
 `nv04_dmaobj_bind`); the fault log dumps the DMA object fields when
 `DMA_FENCE` traps again. `scripts/test_nv43.c` asserts both changes.
+
+**NV43 DMA_FENCE null object fix (v26A453J)** — the v26A453h log showed the
+next failure as `PFIFO intr=00000001` (CACHE_ERROR), `GET=PUT=0x51c`,
+`PGRAPH intr=0`, with the last PGRAPH method `0x01A0` (`DMA_VTXBUF1`). The
+`DMA_FENCE` slot was bound to method argument 0, but methods 0x0180..0x01FC
+resolve every argument through RAMHT; handle 0 had no entry (the 2D surface
+object hashes to slot 0), so PFIFO raised NO_HASH before PGRAPH received
+`0x01A4`. The driver now registers a real NV01_NULL_CLASS (0x0030) object at
+RAMHT handle 0 using the NV4x linear probe and the canonical instance words
+`0x00001030` / `0xFFFFFFFF`, and binds only `DMA_FENCE` to it. The unused
+`DMA_QUERY` binding is omitted: the slot expects a query/notifier object, not
+the generic VRAM DMA object used for texture/RT/vertex slots. The PFIFO
+CACHE_ERROR path now dumps `CACHE1_GET`, `PULL0`/`PULL1`/`HASH` and the failing
+cache method/data; `scripts/test_nv43.c` models RAMHT linear probing and
+asserts the handle-0 object, its class words and the `DMA_FENCE` instance.
 
 ## Live mode
 

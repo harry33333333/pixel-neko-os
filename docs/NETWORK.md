@@ -1,4 +1,4 @@
-# 网络（v26A453I）
+# 网络（v26A453J）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -70,7 +70,9 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   广播帧会把单播的重放窗口推高并静默丢弃后续单播帧），接收数据帧时还会按 AP BSSID 过滤，
   不再尝试解密同信道其他 BSS 的组播帧而刷出 `CCMP decrypt failed (group ...)` 日志。
   802.11 数据帧初始速率改为 AP 支持的基础速率中的最高可用值（上限 24 Mbps），避免无速率
-  控制时直接使用最脆弱的 54 Mbps；发送失败后仍由驱动重试回退。6600LE 3D 驱动本轮不再修改。
+  控制时直接使用最脆弱的 54 Mbps；发送失败后仍由驱动重试回退。
+  v26A453J 未修改网络代码；该版本修复 6600LE 的 NV43 3D `DMA_FENCE` null 对象/RAMHT
+  注册问题（详见 [DESKTOP.md](DESKTOP.md)）。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /

@@ -46,9 +46,28 @@
 #define NV43_HANDLE_3D_DMA    0x80000021U
 #define NV43_3D_DMA_INST      0x1214U
 #define NV43_3D_DMA_CLASS_RW  0x0000303DU
+/* RAMHT "null object" (NV01_NULL_CLASS 0x0030) used to explicitly unbind
+ * unused DMA slots (notably DMA_FENCE, which rejects the generic VRAM DMA
+ * object).  The method argument is the RAMHT handle 0, so PFIFO needs a real
+ * handle-0 entry: a bare 0 without this object raises CACHE_ERROR(NO_HASH). */
+#define NV43_HANDLE_NULL      0x00000000U
+#define NV43_3D_NULL_INST     0x1218U
+#define NV43_3D_NULL_CLASS_W0 0x00001030U
+#define NV43_3D_NULL_LIMIT    0xFFFFFFFFU
+
+/* PFIFO puller/cache diagnostics (NV4x).  CACHE1_GET indexes the 0x90000
+ * method/data pair array; PULL0.HASH_FAILED pinpoints a RAMHT miss. */
+#define NV43_PFIFO_CACHE1_PULL0   0x003250U
+#define NV43_PFIFO_CACHE1_PULL1   0x003254U
+#define NV43_PFIFO_CACHE1_HASH    0x003258U
+#define NV43_PFIFO_CACHE1_GET     0x003270U
+#define NV43_PFIFO_CACHE1_METHOD  0x00090000U
+#define NV43_PFIFO_CACHE1_DATA    0x00090004U
 
 _Static_assert((NV43_3D_DMA_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
                "NV43 PRAMIN mapping must include the 3D VRAM DMA descriptor");
+_Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
+               "NV43 PRAMIN mapping must include the 3D null object");
 
 /* NV40_3D (class 0x4097) method addresses.  All fit the 13 bit method field
  * of the NV4x pushbuffer packet header used by NV43_PACKET(). */
@@ -517,6 +536,17 @@ static void nv43_3d_fault(const char* reason) {
     uint32_t pg_mthd = pg_addr & 0x1FFCU;
     uint32_t pg_class = g_regs
         ? (nv43_read(0x400160U + pg_subc * 4U) & 0xFFFFU) : 0U;
+    uint32_t pf_pull0 = g_regs ? nv43_read(NV43_PFIFO_CACHE1_PULL0) : 0U;
+    uint32_t pf_pull1 = g_regs ? nv43_read(NV43_PFIFO_CACHE1_PULL1) : 0U;
+    uint32_t pf_hash = g_regs ? nv43_read(NV43_PFIFO_CACHE1_HASH) : 0U;
+    uint32_t pf_cget = g_regs ? nv43_read(NV43_PFIFO_CACHE1_GET) : 0U;
+    uint32_t pf_cmthd = 0U;
+    uint32_t pf_cdata = 0U;
+    if (g_regs && (pf_intr & 1U)) {
+        uint32_t ptr = (pf_cget & 0x7FFU) >> 2;
+        pf_cmthd = nv43_read(NV43_PFIFO_CACHE1_METHOD + ptr * 8U);
+        pf_cdata = nv43_read(NV43_PFIFO_CACHE1_DATA + ptr * 8U);
+    }
     g_nv43_3d.faulted = 1;
     g_nv43_3d.active = 0;
     g_nv43_3d.obj_ready = 0;
@@ -538,6 +568,13 @@ static void nv43_3d_fault(const char* reason) {
               reason, pf_intr, pf_cache, pf_get, pf_put);
     klog_info("[NV43] 3D PGRAPH intr=%08x nstatus=%08x nsource=%08x class=%04x subc=%u mthd=%04x data=%08x",
               pg_intr, pg_nstatus, pg_nsource, pg_class, pg_subc, pg_mthd, pg_data);
+    if (pf_intr & 1U) {
+        klog_info("[NV43] 3D PFIFO CACHE_ERROR: GET=%08x PULL0=%08x PULL1=%08x "
+                  "HASH=%08x cache_subc=%u cache_mthd=%04x cache_data=%08x",
+                  pf_cget, pf_pull0, pf_pull1, pf_hash,
+                  (unsigned)((pf_cmthd >> 13) & 7U),
+                  (unsigned)(pf_cmthd & 0x1FFCU), pf_cdata);
+    }
     if (pg_mthd == NV43_3D_M_DMA_FENCE && g_nv43.pramin) {
         uint32_t dbase = (NV43_3D_DMA_INST - 0x1000U) * 4U;
         klog_info("[NV43] 3D DMA_FENCE data=0x%08x (null handle is 0) "
@@ -731,6 +768,25 @@ static int nv43_3d_upload_glass_atlas(uint32_t off) {
 /* ------------------------------------------------------------------------- */
 /* NV40_3D object registration + static 2D-in-3D state                        */
 /* ------------------------------------------------------------------------- */
+/* Insert RAMHT handle 0 with the NV4x linear probe starting at hash 0.  Slot
+ * 0 is already occupied in our channel by the 2D surface object
+ * (0x80000010 hashes to 0), so the null handle normally lands in the next
+ * free slot; the hardware lookup for method argument 0 probes the same way. */
+static int nv43_3d_insert_null_handle(void) {
+    for (uint32_t slot = 0; slot < 512U; ++slot) {
+        uint32_t h = pdv_mmio_read32(g_nv43.pramin + slot * 2U);
+        uint32_t ctx = pdv_mmio_read32(g_nv43.pramin + slot * 2U + 1U);
+        if (h == NV43_HANDLE_NULL && ctx != 0U) return 1; /* already present */
+        if (h == 0U && ctx == 0U) {
+            pdv_mmio_write32(g_nv43.pramin + slot * 2U, NV43_HANDLE_NULL);
+            pdv_mmio_write32(g_nv43.pramin + slot * 2U + 1U,
+                             0x00100000U | NV43_3D_NULL_INST);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int nv43_3d_init_object(void) {
     if (!g_nv43.pramin) return 0;
     uint32_t h = NV43_HANDLE_3D;
@@ -766,6 +822,17 @@ static int nv43_3d_init_object(void) {
     nv43_instance_word(NV43_3D_INST, 3, NV43_3D_DMA_INST);
     nv43_instance_word(NV43_3D_INST, 4, 0U);
     nv43_instance_word(NV43_3D_INST, 5, 0U);
+    /* Register the NV01_NULL_CLASS object at RAMHT handle 0.  Methods
+     * 0x0180..0x01FC always resolve their argument through RAMHT, so binding
+     * DMA_FENCE to "null" (0) only works when handle 0 has a real entry; the
+     * previous handle-0-less binding raised PFIFO CACHE_ERROR (HASH_FAILED)
+     * at the first method after 0x01A0.  The NV4x null instance layout is
+     * class marker word0=0x00001030 and limit word1=0xFFFFFFFF. */
+    nv43_instance_word(NV43_3D_NULL_INST, 0, NV43_3D_NULL_CLASS_W0);
+    nv43_instance_word(NV43_3D_NULL_INST, 1, NV43_3D_NULL_LIMIT);
+    nv43_instance_word(NV43_3D_NULL_INST, 2, 0U);
+    nv43_instance_word(NV43_3D_NULL_INST, 3, 0U);
+    if (!nv43_3d_insert_null_handle()) return 0;
     klog_info("[NV43] 3D: NV40_3D object ready handle=%08x inst=0x%x dma=%08x->0x%x class=%08x sub=%u",
               NV43_HANDLE_3D, NV43_3D_INST, NV43_HANDLE_3D_DMA, NV43_3D_DMA_INST,
               NV43_3D_CLASS_WORD, NV43_SUB_3D);
@@ -901,16 +968,20 @@ static int nv43_3d_emit_static(void) {
      * at method 0x01a4.  It requires a fence notifier whose VRAM address is
      * 4KiB aligned (the DMA object's "adjust" field must be 0); Mesa allocates
      * a dedicated notifier for that.  We never use FENCE_OFFSET / FENCE_VALUE,
-     * so bind the null handle exactly like Mesa's older nv40 driver did,
-     * leaving the slot unbound. */
+     * so bind the RAMHT handle 0 null object (registered by
+     * nv43_3d_init_object) to leave the slot unbound without a NO_HASH
+     * CACHE_ERROR.
+     *
+     * DMA_QUERY is not emitted: the driver never issues queries and the slot
+     * expects a dedicated notifier-class object rather than the generic VRAM
+     * DMA object used for the texture/RT/vertex slots. */
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(0x0000U, 1U), NV43_HANDLE_3D,
             NV43_3D_P(NV43_3D_M_DMA_NOTIFY, 4U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
             NV43_3D_P(NV43_3D_M_DMA_COLOR0, 4U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA, NV43_HANDLE_3D_DMA,
-            NV43_3D_P(NV43_3D_M_DMA_FENCE, 1U), 0U,
-            NV43_3D_P(NV43_3D_M_DMA_QUERY, 1U), NV43_HANDLE_3D_DMA,
+            NV43_3D_P(NV43_3D_M_DMA_FENCE, 1U), NV43_HANDLE_NULL,
             NV43_3D_P(NV43_3D_M_DMA_COLOR2, 2U), NV43_HANDLE_3D_DMA,
             NV43_HANDLE_3D_DMA))
         return 0;

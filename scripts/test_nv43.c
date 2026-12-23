@@ -457,10 +457,23 @@ static void emu_draw_quad(void) {
     }
 }
 
-static uint32_t emu_ramht_lookup(uint32_t handle, uint32_t* out_engine) {
+static uint32_t emu_ramht_slot(uint32_t handle) {
     uint32_t hash = (handle ^ (handle >> 9) ^ (handle >> 18) ^ (handle >> 27)) & 0x1FFU;
-    assert(pramin[hash * 2U] == handle);
-    uint32_t val = pramin[hash * 2U + 1U];
+    for (uint32_t probe = 0; probe < 512U; ++probe) {
+        uint32_t slot = (hash + probe) & 0x1FFU;
+        uint32_t h = pramin[slot * 2U];
+        uint32_t ctx = pramin[slot * 2U + 1U];
+        if (h == handle && ctx != 0U) return slot;
+        if (h == 0U && ctx == 0U) break;
+    }
+    assert(!"RAMHT lookup failed");
+    return 0;
+}
+
+static uint32_t emu_ramht_lookup(uint32_t handle, uint32_t* out_engine) {
+    uint32_t slot = emu_ramht_slot(handle);
+    assert(pramin[slot * 2U] == handle);
+    uint32_t val = pramin[slot * 2U + 1U];
     if (out_engine) *out_engine = (val >> 20) & 3U;
     return val & 0xFFFFU;
 }
@@ -498,16 +511,25 @@ static void emu_process(uint32_t from, uint32_t to) {
                         uint32_t m = method + 4U * k;
                         uint32_t v = ring[i + 1U + k];
                         assert(emu_valid_3d_method(m));
-                        if (m >= 0x0180U && m < 0x0200U && v != 0U) {
+                        if (m >= 0x0180U && m < 0x0200U) {
                             /* PFIFO puller translates handles in 0x0180..0x01FC
-                             * via RAMHT and PGRAPH validates DMA class 0x003D.
-                             * A zero value binds the null handle (used for
-                             * DMA_FENCE, which rejects generic VRAM DMA objects). */
+                             * via RAMHT.  Handle 0 must resolve to the registered
+                             * NV01_NULL_CLASS object (used for DMA_FENCE, which
+                             * rejects the generic VRAM DMA object); a bare 0
+                             * without that RAMHT entry is a CACHE_ERROR(NO_HASH). */
                             uint32_t engine = 0;
                             uint32_t inst = emu_ramht_lookup(v, &engine);
-                            assert(engine == 0U && inst >= 0x1000U);
                             uint32_t w0 = pramin[(inst - 0x1000U) * 4U];
-                            assert((w0 & 0xFFFU) == 0x03DU);
+                            if (v == 0U) {
+                                assert(engine == 1U);
+                                assert(inst == NV43_3D_NULL_INST);
+                                assert(w0 == NV43_3D_NULL_CLASS_W0);
+                                assert(pramin[(inst - 0x1000U) * 4U + 1U] ==
+                                       NV43_3D_NULL_LIMIT);
+                            } else {
+                                assert(engine == 0U && inst >= 0x1000U);
+                                assert((w0 & 0xFFFU) == 0x03DU);
+                            }
                             v = inst;
                         }
                         emu_method(m, v);
@@ -1264,8 +1286,16 @@ static void test_3d_object_and_selftest(void) {
 
     /* Command stream: object bound on subchannel 7, normal DMA slots resolved
      * from NV43_HANDLE_3D_DMA -> NV43_3D_DMA_INST (class 0x003D).  DMA_FENCE
-     * must stay null: PGRAPH rejects the generic DMA object there (it wants a
-     * 4KiB-aligned fence notifier). */
+     * must resolve handle 0 to the registered NV01_NULL_CLASS object: PGRAPH
+     * rejects the generic DMA object there (it wants a 4KiB-aligned fence
+     * notifier), while a method argument of 0 without a RAMHT handle-0 entry
+     * raises PFIFO CACHE_ERROR(NO_HASH). */
+    uint32_t null_slot = emu_ramht_slot(0U);
+    assert(pramin[null_slot * 2U] == 0U);
+    assert(pramin[null_slot * 2U + 1U] == (0x00100000U | NV43_3D_NULL_INST));
+    uint32_t null_base = (NV43_3D_NULL_INST - 0x1000U) * 4U;
+    assert(pramin[null_base] == NV43_3D_NULL_CLASS_W0);
+    assert(pramin[null_base + 1U] == NV43_3D_NULL_LIMIT);
     assert(emu.obj_bound && emu.obj_binds >= 1);
     assert(emu.dma_notify == NV43_3D_DMA_INST);
     assert(emu.dma_tex0 == NV43_3D_DMA_INST);
@@ -1277,8 +1307,8 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.dma_zeta == NV43_3D_DMA_INST);
     assert(emu.dma_vtx0 == NV43_3D_DMA_INST);
     assert(emu.dma_vtx1 == NV43_3D_DMA_INST);
-    assert(emu.dma_fence == 0U);
-    assert(emu.dma_query == NV43_3D_DMA_INST);
+    assert(emu.dma_fence == NV43_3D_NULL_INST);
+    assert(emu.dma_query == 0U);
     /* All four MRT surface pitches must be valid (>= 64B, 64B aligned) to avoid
      * PGRAPH INVALID_STATE / DMA_WIDTH_B on real NV43 hardware without grctx. */
     assert(emu.color1_pitch >= 64U && (emu.color1_pitch & 63U) == 0U);
