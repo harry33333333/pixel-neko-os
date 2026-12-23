@@ -466,9 +466,12 @@ static int rsn_aes_key_unwrap(const uint8_t kek[16], const uint8_t* in,
     for (size_t i = 0; i < n; i++) memcpy(r[i], in + 8 + i * 8, 8);
     for (int j = 5; j >= 0; j--) {
         for (size_t i = n; i >= 1; i--) {
-            uint8_t t = (uint8_t)(n * (size_t)j + i);
+            /* RFC 3394 XORs the full 64-bit step counter into A (big endian);
+             * truncating it to 8 bits breaks unwrap once n > 42 (t > 255). */
+            uint64_t t = (uint64_t)n * (uint64_t)j + i;
             uint8_t block[16];
-            for (int k = 0; k < 8; k++) block[k] = a[k] ^ (k == 7 ? t : 0);
+            for (int k = 0; k < 8; k++)
+                block[k] = a[k] ^ (uint8_t)(t >> (56 - k * 8));
             memcpy(block + 8, r[i - 1], 8);
             uint8_t dec[16];
             aes128_decrypt_block(&aes, block, dec);
@@ -836,8 +839,15 @@ static void rsn_prf(const uint8_t* key, size_t key_len, const char* label,
                     size_t out_len, int use_sha256) {
     size_t done = 0;
     uint8_t counter = 0;
-    uint8_t msg[96];
+    /* PRF input = label (<= 22 bytes, here "Pairwise key expansion") + NUL +
+     * 76 bytes of MAC/nonce data + the 1-byte counter = 100 bytes.  The old
+     * 96-byte buffer wrote the counter past the end of msg[] and made the
+     * HMAC input for every block after the first read stale stack bytes, so
+     * KCK was right but KEK/TK (PTK bytes 20+) were wrong and M3 key data
+     * could not be unwrapped. */
+    uint8_t msg[128];
     size_t llen = strlen(label);
+    if (llen + 1 + data_len + 1 > sizeof(msg)) return;
     while (done < out_len) {
         memcpy(msg, label, llen);
         msg[llen] = 0;
@@ -1033,7 +1043,8 @@ static int rsn_parse_key_data(rsn_state_t* r, const uint8_t* kd, size_t kd_len) 
                 }
                 /* IGTK (9) / BIGTK KDEs are reserved for PMF support. */
             }
-        } else if (id == WIFI_IE_RSN && elen <= sizeof(r->rsn_ie)) {
+        } else if (id == WIFI_IE_RSN &&
+                   (size_t)elen + 2 <= sizeof(r->rsn_ie)) {
             memcpy(r->rsn_ie, kd + pos, (size_t)elen + 2);
             r->rsn_ie_len = (uint8_t)(elen + 2);
         }
@@ -1124,7 +1135,8 @@ static void rsn_handle_m3(wifi_dev_t* dev, const uint8_t* eapol, size_t len,
         if ((kd_len % 8) != 0 || kd_len < 16 || kd_len > sizeof(plain)) return;
         plain_len = rsn_aes_key_unwrap(r->kek, kd, kd_len, plain, sizeof(plain));
         if (plain_len < 0) {
-            log_printf("[WIFI] RSN: key data unwrap failed\n");
+            log_printf("[WIFI] RSN: key data unwrap failed (keyinfo=0x%04x "
+                       "kd=%u)\n", (unsigned)key_info, (unsigned)kd_len);
             return;
         }
     } else {

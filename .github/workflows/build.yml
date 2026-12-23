@@ -45,6 +45,11 @@ jobs:
       - name: Verify kernel A2-A6 host logic
         run: |
           bash scripts/test_kernel_a2a6.sh
+      - name: Verify RSN/WPA2 key derivation and key-data unwrap
+        run: |
+          gcc -std=gnu11 -O2 -Iinclude -Inet -Inet/wifi \
+            scripts/test_rsn.c -o "$RUNNER_TEMP/test-rsn"
+          "$RUNNER_TEMP/test-rsn"
       - name: Verify licenses, fonts and WPT manifest
         run: |
           python3 scripts/license_scan.py

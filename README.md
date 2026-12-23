@@ -2,24 +2,22 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A453f - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A453g - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A453f**：修复 **WPA2 热点（实机 ASUS-6600）点选后仍连接失败、且首次打开
-Wi-Fi 页需要手动刷新才能看到热点** 的问题——修正 RSN/WPA1 解析顺序缺陷：当合法信标把 WPA1
-vendor IE 放在 RSN IE 之前时，BSS 会被误标为“不支持”，导致连接请求查不到可用目标而改写为
-全频段扫描并以 `-ENOENT` 失败；现在会在全部 IE 解析后按 RSN 结果重新计算兼容性。扫描不再在
-开始时清空 BSS 缓存，控制面板与连接请求可直接使用缓存中兼容且信号最强的 BSS，5 GHz 扫描驻留
-提高到 260 ms，扫描日志分别统计 2.4/5 GHz 与缓存数量。控制面板进入 Wi-Fi 页会自动发起扫描，
-不再必须先点“扫描热点”；目标被拒绝时不再无限重扫，并打印目标 BSS 的 security / PMF / CCMP /
-group / AKM 等诊断字段；对要求 PMF 的 WPA2-PSK AP 会通告 MFP-capable 以尝试初始连接
-（BIP/SA Query 尚未实现）。另含 v26A453e 的 AR9280 TX、2.4/5 GHz、WPA2/GTK、ping 验证与
-输入框修复；本次仍不修复 6600LE 的 3D 加速问题。
-另含此前全部 v26A452–v26A453e 修复。
+**最新版本 v26A453g**：修复 **实机 ASUS-6600 WPA2-PSK 四次握手最后一步（M3 密钥数据解包）失败**——
+`rsn_prf()` 的 HMAC 消息缓冲区只有 96 字节，而 `Pairwise key expansion` + 76 字节 MAC/Nonce 数据 +
+计数器实际需要 100 字节；越界写使第一个块之后的 PRF 结果（PTK 第 20 字节起）错误。KCK 仍正确，
+所以 M3 的 MIC 校验通过，但由 PTK[16..31] 得到的 KEK 错误，`rsn_aes_key_unwrap()` 必然失败，
+日志停在 `RSN: key data unwrap failed` 并在 4 次重传后掉线。现扩大消息缓冲区，新增
+`scripts/test_rsn.c` 宿主回归测试（独立 Python/OpenSSL 参考向量 + 合成 M3→M4 完整路径）并接入 CI；
+同时修正 RFC 3394 Key Unwrap 在超大 key data（n > 42，t > 255）时的 64 位计数器截断和 RSN IE
+解析边界检查。`angela` 是输入的密码错误，其 M1 重传属于预期，不在本次修复范围内。
+另含此前全部 v26A452–v26A453f 修复；6600LE 的 3D 加速问题仍未修复。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A453f 更新速览
+### 🆕 v26A452a → v26A453g 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -84,6 +82,13 @@ group / AKM 等诊断字段；对要求 PMF 的 WPA2-PSK AP 会通告 MFP-capabl
   连接优先复用缓存中兼容的最强 BSS，5 GHz 驻留提升至 260 ms；控制面板打开 Wi-Fi 页自动扫描，
   目标不支持时限制重试并输出 BSS 诊断日志；WPA2-PSK + 强制 PMF 目标会通告 MFP-capable
   尝试连接（BIP/SA Query 未实现）。未修复 6600LE 3D 加速。
+- **v26A453g**：**RSN PRF 缓冲区越界与 M3 密钥数据解包修复**——`rsn_prf()` 的 `msg[96]` 实际需要
+  100 字节（`Pairwise key expansion\0` + 76 字节 MAC/Nonce + 1 字节计数器），越界写使 PTK 第 20
+  字节起的 HMAC 结果错误：KCK（PTK[0..15]）仍正确，所以 M3 的 MIC 校验通过，但 KEK（PTK[16..31]）
+  错误，导致 `RSN: key data unwrap failed`，实机 ASUS-6600 四次重传后掉线。现扩大为 128 字节；
+  新增 `scripts/test_rsn.c`（独立参考向量 + 合成 M3→M4→GTK 安装→连接的宿主测试）并在 CI 中执行；
+  同时修复 RFC 3394 unwrap 的 64 位计数器截断（n > 42）与 RSN IE 解析边界检查。`angela` 为错误
+  密码（本就不应连接成功）。未修复 6600LE 3D 加速。
 
 ---
 
@@ -182,18 +187,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453f.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A453g.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A453f.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A453g.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453f.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453g.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -202,8 +207,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A453f.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453f：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A453f）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A453g：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A453g）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

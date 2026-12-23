@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453f`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453g`）
 
-在当前 `main` 主干（**`v26A453f`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453g`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453f`）
+## 一、 核心架构与规范（`v26A453g`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -604,6 +604,9 @@ v26A453f 起 MLME 扫描期间保留 BSS 缓存并原位刷新，连接优先选
 WPA1 vendor IE 与 RSN IE 的先后顺序不再影响兼容性；不兼容目标会输出 `bss_sec`/`pmf`/`ccmp`/
 `group`/`akm` 等诊断字段并限制重复扫描；WPA2-PSK 且要求 PMF 的目标会通告 MFP-capable
 以尝试连接（BIP/SA Query 尚未实现）。
+v26A453g 修复 `rsn_prf()` 96 字节消息缓冲区越界导致的 PTK 后 28 字节（KEK/TK）错误——这正是
+`RSN: key data unwrap failed` 的根因；同时修正 RFC 3394 unwrap 的 64 位计数器处理与 RSN IE
+解析边界检查，并新增 `scripts/test_rsn.c` 宿主回归测试（CI 执行）。
 
 ---
 

@@ -1,4 +1,4 @@
-# 网络（v26A453f）
+# 网络（v26A453g）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -50,6 +50,15 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   WPA3-SAE、强制 PMF（802.11w）、WPA1/TKIP 组密码或仅 WEP 的网络；若日志显示目标因这些
   字段被拒绝，需要调整路由器安全模式或等待后续实现；对要求 PMF 的 WPA2-PSK AP，
   本版会通告 MFP-capable 以尝试完成初始连接（BIP/SA Query 尚未实现，日志会提示）。
+  v26A453g 修复 ASUS-6600 实机日志停在 `RSN: key data unwrap failed` 的根因：
+  `rsn_prf()` 的消息缓冲区按 96 字节分配，但 PTK 推导的 `Pairwise key expansion` HMAC 输入
+  需要 100 字节（22 字节 label + NUL + 76 字节 MAC/Nonce 数据 + 1 字节计数器）。越界写使第 2/3 个
+  PRF 块的输入为残留栈数据，PTK 第 20 字节起（KEK/TK）错误；由于 KCK（PTK[0..15]）仍正确，
+  M3 的 MIC 校验通过，但用错误 KEK 做 RFC 3394 Key Unwrap 必然失败。现扩大为 128 字节，并新增
+  `scripts/test_rsn.c` 宿主回归测试（CI 执行），覆盖标准 PTK / PBKDF2 / RFC 3394 向量、
+  n > 42 的大 key data 解包，以及合成 M3 → M4 → GTK 安装 → 已连接的完整路径；RSN IE 解析
+  也补了 `elen + 2 <= sizeof(rsn_ie)` 边界检查。日志中的 `angela` 是输错密码（M1 重传、M3
+  永不出现）属于预期，不应视为缺陷。以上为宿主测试结论，实机联网结果仍以设备日志为准。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /
