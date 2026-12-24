@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453k)
+# Pixel Neko OS Desktop (v26A454a1)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -167,6 +167,22 @@ are the vertex-program temporary register file size (`REGISTER_COUNT`, 32 or
 48). Sending `0x0000FFFF` left `REGISTER_COUNT == 0`, which real NV43 silicon
 rejects. The driver now emits `0x0020FFFF` (32 VP registers | `0xFFFF` count)
 and `scripts/test_nv43.c` enforces a valid `REGISTER_COUNT` on `0x1EF8`.
+
+**NV43 TEX_FORMAT required bit 15 fix (v26A454a1)** — the v26A453k hardware
+log confirmed the PFIFO `CACHE_ERROR` and the `TRANSFORM_TIMEOUT` fault were
+both resolved and trapped at `mthd=0x1a04` (`NV40_3D TEX_FORMAT0`) with
+`intr=00100000`, `nstatus=02000000` (`INVALID_VALUE`), `nsource=00000002`
+(`DATA_ERROR`) and `data=00016529`. On NV40_3D the `FORMAT` field is only
+bits `[12:8]`; bit 15 (`0x8000`) is a mandatory separate bit, unnamed in
+Envytools but programmed unconditionally by Mesa for every NV40 texture view
+(`nv30_texture.c`: `so->fmt |= 0x00008000`) and by its NV40 blit path
+(`nv30_transfer.c`: `texfmt |= 0x00008000`). v26A453c removed it together
+with the NV30-only LOG2 size bits, which turned the correct value
+`0x0001E529` into `0x00016529`. The driver now sets
+`NV43_3D_TEXFMT_UNK15` again (A8R8G8B8 | LINEAR | RECT | NO_BORDER |
+DIMS_2D | DMA0 | MIPMAP_COUNT=1 = `0x0001E529`). `scripts/test_nv43.c`
+asserts that bit 15 is present, bits `[31:20]` are zero, and the self-test
+texture format is exactly `0x0001E529`.
 
 ## Live mode
 

@@ -918,11 +918,20 @@ static int nv43_3d_bind_tex(int unit, uint32_t off, uint32_t w, uint32_t h,
         return 1;
     /* NV40_3D TEX_FORMAT uses TEX_NPOT_SIZE (0x1A18) for dimensions and
      * TEX_SIZE1 (0x1840) for linear pitch; do not write NV30-only log2 size
-     * bits [31:20] into TEX_FORMAT or NV30-only RECT_PITCH into TEX_SWIZZLE. */
+     * bits [31:20] into TEX_FORMAT or NV30-only RECT_PITCH into TEX_SWIZZLE.
+     *
+     * Bit 15 (0x8000) is NOT a NV30 log2 size bit: it is part of the NV40
+     * TEX_FORMAT encoding.  Envytools leaves it unnamed, but Mesa programs it
+     * for every NV40 texture view (nv30_texture.c: "so->fmt |= 0x00008000";
+     * older nvfx nv40_fragtex.c: "txf |= 0x8000") and its NV40 blit path also
+     * sets it (nv30_transfer.c: "texfmt |= 0x00008000").  Real NV43 PGRAPH
+     * rejects TEX_FORMAT without it with DATA_ERROR / INVALID_VALUE: the
+     * v26A453k 6600LE log trapped at mthd=0x1a04 with data=0x00016529
+     * (= this value without 0x8000). */
     uint32_t fmt = NV43_3D_TEXFMT_FORMAT_A8R8G8B8 | NV43_3D_TEXFMT_LINEAR |
                    NV43_3D_TEXFMT_RECT | NV43_3D_TEXFMT_NO_BORDER |
                    NV43_3D_TEXFMT_DIMS_2D | NV43_3D_TEXFMT_DMA0 |
-                   NV43_3D_TEXFMT_MIP_COUNT_1;
+                   NV43_3D_TEXFMT_UNK15 | NV43_3D_TEXFMT_MIP_COUNT_1;
     uint32_t swz = NV43_3D_TEXSWZ_IDENTITY;
     uint32_t base = NV43_3D_M_TEX_OFFSET0 + (uint32_t)unit * NV43_3D_M_TEX_UNIT_STRIDE;
     if (!NV43_3D_SUBMIT(

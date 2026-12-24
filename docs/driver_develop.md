@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453k`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a1`）
 
-在当前 `main` 主干（**`v26A453k`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a1`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453k`）
+## 一、 核心架构与规范（`v26A454a1`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -634,6 +634,17 @@ PGRAPH 在 `mthd=1ef8` 上报 `nstatus=02000000`（`INVALID_VALUE`）/ `nsource=
 （`DATA_ERROR`），`data=0000ffff`。NV40_3D 的 `0x1EF8` 低 16 位为超时计数，高 16 位为
 顶点程序临时寄存器数（`REGISTER_COUNT`，需为 32 即 `0x0020` 或 48 即 `0x0030`），不能为 0。
 现改为发送 `0x0020FFFF`，并在 `scripts/test_nv43.c` 中断言高 16 位为有效寄存器数。
+v26A454a1 修复 NV43（6600LE）3D 自检在 `TEX_FORMAT`（`0x1A04`）上的 PGRAPH 故障：
+v26A453k 实机日志确认 PFIFO `CACHE_ERROR` 与 `TRANSFORM_TIMEOUT` 均已消除，自检推进到纹理
+单元初始化，随后在 `mthd=1a04` 上报 `nstatus=02000000`（`INVALID_VALUE`）/
+`nsource=00000002`（`DATA_ERROR`），`data=00016529`。NV40_3D 的 `FORMAT` 字段仅占
+bits `[12:8]`，bit15（`0x8000`）是独立的必备位——Envytools 未命名该位，但 Mesa 的
+`nv30_texture.c` 对所有 NV40 纹理视图无条件执行 `so->fmt |= 0x00008000`，
+`nv30_transfer.c` 的 NV40 blit 也执行 `texfmt |= 0x00008000`。v26A453c 在清除 NV30 专属的
+日志尺寸位（bits `[31:20]`）时误将 bit15 一并删除，导致发送值 `0x00016529` 缺少该位。
+现恢复 `NV43_3D_TEXFMT_UNK15`，完整格式为 `0x0001E529`（A8R8G8B8 + LINEAR + RECT +
+NO_BORDER + DIMS_2D + DMA0 + MIPMAP_COUNT=1）；`scripts/test_nv43.c` 断言 bit15 必须存在、
+bits `[31:20]` 必须为 0 且自检纹理格式精确等于 `0x0001E529`。
 
 ---
 

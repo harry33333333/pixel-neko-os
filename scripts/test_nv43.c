@@ -149,7 +149,16 @@ static void emu_method(uint32_t method, uint32_t v) {
         if (unit < 2U) {
             switch (sub) {
                 case 0x00U: emu.tex_off[unit] = v; break;
-                case 0x04U: emu.tex_fmt[unit] = v; break;
+                case 0x04U:
+                    /* NV40_3D TEX_FORMAT: FORMAT is only bits [12:8] and
+                     * bits [31:20] are NV30-only log2 sizes, but bit 15
+                     * (0x8000) is mandatory.  Missing it raises PGRAPH
+                     * DATA_ERROR / INVALID_VALUE on real NV43 (v26A453k log:
+                     * mthd=0x1a04 data=0x00016529). */
+                    assert((v & NV43_3D_TEXFMT_UNK15) != 0U);
+                    assert((v & 0xFFF00000U) == 0U);
+                    emu.tex_fmt[unit] = v;
+                    break;
                 case 0x0CU: emu.tex_en[unit] = v; break;
                 case 0x10U: emu.tex_swz[unit] = v; break;
                 case 0x14U: emu.tex_filter[unit] = v; break;
@@ -293,6 +302,7 @@ static int emu_tex_ok(int unit) {
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_RECT)) return 0;
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_LINEAR)) return 0;
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_DMA0)) return 0;
+    if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_UNK15)) return 0;
     if ((emu.tex_fmt[unit] & 0x1F00U) != NV43_3D_TEXFMT_FORMAT_A8R8G8B8) return 0;
     if (!(emu.tex_en[unit] & NV43_3D_TEXEN_ENABLE)) return 0;
     if ((emu.tex_npot[unit] >> 16) == 0U || (emu.tex_npot[unit] & 0xFFFFU) == 0U)
@@ -1325,6 +1335,10 @@ static void test_3d_object_and_selftest(void) {
     /* NV40 TEX_FORMAT/TEX_SWIZZLE must not carry NV30-only high bits. */
     assert((emu.tex_fmt[0] & 0xFFF00000U) == 0U);
     assert((emu.tex_swz[0] & 0xFFFF0000U) == 0U);
+    /* Bit 15 is required for every NV40 texture unit; the self-test binds a
+     * one-level linear RECT A8R8G8B8 texture, i.e. Mesa's 0x0001E529. */
+    assert(emu.tex_fmt[0] == 0x0001E529U);
+    assert(emu.tex_fmt[1] == 0x0001E529U);
     /* Pass-through vertex program: 8 attributes -> HPOS/COL0/COL1/TEX0..TEX4 */
     assert(emu.vp_words[0][0] == 0x401F9C6CU);
     assert(emu.vp_words[0][3] == (0x6041FF80U | (0U << 2)));   /* o0  HPOS   a0 */
