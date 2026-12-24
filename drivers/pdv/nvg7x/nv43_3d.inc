@@ -219,8 +219,15 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_TEXFMT_MIP_COUNT_1      (1U << 16)
 #define NV43_3D_TEXEN_ENABLE            0x80000000U
 #define NV43_3D_TEXWRAP_CLAMP_U         (3U | (3U << 8) | (3U << 16))
-#define NV43_3D_TEXFILTER_NEAREST       (0x00010000U | 0x01000000U)
-#define NV43_3D_TEXFILTER_LINEAR        (0x00020000U | 0x02000000U)
+/* NV40 TEX_FILTER bit 13 (0x2000) is required on real silicon but is
+ * unnamed in Envytools.  Mesa programs it for every sampler and in its NV40
+ * blit path: nv30_texture.c ("so->filt = filter_mode(cso) | 0x00002000") and
+ * nv30_transfer.c ("MIN_LINEAR | MAG_LINEAR | 0x00002000", likewise for
+ * NEAREST).  The v26A454a1 6600LE log trapped at mthd=0x1a14 (TEX_FILTER0)
+ * with data=0x02020000, i.e. this value without bit 13. */
+#define NV43_3D_TEXFILTER_UNK13         0x00002000U
+#define NV43_3D_TEXFILTER_NEAREST       (NV43_3D_TEXFILTER_UNK13 | 0x00010000U | 0x01000000U)
+#define NV43_3D_TEXFILTER_LINEAR        (NV43_3D_TEXFILTER_UNK13 | 0x00020000U | 0x02000000U)
 /* S0 selects S1 for all components, S1 writes identity swizzle. */
 #define NV43_3D_TEXSWZ_IDENTITY         0x0000AAE4U
 

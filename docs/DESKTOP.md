@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a1)
+# Pixel Neko OS Desktop (v26A454a2)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -183,6 +183,19 @@ with the NV30-only LOG2 size bits, which turned the correct value
 DIMS_2D | DMA0 | MIPMAP_COUNT=1 = `0x0001E529`). `scripts/test_nv43.c`
 asserts that bit 15 is present, bits `[31:20]` are zero, and the self-test
 texture format is exactly `0x0001E529`.
+
+**NV43 TEX_FILTER required bit 13 fix (v26A454a2)** — the v26A454a1 hardware
+log confirmed the `TEX_FORMAT` fault was resolved and trapped at
+`mthd=0x1a14` (`NV40_3D TEX_FILTER0`) with `intr=00100000`,
+`nstatus=02000000` (`INVALID_VALUE`), `nsource=00000002` (`DATA_ERROR`) and
+`data=02020000`. NV40 `TEX_FILTER` bit 13 (`0x2000`) is required on real
+silicon but is unnamed in Envytools; Mesa sets it for every sampler
+(`nv30_texture.c`: `so->filt = filter_mode(cso) | 0x00002000`) and for both
+LINEAR and NEAREST in its NV40 blit path (`nv30_transfer.c`). The driver now
+emits `NV43_3D_TEXFILTER_LINEAR = 0x02022000` and
+`NV43_3D_TEXFILTER_NEAREST = 0x01012000`. `scripts/test_nv43.c` asserts that
+bit 13 is present and that the self-test linear filter value is exactly
+`0x02022000`.
 
 ## Live mode
 

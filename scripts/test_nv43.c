@@ -161,7 +161,14 @@ static void emu_method(uint32_t method, uint32_t v) {
                     break;
                 case 0x0CU: emu.tex_en[unit] = v; break;
                 case 0x10U: emu.tex_swz[unit] = v; break;
-                case 0x14U: emu.tex_filter[unit] = v; break;
+                case 0x14U:
+                    /* NV40 TEX_FILTER requires bit 13 (0x2000); Mesa sets it
+                     * for every sampler and blit.  Missing it raises PGRAPH
+                     * DATA_ERROR / INVALID_VALUE on real NV43 (v26A454a1 log:
+                     * mthd=0x1a14 data=0x02020000). */
+                    assert((v & NV43_3D_TEXFILTER_UNK13) != 0U);
+                    emu.tex_filter[unit] = v;
+                    break;
                 case 0x18U: emu.tex_npot[unit] = v; break;
                 default: break;
             }
@@ -305,6 +312,7 @@ static int emu_tex_ok(int unit) {
     if (!(emu.tex_fmt[unit] & NV43_3D_TEXFMT_UNK15)) return 0;
     if ((emu.tex_fmt[unit] & 0x1F00U) != NV43_3D_TEXFMT_FORMAT_A8R8G8B8) return 0;
     if (!(emu.tex_en[unit] & NV43_3D_TEXEN_ENABLE)) return 0;
+    if (!(emu.tex_filter[unit] & NV43_3D_TEXFILTER_UNK13)) return 0;
     if ((emu.tex_npot[unit] >> 16) == 0U || (emu.tex_npot[unit] & 0xFFFFU) == 0U)
         return 0;
     return 1;
@@ -1339,6 +1347,10 @@ static void test_3d_object_and_selftest(void) {
      * one-level linear RECT A8R8G8B8 texture, i.e. Mesa's 0x0001E529. */
     assert(emu.tex_fmt[0] == 0x0001E529U);
     assert(emu.tex_fmt[1] == 0x0001E529U);
+    /* TEX_FILTER bit 13 is required; the self-test ends with linear filters
+     * on both texture units (Mesa's MIN_LINEAR | MAG_LINEAR | 0x2000). */
+    assert(emu.tex_filter[0] == 0x02022000U);
+    assert(emu.tex_filter[1] == 0x02022000U);
     /* Pass-through vertex program: 8 attributes -> HPOS/COL0/COL1/TEX0..TEX4 */
     assert(emu.vp_words[0][0] == 0x401F9C6CU);
     assert(emu.vp_words[0][3] == (0x6041FF80U | (0U << 2)));   /* o0  HPOS   a0 */

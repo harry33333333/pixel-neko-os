@@ -2,25 +2,25 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a1 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454a2 - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a1**：修复 **实机 GeForce 6600 LE（NV43）3D DWM 自检在 `TEX_FORMAT`
-方法上触发 PGRAPH DATA_ERROR** 的问题——v26A453k 实机日志确认 PFIFO `CACHE_ERROR` 与
-`TRANSFORM_TIMEOUT`（`0x1EF8`）故障均已消除，随后在 `mthd=1a04`（`NV40_3D TEX_FORMAT0`）
-上报 `PGRAPH intr=00100000 nstatus=02000000 (INVALID_VALUE) nsource=00000002 (DATA_ERROR)`，
-`data=00016529`。NV40_3D 的格式字段仅占 bits `[12:8]`，位 15（`0x8000`）是独立的必备位
-（Envytools 未命名，但 Mesa `nv30_texture.c` 对所有 NV40 纹理视图无条件 `so->fmt |= 0x00008000`，
-`nv30_transfer.c` 的 NV40 blit 也置位）；v26A453c 清理 NV30 日志尺寸位时误将它一并删除，
-使格式变为 `0x00016529`。现恢复 bit15，完整格式为 `0x0001E529`（A8R8G8B8 + LINEAR + RECT +
-NO_BORDER + DIMS_2D + DMA0 + MIPMAP_COUNT=1），`scripts/test_nv43.c` 断言该精确格式与高位约束。
-另含此前全部 v26A452–v26A453k 修复（AR9280 CCMP 数据帧 TX/RX 与 DHCP/静态 IPv4、NV43
-`TRANSFORM_TIMEOUT`/`DMA_FENCE` RAMHT null 对象等）。6600LE 3D 自检是否最终通过待下一份
-实机日志确认。
+**最新版本 v26A454a2**：修复 **实机 GeForce 6600 LE（NV43）3D DWM 自检在 `TEX_FILTER`
+方法上触发 PGRAPH DATA_ERROR** 的问题——v26A454a1 实机日志确认 `TEX_FORMAT` 故障已消除，
+随后在 `mthd=1a14`（`NV40_3D TEX_FILTER0`）上报 `PGRAPH intr=00100000
+nstatus=02000000 (INVALID_VALUE) nsource=00000002 (DATA_ERROR)`，`data=02020000`。
+NV40 `TEX_FILTER` 的 bit13（`0x2000`）是 Envytools 未命名的必备位：Mesa `nv30_texture.c`
+对所有 sampler 执行 `so->filt = filter_mode(cso) | 0x00002000`，`nv30_transfer.c` 的
+NV40 blit 对 LINEAR / NEAREST 也均置位。此前缺少该位，使
+`MIN_LINEAR | MAG_LINEAR` 的 `0x02020000` 被实机 PGRAPH 拒绝。现发送 `0x02022000`
+（NEAREST 为 `0x01012000`），`scripts/test_nv43.c` 断言 bit13 存在并校验自检线性过滤值。
+另含此前全部 v26A452–v26A454a1 修复（NV43 `TEX_FORMAT` bit15、`TRANSFORM_TIMEOUT`、
+`DMA_FENCE` RAMHT null 对象、AR9280 CCMP 数据帧 TX/RX 与 DHCP/静态 IPv4 等）。6600LE 3D
+自检是否最终通过待下一份实机日志确认。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a1 更新速览
+### 🆕 v26A452a → v26A454a2 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -122,6 +122,13 @@ NO_BORDER + DIMS_2D + DMA0 + MIPMAP_COUNT=1），`scripts/test_nv43.c` 断言该
   此前被当作 NV30 高位一并清除。现恢复该位，格式为 `0x0001E529`；`scripts/test_nv43.c`
   断言 bit15 必须存在、bits `[31:20]` 必须为 0 且自检纹理格式精确等于 `0x0001E529`。
   CI 的版本号解析放宽为 `[A-Za-z0-9]*` 后缀，以支持 `v26A454a1` 这类多字符后缀。
+- **v26A454a2**：**NV43（6600LE）3D `TEX_FILTER` 必备位修复**——v26A454a1 实机日志确认
+  PFIFO/PGRAPH 已推进到纹理采样状态，在 `mthd=1a14`（`NV40_3D TEX_FILTER0`）报
+  `DATA_ERROR / INVALID_VALUE`（`data=02020000`）。NV40 `TEX_FILTER` 的 bit13（`0x2000`）
+  是 Envytools 未命名的必备位（Mesa `nv30_texture.c` 对所有 sampler 设置
+  `so->filt = filter_mode(cso) | 0x00002000`，`nv30_transfer.c` 的 NV40 blit 对
+  LINEAR / NEAREST 均置位）。现 `NV43_3D_TEXFILTER_LINEAR = 0x02022000`、
+  `NEAREST = 0x01012000`；`scripts/test_nv43.c` 断言 bit13 必须存在并校验自检线性过滤值。
 
 ---
 
@@ -220,18 +227,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a1.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a2.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a1.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454a2.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a1.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a2.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -240,8 +247,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a1.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a1：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a1）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a2：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454a2）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
