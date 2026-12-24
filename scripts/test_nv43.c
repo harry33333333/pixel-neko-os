@@ -109,7 +109,13 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_COLOR2_PITCH) emu.color2_pitch = v;
     else if (method == NV43_3D_M_COLOR3_PITCH) emu.color3_pitch = v;
     else if (method == NV43_3D_M_MULTISAMPLE_CTL) emu.multisample_ctl = v;
-    else if (method == NV43_3D_M_TRANSFORM_TIMEOUT) emu.transform_timeout = v;
+    else if (method == NV43_3D_M_TRANSFORM_TIMEOUT) {
+        /* Real NV43 PGRAPH rejects REGISTER_COUNT==0 (bits 31:16) with
+         * DATA_ERROR / INVALID_VALUE; valid allocations are 32 or 48 regs. */
+        uint32_t reg_count = v >> 16;
+        assert((reg_count == 32U || reg_count == 48U) && (v & 0xFFFFU) != 0U);
+        emu.transform_timeout = v;
+    }
     else if (method == NV43_3D_M_COLOR0_OFFSET) {
         emu.color0_off = v;
         if (emu.rt_hist_n < 16U) {
@@ -1315,7 +1321,7 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.color2_pitch >= 64U && (emu.color2_pitch & 63U) == 0U);
     assert(emu.color3_pitch >= 64U && (emu.color3_pitch & 63U) == 0U);
     assert(emu.multisample_ctl == 0xFFFF0000U);
-    assert(emu.transform_timeout == 0x0000FFFFU);
+    assert(emu.transform_timeout == 0x0020FFFFU);
     /* NV40 TEX_FORMAT/TEX_SWIZZLE must not carry NV30-only high bits. */
     assert((emu.tex_fmt[0] & 0xFFF00000U) == 0U);
     assert((emu.tex_swz[0] & 0xFFFF0000U) == 0U);

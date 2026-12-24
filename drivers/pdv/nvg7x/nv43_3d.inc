@@ -1034,8 +1034,12 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_MRT_BLEND_ENABLE,   0U},
         {NV43_3D_M_BLEND_FUNC_ENABLE,  0U},
         {NV43_3D_M_ENGINE,             NV43_3D_ENGINE_FP_VP},
-        /* Non-zero XF instruction limit (post-reset 0 aborts vertex programs). */
-        {NV43_3D_M_TRANSFORM_TIMEOUT,  0x0000FFFFU},
+        /* NV40_3D TRANSFORM_TIMEOUT (0x1EF8) packs two 16-bit fields:
+         *   [15:0]  = instruction timeout count (0xFFFF)
+         *   [31:16] = VP temp register count (32 = 0x0020 or 48 = 0x0030).
+         * Leaving bits [31:16] as 0 (0x0000FFFF) triggers PGRAPH DATA_ERROR /
+         * INVALID_VALUE on real NV43 silicon. */
+        {NV43_3D_M_TRANSFORM_TIMEOUT,  0x0020FFFFU},
         {NV43_3D_M_FP_PACKER,          0U},
         {NV43_3D_M_VTX_CACHE_INVALIDATE, 0U},
     };

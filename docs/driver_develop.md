@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453J`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A453k`）
 
-在当前 `main` 主干（**`v26A453J`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A453k`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A453J`）
+## 一、 核心架构与规范（`v26A453k`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -628,6 +628,12 @@ NV01_NULL_CLASS（0x0030）对象，实例字为 `0x00001030` / `0xFFFFFFFF`，`
 到该 handle 0；不再绑定未使用的 `DMA_QUERY`（该槽期望 query/notifier 对象而不是通用
 VRAM DMA 对象）。PFIFO 故障日志新增 `CACHE1_GET`、`PULL0/PULL1/HASH` 与失败 cache
 方法/数据诊断，`scripts/test_nv43.c` 已改为模拟 RAMHT 线性探测并断言这些对象字。
+v26A453k 修复 NV43（6600LE）3D 自检在 `TRANSFORM_TIMEOUT`（`0x1EF8`）上的 PGRAPH 故障：
+v26A453J 实机日志确认 PFIFO `CACHE_ERROR` 已消除（`PFIFO intr=0 GET=PUT=0x514`），随后
+PGRAPH 在 `mthd=1ef8` 上报 `nstatus=02000000`（`INVALID_VALUE`）/ `nsource=00000002`
+（`DATA_ERROR`），`data=0000ffff`。NV40_3D 的 `0x1EF8` 低 16 位为超时计数，高 16 位为
+顶点程序临时寄存器数（`REGISTER_COUNT`，需为 32 即 `0x0020` 或 48 即 `0x0030`），不能为 0。
+现改为发送 `0x0020FFFF`，并在 `scripts/test_nv43.c` 中断言高 16 位为有效寄存器数。
 
 ---
 

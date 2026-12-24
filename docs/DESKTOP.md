@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A453J)
+# Pixel Neko OS Desktop (v26A453k)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -155,6 +155,18 @@ the generic VRAM DMA object used for texture/RT/vertex slots. The PFIFO
 CACHE_ERROR path now dumps `CACHE1_GET`, `PULL0`/`PULL1`/`HASH` and the failing
 cache method/data; `scripts/test_nv43.c` models RAMHT linear probing and
 asserts the handle-0 object, its class words and the `DMA_FENCE` instance.
+
+**NV43 TRANSFORM_TIMEOUT register-count fix (v26A453k)** — the v26A453J
+hardware log confirmed the PFIFO `CACHE_ERROR` was resolved (`PFIFO intr=0`,
+`GET=PUT=0x514`), and advanced PGRAPH execution to method `0x1EF8`
+(`NV40_3D TRANSFORM_TIMEOUT`), which trapped with `PGRAPH intr=00100000`,
+`nstatus=02000000` (`INVALID_VALUE`), `nsource=00000002` (`DATA_ERROR`),
+`data=0000ffff`. On NV40_3D (`0x4097`), `0x1EF8` packs two 16-bit fields:
+bits `[15:0]` are the instruction timeout count (`0xFFFF`) and bits `[31:16]`
+are the vertex-program temporary register file size (`REGISTER_COUNT`, 32 or
+48). Sending `0x0000FFFF` left `REGISTER_COUNT == 0`, which real NV43 silicon
+rejects. The driver now emits `0x0020FFFF` (32 VP registers | `0xFFFF` count)
+and `scripts/test_nv43.c` enforces a valid `REGISTER_COUNT` on `0x1EF8`.
 
 ## Live mode
 
