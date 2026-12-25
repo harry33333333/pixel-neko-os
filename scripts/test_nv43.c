@@ -54,9 +54,12 @@ static struct {
     unsigned int obj_binds;
     uint32_t dma_notify, dma_tex0, dma_tex1, dma_col0, dma_col1, dma_col2, dma_col3;
     uint32_t dma_zeta, dma_vtx0, dma_vtx1, dma_fence, dma_query;
+    uint32_t dma_unk190, dma_unk1ac, dma_unk1b0;
     uint32_t fp, fp_control, multisample_ctl, transform_timeout;
     uint32_t engine, render_enable, depth_control, fp_reg_control;
     uint32_t attrib_color, attrib_tex_coord, attrib_tex_coord_ex;
+    uint32_t const_read_limits, mipmap_rounding, vp_scale_w;
+    unsigned int vtx_inv_1710, r1718_flushes;
     uint32_t color0_off, color0_pitch, color1_pitch, color2_pitch, color3_pitch;
     uint32_t rt_fmt, rt_w, rt_h;
     uint32_t scissor_x, scissor_y, scissor_w, scissor_h;
@@ -89,6 +92,7 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_DMA_TEXTURE1) emu.dma_tex1 = v;
     else if (method == NV43_3D_M_DMA_COLOR0) emu.dma_col0 = v;
     else if (method == NV43_3D_M_DMA_COLOR1) emu.dma_col1 = v;
+    else if (method == NV43_3D_M_DMA_UNK190) emu.dma_unk190 = v;
     else if (method == NV43_3D_M_DMA_COLOR2) emu.dma_col2 = v;
     else if (method == NV43_3D_M_DMA_COLOR3) emu.dma_col3 = v;
     else if (method == NV43_3D_M_DMA_ZETA) emu.dma_zeta = v;
@@ -96,6 +100,8 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_DMA_VTXBUF1) emu.dma_vtx1 = v;
     else if (method == NV43_3D_M_DMA_FENCE) emu.dma_fence = v;
     else if (method == NV43_3D_M_DMA_QUERY) emu.dma_query = v;
+    else if (method == NV43_3D_M_DMA_UNK1AC) emu.dma_unk1ac = v;
+    else if (method == NV43_3D_M_DMA_UNK1B0) emu.dma_unk1b0 = v;
     else if (method == NV43_3D_M_RT_HORIZ) emu.rt_w = v >> 16;
     else if (method == NV43_3D_M_RT_VERT) emu.rt_h = v >> 16;
     else if (method == NV43_3D_M_RT_FORMAT) emu.rt_fmt = v;
@@ -112,7 +118,7 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_COLOR3_PITCH) emu.color3_pitch = v;
     else if (method == NV43_3D_M_MULTISAMPLE_CTL) emu.multisample_ctl = v;
     else if (method == NV43_3D_M_ENGINE) {
-        assert(v == NV43_3D_ENGINE_FP);
+        assert(v == NV43_3D_ENGINE_PASSTHRU);
         emu.engine = v;
     } else if (method == NV43_3D_M_RENDER_ENABLE) {
         /* Mode in bits [25:24] must be 1 (always render); 0 disables draws. */
@@ -123,6 +129,11 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == NV43_3D_M_ATTRIB_COLOR) emu.attrib_color = v;
     else if (method == NV43_3D_M_ATTRIB_TEX_COORD) emu.attrib_tex_coord = v;
     else if (method == NV43_3D_M_ATTRIB_TEX_COORD_EX) emu.attrib_tex_coord_ex = v;
+    else if (method == NV43_3D_M_CONST_READ_LIMITS) emu.const_read_limits = v;
+    else if (method == NV43_3D_M_MIPMAP_ROUNDING) emu.mipmap_rounding = v;
+    else if (method == 0x0A3CU) emu.vp_scale_w = v;
+    else if (method == NV43_3D_M_VTX_CACHE_INV_1710) emu.vtx_inv_1710++;
+    else if (method == NV43_3D_M_R1718) emu.r1718_flushes++;
     else if (method == NV43_3D_M_TRANSFORM_TIMEOUT) {
         /* Real NV43 PGRAPH rejects REGISTER_COUNT==0 (bits 31:16) with
          * DATA_ERROR / INVALID_VALUE; valid allocations are 32 or 48 regs. */
@@ -139,7 +150,11 @@ static void emu_method(uint32_t method, uint32_t v) {
             emu.rt_hist_pitch[emu.rt_hist_n] = emu.color0_pitch;
             emu.rt_hist_n++;
         }
-    } else if (method == NV43_3D_M_FP_ACTIVE_PROGRAM) emu.fp = v;
+    } else if (method == NV43_3D_M_FP_ACTIVE_PROGRAM) {
+        /* NV40 FP_ACTIVE_PROGRAM requires 256-byte aligned base addresses. */
+        assert(((v & ~3U) & 0xFFU) == 0U);
+        emu.fp = v;
+    }
     else if (method == NV43_3D_M_FP_CONTROL) emu.fp_control = v;
     else if (method == NV43_3D_M_BLEND_FUNC_ENABLE) emu.blend = v;
     else if (method == NV43_3D_M_BLEND_FUNC_SRC) emu.blend_src = v;
@@ -201,12 +216,15 @@ static int emu_valid_3d_method(uint32_t method) {
     case NV43_3D_M_DMA_TEXTURE0:
     case NV43_3D_M_DMA_TEXTURE1:
     case NV43_3D_M_DMA_COLOR1:
+    case NV43_3D_M_DMA_UNK190:
     case NV43_3D_M_DMA_COLOR0:
     case NV43_3D_M_DMA_ZETA:
     case NV43_3D_M_DMA_VTXBUF0:
     case NV43_3D_M_DMA_VTXBUF1:
     case NV43_3D_M_DMA_FENCE:
     case NV43_3D_M_DMA_QUERY:
+    case NV43_3D_M_DMA_UNK1AC:
+    case NV43_3D_M_DMA_UNK1B0:
     case NV43_3D_M_DMA_COLOR2:
     case NV43_3D_M_DMA_COLOR3:
     case NV43_3D_M_RT_HORIZ:
@@ -245,6 +263,7 @@ static int emu_valid_3d_method(uint32_t method) {
     case NV43_3D_M_DEPTH_BOUNDS_EN:
     case NV43_3D_M_DEPTH_RANGE_NEAR:
     case 0x0398U: /* DEPTH_RANGE_FAR (second dword of the packet) */
+    case NV43_3D_M_MIPMAP_ROUNDING:
     case NV43_3D_M_LINE_SMOOTH_ENABLE:
     case NV43_3D_M_SCISSOR_HORIZ:
     case NV43_3D_M_SCISSOR_VERT:
@@ -265,7 +284,9 @@ static int emu_valid_3d_method(uint32_t method) {
     case NV43_3D_M_EDGEFLAG:
     case NV43_3D_M_VP_CLIP_PLANES_EN:
     case NV43_3D_M_POLY_STIPPLE_EN:
+    case NV43_3D_M_VTX_CACHE_INV_1710:
     case NV43_3D_M_VTX_CACHE_INVALIDATE:
+    case NV43_3D_M_R1718:
     case NV43_3D_M_VB_ELEMENT_BASE:
     case NV43_3D_M_QUERY_ENABLE:
     case NV43_3D_M_VERTEX_BEGIN_END:
@@ -981,16 +1002,21 @@ static void test_f32_helpers(void) {
 /* Phase 6: FP30 microcode format + crystal glass atlas                       */
 /* ------------------------------------------------------------------------- */
 static uint32_t fp_logic(const uint32_t* prog, uint32_t i) {
-    return NV40_FP_SWAP(prog[i]);
+    return NV40_FP_WORD(prog[i]);
 }
 
 static void test_3d_shader_microcode(void) {
     /* Sizes: whole 128-bit instructions, large enough for the documented
-     * programs and well inside the 1 MiB atlas pool. */
+     * programs and well inside the 1 MiB atlas pool.  Every FP30 program
+     * offset must be 256-byte aligned for NV40 FP_ACTIVE_PROGRAM. */
     assert(NV43_FP_SOLID_DWORDS == 4 && NV43_FP_TEX_DWORDS == 8 &&
            NV43_FP_BLUR_DWORDS == 64 && NV43_FP_GLASS_DWORDS == 36);
     assert((NV43_FP_SOLID_DWORDS % 4U) == 0 && (NV43_FP_TEX_DWORDS % 4U) == 0 &&
            (NV43_FP_BLUR_DWORDS % 4U) == 0 && (NV43_FP_GLASS_DWORDS % 4U) == 0);
+    assert((NV43_3D_AT_FP_SOLID & 0xFFU) == 0U &&
+           (NV43_3D_AT_FP_TEX & 0xFFU) == 0U &&
+           (NV43_3D_AT_FP_BLUR & 0xFFU) == 0U &&
+           (NV43_3D_AT_FP_GLASS & 0xFFU) == 0U);
     assert(NV43_3D_AT_FP_SOLID + NV43_FP_SOLID_DWORDS * 4U <= NV43_3D_AT_FP_TEX);
     assert(NV43_3D_AT_FP_TEX + NV43_FP_TEX_DWORDS * 4U <= NV43_3D_AT_FP_BLUR);
     assert(NV43_3D_AT_FP_BLUR + NV43_FP_BLUR_DWORDS * 4U <= NV43_3D_AT_FP_GLASS);
@@ -1011,13 +1037,13 @@ static void test_3d_shader_microcode(void) {
         {0, 4, 8, 12, 16, 20, 24, 28, 32},
     };
     static const uint32_t insn_n[4] = {1, 2, 10, 9};
-    /* Half-word swap is an involution and every program has exactly one END
-     * bit, on its last instruction. */
+    /* On little-endian x86-64 hosts, FP30 microcode words must be stored
+     * unswapped (matching Mesa nv30_fragprog.c / nv30_transfer.c). */
     for (int p = 0; p < 4; ++p) {
         unsigned int ends = 0;
         for (uint32_t i = 0; i < lens[p]; ++i) {
             uint32_t w = progs[p][i];
-            assert(NV40_FP_SWAP(NV40_FP_SWAP(w)) == w);
+            assert(NV40_FP_WORD(NV40_FP_WORD(w)) == w);
         }
         for (uint32_t i = 0; i < insn_n[p]; ++i) {
             uint32_t w0 = fp_logic(progs[p], insn_at[p][i]);
@@ -1031,18 +1057,21 @@ static void test_3d_shader_microcode(void) {
         }
         assert(ends == 1);
     }
-    /* fp_solid: MOVR_END r0, f[COL0] */
+    /* fp_solid: MOVR_END r0, f[COL0] — verify raw little-endian words too. */
+    assert(nv43_fp_solid[0] == 0x01003E81U);
+    assert(nv43_fp_solid[1] == 0x1C9DC801U);
+    assert(nv43_fp_solid[2] == 0x0001C800U);
+    assert(nv43_fp_solid[3] == 0x0001C800U);
     assert(fp_logic(nv43_fp_solid, 0) ==
            (NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUTMASK_ALL |
             NV40_FP_OUT_REG_HALF | NV40_FP_INPUT(NV40_FP_INPUT_COL0) |
             NV40_FP_END_BIT));
-    assert(fp_logic(nv43_fp_solid, 0) == 0x01003E81U);
-    assert(fp_logic(nv43_fp_solid, 1) == 0x1C9DC801U);
-    assert(fp_logic(nv43_fp_solid, 2) == 0x0001C800U);
-    assert(fp_logic(nv43_fp_solid, 3) == 0x0001C800U);
     /* fp_tex_tint: TEX r0, f[TEX0], tex0 ; MULR_END r0, r0, f[COL0] */
+    assert(nv43_fp_tex_tint[0] == 0x17009E00U);
+    assert(nv43_fp_tex_tint[1] == 0x1C9DC801U);
     assert(fp_logic(nv43_fp_tex_tint, 0) == 0x17009E00U);
     assert((fp_logic(nv43_fp_tex_tint, 0) >> 24) == NV40_FP_OP_TEX);
+    assert(nv43_fp_tex_tint[4] == 0x02003E81U);
     assert(fp_logic(nv43_fp_tex_tint, 4) == 0x02003E81U);
     assert((fp_logic(nv43_fp_tex_tint, 4) >> 24) == NV40_FP_OP_MUL);
     assert(fp_logic(nv43_fp_tex_tint, 4) & NV40_FP_END_BIT);
@@ -1192,7 +1221,7 @@ static void test_3d_layout_and_heap(void) {
     assert(g_nv43_3d.atlas_off == g_nv43_3d.blur_b_off + g_nv43_3d.blur_bytes);
     assert(g_nv43_3d.heap_start == g_nv43_3d.atlas_off + NV43_3D_ATLAS_BYTES);
     assert(g_nv43_3d.heap_end == limit);
-    assert((g_nv43_3d.atlas_off & 63U) == 0U && (g_nv43_3d.heap_start & 63U) == 0U);
+    assert((g_nv43_3d.atlas_off & 255U) == 0U && (g_nv43_3d.heap_start & 63U) == 0U);
     assert(g_nv43_3d.block_count == 1 && g_nv43_3d.block[0].size == limit - g_nv43_3d.heap_start);
 
     /* Allocate / free / coalesce / reject out-of-range requests. */
@@ -1365,6 +1394,7 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.dma_tex1 == NV43_3D_DMA_INST);
     assert(emu.dma_col0 == NV43_3D_DMA_INST);
     assert(emu.dma_col1 == NV43_3D_DMA_INST);
+    assert(emu.dma_unk190 == NV43_3D_NULL_INST);
     assert(emu.dma_col2 == NV43_3D_DMA_INST);
     assert(emu.dma_col3 == NV43_3D_DMA_INST);
     assert(emu.dma_zeta == NV43_3D_DMA_INST);
@@ -1372,6 +1402,8 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.dma_vtx1 == NV43_3D_DMA_INST);
     assert(emu.dma_fence == NV43_3D_NULL_INST);
     assert(emu.dma_query == 0U);
+    assert(emu.dma_unk1ac == NV43_3D_NULL_INST);
+    assert(emu.dma_unk1b0 == NV43_3D_NULL_INST);
     /* All four MRT surface pitches must be valid (>= 64B, 64B aligned) to avoid
      * PGRAPH INVALID_STATE / DMA_WIDTH_B on real NV43 hardware without grctx. */
     assert(emu.color1_pitch >= 64U && (emu.color1_pitch & 63U) == 0U);
@@ -1379,13 +1411,17 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.color3_pitch >= 64U && (emu.color3_pitch & 63U) == 0U);
     assert(emu.multisample_ctl == 0xFFFF0000U);
     assert(emu.transform_timeout == 0x0020FFFFU);
-    assert(emu.engine == NV43_3D_ENGINE_FP);
+    assert(emu.engine == NV43_3D_ENGINE_PASSTHRU);
     assert(emu.render_enable == NV43_3D_RENDER_ENABLE_ALWAYS);
-    assert(emu.depth_control == NV43_3D_DEPTH_CTL_WINDOW_SPACE);
-    assert(emu.fp_reg_control == 0x0000000FU);
+    assert(emu.depth_control == NV43_3D_DEPTH_CTL_CLAMP);
+    assert(emu.fp_reg_control == 0x00000004U);
     assert(emu.attrib_color == 0x06144321U);
     assert(emu.attrib_tex_coord == 0xEDCBA987U);
-    assert(emu.attrib_tex_coord_ex == 0x00000021U);
+    assert(emu.attrib_tex_coord_ex == 0x0000006FU);
+    assert(emu.const_read_limits == 0x01D300D4U);
+    assert(emu.mipmap_rounding == NV43_3D_MIPMAP_ROUNDING_DOWN);
+    assert(emu.vp_scale_w == 0x3F800000U);
+    assert(emu.vtx_inv_1710 >= emu.draws && emu.r1718_flushes >= emu.draws * 3U);
     /* NV40 TEX_FORMAT/TEX_SWIZZLE must not carry NV30-only high bits. */
     assert((emu.tex_fmt[0] & 0xFFF00000U) == 0U);
     assert((emu.tex_swz[0] & 0xFFFF0000U) == 0U);

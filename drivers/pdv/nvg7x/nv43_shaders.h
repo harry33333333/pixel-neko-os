@@ -39,10 +39,20 @@
  *   A constant referenced by an instruction is stored as 4 extra dwords
  *   directly after the 4 dwords of that instruction.
  *
- * The NV40 fragment pipe fetches the microcode with 16-bit half-words swapped
- * relative to the pushbuffer word order, so every stored word goes through
- * NV40_FP_SWAP() (an involution: NV40_FP_SWAP(NV40_FP_SWAP(w)) == w). */
-#define NV40_FP_SWAP(w) ((((uint32_t)(w)) >> 16) | (((uint32_t)(w)) << 16))
+/* On little-endian hosts (x86 / x86-64), NV40 FP30 instruction words and
+ * inline float32 constants are stored directly in native 32-bit word order
+ * (Mesa nv30_fragprog.c writes fp->insn verbatim under !UTIL_ARCH_BIG_ENDIAN,
+ * and nv30_transfer.c emits unswapped words such as 0x17009e00 / 0x1c9dc801).
+ * Only big-endian hosts swap the two 16-bit half-words.  Previously applying
+ * the half-word swap unconditionally on x86-64 corrupted every FP30 opcode,
+ * END bit, write mask, COND_TR mask and blur constant, leaving Stage 1
+ * readback at 0x00000000 on real 6600LE silicon with zero PFIFO/PGRAPH faults. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define NV40_FP_WORD(w) ((((uint32_t)(w)) >> 16) | (((uint32_t)(w)) << 16))
+#else
+#define NV40_FP_WORD(w) ((uint32_t)(w))
+#endif
 
 #define NV40_FP_END_BIT          0x00000001U
 
@@ -82,14 +92,14 @@
  * encodes COND=FL (never execute) on real NV40/NV43 silicon. */
 #define NV40_FP_COND_TR          ((7U << 18) | (0xE4U << 21)) /* 0x1C9C0000U */
 
-/* One unconditional 4-dword instruction; every word is half-word swapped. */
+/* One unconditional 4-dword instruction in target host word order. */
 #define NV40_FP_I4(w0, w1, w2, w3) \
-    NV40_FP_SWAP(w0), NV40_FP_SWAP((w1) | NV40_FP_COND_TR), \
-    NV40_FP_SWAP(w2), NV40_FP_SWAP(w3)
+    NV40_FP_WORD(w0), NV40_FP_WORD((w1) | NV40_FP_COND_TR), \
+    NV40_FP_WORD(w2), NV40_FP_WORD(w3)
 #define NV40_FP_NONE_SRC         (NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID) /* 0x0001C800U */
 /* Inline 4-dword constant block (scalar broadcast: r = g = b = a). */
 #define NV40_FP_CONST4(bits) \
-    NV40_FP_SWAP(bits), NV40_FP_SWAP(bits), NV40_FP_SWAP(bits), NV40_FP_SWAP(bits)
+    NV40_FP_WORD(bits), NV40_FP_WORD(bits), NV40_FP_WORD(bits), NV40_FP_WORD(bits)
 
 /* 5 bilinear taps equivalent to the 9-tap separable gaussian kernel:
  *   w0 + 2*w1 + 2*w2 == 0.2270270270 + 2*0.3162162162 + 2*0.0702702703 == 1.0

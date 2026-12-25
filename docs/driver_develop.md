@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a3`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a4`）
 
-在当前 `main` 主干（**`v26A454a3`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a4`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454a3`）
+## 一、 核心架构与规范（`v26A454a4`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -670,6 +670,17 @@ v26A454a3 修复 NV43（6600LE）在 v26A454a2 放行 `TEX_FILTER` 后首次执�
    `FP_REG_CONTROL`（`0x1450 = 0xF`）、多边形点画与全部 16 个片段纹理单元禁用，修正
    `VIEWPORT_SCALE_W = 0.0f`、RT 切换纹理缓存失效、自检 Stage 1 两 pass 之间 `wait_idle` 隔离，
    并修复模式切换后 `blur_ready` 被清空未恢复的缺陷。`scripts/test_nv43.c` 全部覆盖断言。
+v26A454a4 修复 NV43（6600LE）实机 v26A454a3 零报错但 Stage 1 回读 `00000000` 的根因：
+1. `nv43_shaders.h` 改为在小端 x86-64 上直接按原生 32 位小端字序存放全部 4 段 FP30 微码与内联
+   高斯权重（`NV40_FP_WORD`，仅大端主机做 16 位半字交换，与 Mesa `nv30_fragprog.c`/`nv30_transfer.c`
+   一致），彻底消除此前半字交换破坏操作码、END 位、写掩码与 `COND_TR` 的问题；
+2. `nv43_3d.inc` 将 `ENGINE`（`0x1E94`）设为 NV40 窗口空间直通 VP 模式所需的 `0x00000103` 并设
+   `VIEWPORT_SCALE_W = 1.0f`（对齐 Mesa `nv30_transfer.c`/`nv30_draw.c`），将 `atlas_off` 与 4 段
+   FP30 偏移按 256 字节对齐（`0x000`/`0x100`/`0x200`/`0x300`，满足 `FP_ACTIVE_PROGRAM` 地址掩码
+   `0xFFFFFF00`），将 `FP_REG_CONTROL`（`0x00000004`）、`ATTRIB_TEX_COORD_EX`（`0x0000006F`）、
+   `CONST_READ_LIMITS`（`0x01D300D4`）、`MIPMAP_ROUNDING`（`0x00100000`）、`DEPTH_CONTROL`
+   （`0x00000010`）及 `DMA_UNK190/1AC/1B0`（null）对齐 Mesa NV40 初始化，并在每次绘制前发送
+   `0x1710`/`0x1714`/`0x1718`×3 顶点缓存失效；`scripts/test_nv43.c` 同步校验原始小端微码、256B 对齐与全部寄存器。
 
 ---
 

@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a3)
+# Pixel Neko OS Desktop (v26A454a4)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -217,6 +217,29 @@ ZCULL (`0x1EA4..0x1EAC`), `CONST_READ_LIMITS` (`0x1D64`), `FP_REG_CONTROL`
 (`0x1450 = 0xF`), and full 16-unit texture disable, `VIEWPORT_SCALE_W = 0.0f`,
 texture-cache invalidation on RT switch, and restoring `blur_ready` across
 mode switches. `scripts/test_nv43.c` verifies all of these invariants.
+
+**NV43 3D FP30 little-endian microcode, 256B FP alignment & window-space pass-through fix (v26A454a4)** —
+the v26A454a3 real GeForce 6600 LE hardware log confirmed the boot hang was
+resolved and the full 3D self-test command stream drained with zero PFIFO and
+zero PGRAPH interrupts (`GET == PUT == 0x83c`, `mthd=1808`, `data=0`), yet
+Stage 1 read back `00000000` at `(0,0)` instead of `ff2a6cd0`. The primary
+root cause was `NV40_FP_SWAP()` in `nv43_shaders.h` unconditionally performing
+a 16-bit half-word swap on little-endian x86-64: on NV40/NV43 silicon only
+big-endian hosts (PowerPC/Cell) swap half-words, whereas little-endian x86-64
+hosts store FP30 instruction words and inline float32 constants verbatim (as
+in Mesa `nv30_fragprog.c` and `nv30_transfer.c`). Swapping corrupted every
+opcode, END bit, write mask, `COND_TR` mask and blur weight in all four
+shaders. v26A454a4 removes the swap on little-endian hosts (`NV40_FP_WORD`),
+switches `ENGINE` (`0x1E94`) to `0x00000103` with `VIEWPORT_SCALE_W = 1.0f`
+(Mesa's NV40 window-space pass-through VP mode), aligns `atlas_off` and all
+four FP30 program offsets (`0x000`/`0x100`/`0x200`/`0x300`) to 256 bytes for
+`FP_ACTIVE_PROGRAM`, aligns `FP_REG_CONTROL` (`0x00000004`),
+`ATTRIB_TEX_COORD_EX` (`0x0000006F`), `CONST_READ_LIMITS` (`0x01D300D4`),
+`MIPMAP_ROUNDING` (`0x00100000`), `DEPTH_CONTROL` (`0x00000010`) and
+`DMA_UNK190/1AC/1B0` (null) to Mesa `nv30_screen.c`/`nv30_state.c`, and emits
+`0x1710`/`0x1714`/`0x1718` (x3) vertex cache invalidation before each quad.
+`scripts/test_nv43.c` asserts raw little-endian FP30 words, 256B alignment and
+all updated pipeline state values.
 
 ## Live mode
 
