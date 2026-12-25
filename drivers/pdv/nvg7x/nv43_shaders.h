@@ -39,7 +39,7 @@
  *   A constant referenced by an instruction is stored as 4 extra dwords
  *   directly after the 4 dwords of that instruction.
  *
-/* On little-endian hosts (x86 / x86-64), NV40 FP30 instruction words and
+ * On little-endian hosts (x86 / x86-64), NV40 FP30 instruction words and
  * inline float32 constants are stored directly in native 32-bit word order
  * (Mesa nv30_fragprog.c writes fp->insn verbatim under !UTIL_ARCH_BIG_ENDIAN,
  * and nv30_transfer.c emits unswapped words such as 0x17009e00 / 0x1c9dc801).
