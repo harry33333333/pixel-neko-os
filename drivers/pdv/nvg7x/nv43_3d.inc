@@ -116,6 +116,7 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_MRT_BLEND_ENABLE    0x036CU
 #define NV43_3D_M_MRT_COLOR_MASK      0x0370U
 #define NV43_3D_M_COLOR_LOGIC_OP_EN   0x0374U
+#define NV43_3D_M_COLOR_LOGIC_OP_OP   0x0378U
 #define NV43_3D_M_DEPTH_BOUNDS_EN     0x0380U
 #define NV43_3D_M_DEPTH_RANGE_NEAR    0x0394U
 #define NV43_3D_M_LINE_SMOOTH_ENABLE  0x03BCU
@@ -129,14 +130,20 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_DEPTH_FUNC          0x0A6CU
 #define NV43_3D_M_DEPTH_WRITE_ENABLE  0x0A70U
 #define NV43_3D_M_DEPTH_TEST_ENABLE   0x0A74U
+#define NV43_3D_M_POLYGON_OFFSET_FAC  0x0A78U
 #define NV43_3D_M_TEX_FILTER_OPT0     0x0B00U
 #define NV43_3D_M_UNK_0B40            0x0B40U
 #define NV43_3D_M_VP_UPLOAD_INST0     0x0B80U
 #define NV43_3D_M_VERTEX_TWO_SIDE_EN  0x142CU
+#define NV43_3D_M_FP_REG_CONTROL      0x1450U
+#define NV43_3D_M_FLATSHADE_FIRST     0x1454U
+#define NV43_3D_M_EDGEFLAG            0x145CU
 #define NV43_3D_M_VP_CLIP_PLANES_EN   0x1478U
 #define NV43_3D_M_POLY_STIPPLE_EN     0x147CU
+#define NV43_3D_M_POLY_STIPPLE_PAT    0x1480U
 #define NV43_3D_M_VTXBUF0             0x1680U
 #define NV43_3D_M_VTX_CACHE_INVALIDATE 0x1714U
+#define NV43_3D_M_VB_ELEMENT_BASE     0x173CU
 #define NV43_3D_M_VTXFMT0             0x1740U
 #define NV43_3D_M_QUERY_ENABLE        0x17CCU
 #define NV43_3D_M_VERTEX_BEGIN_END    0x1808U
@@ -156,6 +163,7 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_TEX_FILTER0         0x1A14U
 #define NV43_3D_M_TEX_NPOT_SIZE0      0x1A18U
 #define NV43_3D_M_FP_CONTROL          0x1D60U
+#define NV43_3D_M_CONST_READ_LIMITS   0x1D64U
 #define NV43_3D_M_DEPTH_CONTROL       0x1D78U
 #define NV43_3D_M_MULTISAMPLE_CTL     0x1D7CU
 #define NV43_3D_M_ZCULL_ENABLE        0x1D84U
@@ -166,8 +174,14 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_RENDER_ENABLE       0x1E98U
 #define NV43_3D_M_VP_UPLOAD_FROM_ID   0x1E9CU
 #define NV43_3D_M_VP_START_FROM_ID    0x1EA0U
+#define NV43_3D_M_ZCULL_CONTROL0      0x1EA4U
 #define NV43_3D_M_POINT_SPRITE        0x1EE8U
 #define NV43_3D_M_TRANSFORM_TIMEOUT   0x1EF8U
+#define NV43_3D_M_ATTRIB_COLOR        0x1FC4U
+#define NV43_3D_M_ATTRIB_TEX_COORD    0x1FC8U
+#define NV43_3D_M_ATTRIB_TEX_COORD_EX 0x1FCCU
+#define NV43_3D_M_ATTRIB_UCLIP0       0x1FD0U
+#define NV43_3D_M_ATTRIB_UCLIP1       0x1FD4U
 #define NV43_3D_M_TEX_CACHE_CTL       0x1FD8U
 #define NV43_3D_M_FP_PACKER           0x1FECU
 #define NV43_3D_M_VP_ATTRIB_EN        0x1FF0U
@@ -231,9 +245,20 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 /* S0 selects S1 for all components, S1 writes identity swizzle. */
 #define NV43_3D_TEXSWZ_IDENTITY         0x0000AAE4U
 
-/* FP_ACTIVE_PROGRAM DMA selector bit and mode. */
+/* FP_ACTIVE_PROGRAM DMA selector bit, ENGINE mode, RENDER_ENABLE, DEPTH_CONTROL. */
 #define NV43_3D_FP_DMA0                 0x00000001U
-#define NV43_3D_ENGINE_FP_VP            0x00000103U
+/* NV40_3D ENGINE / SET_TRANSFORM_EXECUTION_MODE (0x1E94): bit 0 = 1 selects
+ * programmable vertex+fragment execution (xf86-video-nouveau NV40EXA uses
+ * NV30_3D_ENGINE_FP = 0x1; bits [1:0]=3 is invalid on NV40). */
+#define NV43_3D_ENGINE_FP               0x00000001U
+/* NV40_3D RENDER_ENABLE (0x1E98): mode in bits [25:24] must be 1 (always
+ * render); 0 disables rendering on real NV40/NV43 silicon. */
+#define NV43_3D_RENDER_ENABLE_ALWAYS    0x01000000U
+/* NV40_3D DEPTH_CONTROL / ZMIN_MAX_CONTROL (0x1D78): bit 0=0 (no z-clip),
+ * bit 4=1 (clamp), bit 8=1 (ignore W for window-space coordinates, matching
+ * xf86-video-nouveau NV40EXA 0x110). */
+#define NV43_3D_DEPTH_CTL_WINDOW_SPACE  0x00000110U
+#define NV43_3D_LOGIC_OP_COPY           0x00001503U
 /* VP_RESULT_EN: COL0 (o[1]) -> bit0, COL1 (o[2]) -> bit1,
  * TEXn (o[7+n]) -> bit(14+n).  HPOS (o[0]) is always written. */
 #define NV43_3D_VP_RESULT_COL0          0x00000001U
@@ -879,6 +904,11 @@ static int nv43_3d_emit_rt(uint32_t off, uint32_t w, uint32_t h,
     g_nv43_3d.rt_h = h;
     g_nv43_3d.rt_pitch = pitch;
     g_nv43_3d.rt_fmt = format;
+    /* Invalidate any texture unit currently pointing at this render target so
+     * the next sample flushes L2 via TEX_CACHE_CTL. */
+    for (int u = 0; u < NV43_3D_TEX_UNITS; ++u)
+        if (g_nv43_3d.tex_valid[u] && g_nv43_3d.tex_off[u] == off)
+            g_nv43_3d.tex_valid[u] = 0;
     return 1;
 }
 
@@ -1006,69 +1036,96 @@ static int nv43_3d_emit_static(void) {
     uint32_t f1 = nv43_f32_from_i32(1);
 
     static const struct { uint16_t method; uint32_t value; } disables[] = {
-        {NV43_3D_M_DEPTH_FUNC,         NV43_3D_FUNC_ALWAYS},
-        {NV43_3D_M_DEPTH_WRITE_ENABLE, 0U},
-        {NV43_3D_M_DEPTH_TEST_ENABLE,  0U},
-        {NV43_3D_M_DEPTH_BOUNDS_EN,    0U},
-        {NV43_3D_M_ZCULL_ENABLE,       0U},
-        {NV43_3D_M_STENCIL_ENABLE0,    0U},
-        {NV43_3D_M_STENCIL_MASK0,      0xFFU},
-        {NV43_3D_M_STENCIL_ENABLE1,    0U},
-        {NV43_3D_M_ALPHA_FUNC_ENABLE,  0U},
-        {NV43_3D_M_ALPHA_FUNC_FUNC,    NV43_3D_FUNC_ALWAYS},
-        {NV43_3D_M_ALPHA_FUNC_REF,     0xFFU},
-        {NV43_3D_M_CULL_FACE,          NV43_3D_CULL_BACK},
-        {NV43_3D_M_FRONT_FACE,         NV43_3D_FRONT_FACE_CCW},
-        {NV43_3D_M_CULL_FACE_ENABLE,   0U},
-        {NV43_3D_M_POLYGON_MODE_FRONT, NV43_3D_POLY_MODE_FILL},
-        {NV43_3D_M_POLYGON_MODE_BACK,  NV43_3D_POLY_MODE_FILL},
-        {NV43_3D_M_POLY_SMOOTH_EN,     0U},
-        {NV43_3D_M_POLY_STIPPLE_EN,    0U},
-        {NV43_3D_M_POLYGON_OFFSET_PT,  0U},
+        /* NV40_3D mandatory pipeline / ZCULL / attribute routing setup
+         * (xf86-video-nouveau NVAccelInitNV40TCL).  Without ATTRIB_COLOR /
+         * ATTRIB_TEX_COORD (0x1FC4..0x1FD4) after a fresh PGRAPH reset, VP
+         * outputs COL0/COL1/TEX0..4 are not routed to the FP inputs. */
+        {NV43_3D_M_ZCULL_CONTROL0,       0x00000010U},
+        {NV43_3D_M_ZCULL_CONTROL0 + 4U,  0x01000100U},
+        {NV43_3D_M_ZCULL_CONTROL0 + 8U,  0xFF800006U},
+        {NV43_3D_M_ATTRIB_COLOR,         0x06144321U},
+        {NV43_3D_M_ATTRIB_TEX_COORD,     0xEDCBA987U},
+        {NV43_3D_M_ATTRIB_TEX_COORD_EX,  0x00000021U},
+        {NV43_3D_M_ATTRIB_UCLIP0,        0x00171615U},
+        {NV43_3D_M_ATTRIB_UCLIP1,        0x001B1A19U},
+        {NV43_3D_M_CONST_READ_LIMITS,    0x00D30000U},
+        /* Required NV43 fragment register control (blob + NV40EXA default). */
+        {NV43_3D_M_FP_REG_CONTROL,       0x0000000FU},
+        {NV43_3D_M_FLATSHADE_FIRST,      0U},
+        {NV43_3D_M_EDGEFLAG,             1U},
+        {NV43_3D_M_VB_ELEMENT_BASE,      0U},
+        {NV43_3D_M_DEPTH_FUNC,           NV43_3D_FUNC_ALWAYS},
+        {NV43_3D_M_DEPTH_WRITE_ENABLE,   0U},
+        {NV43_3D_M_DEPTH_TEST_ENABLE,    0U},
+        {NV43_3D_M_DEPTH_BOUNDS_EN,      0U},
+        {NV43_3D_M_ZCULL_ENABLE,         0U},
+        {NV43_3D_M_STENCIL_ENABLE0,      0U},
+        {NV43_3D_M_STENCIL_MASK0,        0xFFU},
+        {NV43_3D_M_STENCIL_ENABLE1,      0U},
+        {NV43_3D_M_ALPHA_FUNC_ENABLE,    0U},
+        {NV43_3D_M_ALPHA_FUNC_FUNC,      NV43_3D_FUNC_ALWAYS},
+        {NV43_3D_M_ALPHA_FUNC_REF,       0xFFU},
+        {NV43_3D_M_CULL_FACE,            NV43_3D_CULL_BACK},
+        {NV43_3D_M_FRONT_FACE,           NV43_3D_FRONT_FACE_CCW},
+        {NV43_3D_M_CULL_FACE_ENABLE,     0U},
+        {NV43_3D_M_POLYGON_MODE_FRONT,   NV43_3D_POLY_MODE_FILL},
+        {NV43_3D_M_POLYGON_MODE_BACK,    NV43_3D_POLY_MODE_FILL},
+        {NV43_3D_M_POLY_SMOOTH_EN,       0U},
+        {NV43_3D_M_POLY_STIPPLE_EN,      0U},
+        {NV43_3D_M_POLYGON_OFFSET_PT,    0U},
         {NV43_3D_M_POLYGON_OFFSET_PT + 4U, 0U},
         {NV43_3D_M_POLYGON_OFFSET_PT + 8U, 0U},
-        {NV43_3D_M_SHADE_MODEL,        NV43_3D_SHADE_SMOOTH},
-        {NV43_3D_M_DITHER_ENABLE,      0U},
-        {NV43_3D_M_COLOR_LOGIC_OP_EN,  0U},
-        {NV43_3D_M_LINE_SMOOTH_ENABLE, 0U},
-        {NV43_3D_M_LINE_STIPPLE_EN,    0U},
-        {NV43_3D_M_POINT_SPRITE,       0U},
-        {NV43_3D_M_QUERY_ENABLE,       0U},
-        {NV43_3D_M_RENDER_ENABLE,      0U},
+        {NV43_3D_M_POLYGON_OFFSET_FAC,   0U},
+        {NV43_3D_M_POLYGON_OFFSET_FAC + 4U, 0U},
+        {NV43_3D_M_SHADE_MODEL,          NV43_3D_SHADE_SMOOTH},
+        {NV43_3D_M_DITHER_ENABLE,        0U},
+        {NV43_3D_M_COLOR_LOGIC_OP_EN,    0U},
+        {NV43_3D_M_COLOR_LOGIC_OP_OP,    NV43_3D_LOGIC_OP_COPY},
+        {NV43_3D_M_LINE_SMOOTH_ENABLE,   0U},
+        {NV43_3D_M_LINE_STIPPLE_EN,      0U},
+        {NV43_3D_M_POINT_SPRITE,         0U},
+        {NV43_3D_M_QUERY_ENABLE,         0U},
+        {NV43_3D_M_RENDER_ENABLE,        NV43_3D_RENDER_ENABLE_ALWAYS},
         /* Full-area scissor until the first emit_rt() narrows it. */
-        {NV43_3D_M_SCISSOR_HORIZ,      4095U << 16},
-        {NV43_3D_M_SCISSOR_VERT,       4095U << 16},
-        {NV43_3D_M_PRIM_RESTART_EN,    0U},
-        {NV43_3D_M_VERTEX_TWO_SIDE_EN, 0U},
-        {NV43_3D_M_VP_CLIP_PLANES_EN,  0U},
-        {NV43_3D_M_DEPTH_CONTROL,      0U},
+        {NV43_3D_M_SCISSOR_HORIZ,        4095U << 16},
+        {NV43_3D_M_SCISSOR_VERT,         4095U << 16},
+        {NV43_3D_M_PRIM_RESTART_EN,      0U},
+        {NV43_3D_M_VERTEX_TWO_SIDE_EN,   0U},
+        {NV43_3D_M_VP_CLIP_PLANES_EN,    0U},
+        {NV43_3D_M_DEPTH_CONTROL,        NV43_3D_DEPTH_CTL_WINDOW_SPACE},
         /* Enable all 16 sample-coverage bits (post-reset 0 discards samples). */
-        {NV43_3D_M_MULTISAMPLE_CTL,    0xFFFF0000U},
-        {NV43_3D_M_COORD_CONVENTIONS,  0U},
-        {NV43_3D_M_COLOR_MASK,         0x01010101U},
-        {NV43_3D_M_MRT_COLOR_MASK,     0U},
-        {NV43_3D_M_MRT_BLEND_ENABLE,   0U},
-        {NV43_3D_M_BLEND_FUNC_ENABLE,  0U},
-        {NV43_3D_M_ENGINE,             NV43_3D_ENGINE_FP_VP},
+        {NV43_3D_M_MULTISAMPLE_CTL,      0xFFFF0000U},
+        {NV43_3D_M_COORD_CONVENTIONS,    0U},
+        {NV43_3D_M_COLOR_MASK,           0x01010101U},
+        {NV43_3D_M_MRT_COLOR_MASK,       0U},
+        {NV43_3D_M_MRT_BLEND_ENABLE,     0U},
+        {NV43_3D_M_BLEND_FUNC_ENABLE,    0U},
+        {NV43_3D_M_ENGINE,               NV43_3D_ENGINE_FP},
         /* NV40_3D TRANSFORM_TIMEOUT (0x1EF8) packs two 16-bit fields:
          *   [15:0]  = instruction timeout count (0xFFFF)
          *   [31:16] = VP temp register count (32 = 0x0020 or 48 = 0x0030).
          * Leaving bits [31:16] as 0 (0x0000FFFF) triggers PGRAPH DATA_ERROR /
          * INVALID_VALUE on real NV43 silicon. */
-        {NV43_3D_M_TRANSFORM_TIMEOUT,  0x0020FFFFU},
-        {NV43_3D_M_FP_PACKER,          0U},
+        {NV43_3D_M_TRANSFORM_TIMEOUT,    0x0020FFFFU},
+        {NV43_3D_M_FP_PACKER,            0U},
         {NV43_3D_M_VTX_CACHE_INVALIDATE, 0U},
     };
     for (unsigned int i = 0; i < sizeof(disables) / sizeof(disables[0]); ++i)
         if (!NV43_3D_SUBMIT(NV43_3D_P(disables[i].method, 1U), disables[i].value))
             return 0;
 
-    /* Clear TEX_COORD_CONTROL[0..7] and disable all 8 texture units until
-     * bound by nv43_3d_bind_tex(). */
+    /* Initialize polygon stipple pattern to all-ones, clear
+     * TEX_COORD_CONTROL[0..7], and disable all 16 fragment texture units
+     * until bound by nv43_3d_bind_tex(). */
+    for (uint32_t s = 0; s < 32U; ++s) {
+        if (!NV43_3D_SUBMIT(NV43_3D_P(NV43_3D_M_POLY_STIPPLE_PAT + s * 4U, 1U),
+                            0xFFFFFFFFU))
+            return 0;
+    }
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_UNK_0B40, 8U), 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U))
         return 0;
-    for (uint32_t u = 0; u < 8U; ++u) {
+    for (uint32_t u = 0; u < 16U; ++u) {
         uint32_t en = NV43_3D_M_TEX_ENABLE0 + u * NV43_3D_M_TEX_UNIT_STRIDE;
         if (!NV43_3D_SUBMIT(NV43_3D_P(en, 1U), 0U)) return 0;
     }
@@ -1076,7 +1133,7 @@ static int nv43_3d_emit_static(void) {
     /* Identity viewport: clip space == screen pixels (ORIGIN_NORMAL). */
     if (!NV43_3D_SUBMIT(
             NV43_3D_P(NV43_3D_M_VIEWPORT_TRANSLATE, 8U), f0, f0, f0, f0,
-            f1, f1, f1, f1,
+            f1, f1, f1, f0,
             NV43_3D_P(NV43_3D_M_DEPTH_RANGE_NEAR, 2U), f0, f1))
         return 0;
 
@@ -1800,10 +1857,13 @@ static int nv43_3d_selftest(void) {
     if (ok) ok = nv43_3d_emit_rt(rte->off, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
                                  rte->pitch, PDV_DWM_FMT_ARGB8888) &&
                  nv43_3d_wait_idle();
-    /* Stage 1: solid fill of the whole 32x32 RT + 16x16 textured quad. */
+    /* Stage 1: solid fill of the whole 32x32 RT + 16x16 textured quad.
+     * Wait between the two draws so any hardware fault clearly isolates
+     * solid-pass vs textured-pass execution. */
     if (ok) {
         ok = nv43_3d_draw_solid_impl(0, 0, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
                                      NV43_3D_SELF_SOLID) &&
+             nv43_3d_wait_idle() &&
              nv43_3d_draw_tex_impl(g_nv43_3d.surf[tex - 1U].off,
                                    NV43_3D_SELF_TEX, NV43_3D_SELF_TEX,
                                    g_nv43_3d.surf[tex - 1U].pitch,
@@ -2034,9 +2094,11 @@ static void nv43_3d_configure(const pdv_fb_surface_t* surf) {
     if (!g_nv43_3d.selftest_done) {
         if (!nv43_3d_selftest()) { nv43_unlock(); return; }
         g_nv43_3d.selftest_done = 1;
-        g_nv43_3d.blur_ready = 1;
         klog_info("[NV43] 3D DWM self-test PASS (solid/tex/blur/crystal_glass)");
     }
+    /* Restore blur_ready after nv43_3d_layout_clear() on mode changes once the
+     * self-test has passed (frame_begin() re-uploads the atlas at the new offset). */
+    g_nv43_3d.blur_ready = 1;
     g_nv43_3d.active = 1;
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;

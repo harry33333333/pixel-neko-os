@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a2`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a3`）
 
-在当前 `main` 主干（**`v26A454a2`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a3`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454a2`）
+## 一、 核心架构与规范（`v26A454a3`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -654,6 +654,22 @@ v26A454a1 实机日志确认 `TEX_FORMAT` 故障已消除，自检推进到纹�
 NEAREST 也均置位。此前缺少 bit13 使 `MIN_LINEAR | MAG_LINEAR`（`0x02020000`）被实机拒绝。
 现发送 `NV43_3D_TEXFILTER_LINEAR = 0x02022000`、`NEAREST = 0x01012000`；
 `scripts/test_nv43.c` 断言 bit13 必须存在且自检线性过滤值精确等于 `0x02022000`。
+v26A454a3 修复 NV43（6600LE）在 v26A454a2 放行 `TEX_FILTER` 后首次执行 3D 纹理绘制时
+卡死在进入桌面前的问题，并一并清除此前被早期方法错误掩盖的 3D 静默失效项：
+1. `nv43_init_engines()` 在 `PMC_ENABLE` 复位前先静默 `PFIFO_CACHES` / `PFIFO_PUSH` /
+   `PFIFO_DMA_PUSH` / `PFIFO_PULL` / `PGRAPH_FIFO`，并为 NV43（`chipset == 0x43`）装入完整的
+   PGRAPH 3D 上下文默认寄存器（`0x401954..0x403C18`、16 个片段纹理单元 `0x401C40..0x401E00`、
+   4 个顶点纹理单元 `0x401E90..0x401EE0` 与 clip rects `0x401A44..0x401A80`），解决无 `ctxprog`
+   下 3D PGRAPH 寄存器保持零值导致卡死的问题；
+2. `nv43_shaders.h` 为全部 4 段 FP30 着色器补齐 `NV40_FP_COND_TR`（`w1` 的 bits `[20:18] = 7`、
+   默认 swizzle `0xE4`）并把 `NV40_FP_NONE_SRC` 改为 `TEMP(0)`（`0x0001C800`），避免条件码 `FL`
+   跳过全部片段着色器指令；
+3. `nv43_3d.inc` 修正 `RENDER_ENABLE`（`0x1E98 = 0x01000000`）、`ENGINE`（`0x1E94 = 0x00000001`）、
+   `DEPTH_CONTROL`（`0x1D78 = 0x00000110` 窗口空间模式），补齐 NV40_3D 属性路由（`0x1FC4..0x1FD4`）、
+   ZCULL/SCULL 控制（`0x1EA4..0x1EAC`）、`CONST_READ_LIMITS`（`0x1D64 = 0x00D30000`）、
+   `FP_REG_CONTROL`（`0x1450 = 0xF`）、多边形点画与全部 16 个片段纹理单元禁用，修正
+   `VIEWPORT_SCALE_W = 0.0f`、RT 切换纹理缓存失效、自检 Stage 1 两 pass 之间 `wait_idle` 隔离，
+   并修复模式切换后 `blur_ready` 被清空未恢复的缺陷。`scripts/test_nv43.c` 全部覆盖断言。
 
 ---
 

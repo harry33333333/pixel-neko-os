@@ -1,8 +1,8 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A454a2`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A454a3`）
 
-本指南对应当前 **`v26A454a2`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+本指南对应当前 **`v26A454a3`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
 
-> ⚠️ **先读：应用二进制兼容性（v26A454a2）**
+> ⚠️ **先读：应用二进制兼容性（v26A454a3）**
 >
 > **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
 > / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
@@ -15,7 +15,7 @@
 > 2. 重新编译你的源码（容器由 `sdk/tools/mkpxe.py` 重新打包）——不要复用旧的 `.pxe`；
 > 3. 若你的代码直接调用 `NEKO_SYSCALL_*` 或使用硬编码的结构体偏移/尺寸，改为使用
 >    `<pxe/*.h>` 的 libpxe 包装函数，并对所有 ABI 结构体先 `memset(&x, 0, sizeof x)`；
-> 4. 参考下文 §3.6 的“v26A415b → v26A454a2 新增能力速查”把旧应用真正更新到新能力。
+> 4. 参考下文 §3.6 的“v26A415b → v26A454a3 新增能力速查”把旧应用真正更新到新能力。
 >
 > `PXE_ABI_VERSION_1_0 (0x0100)` 是 `*.pxe` 容器格式版本，**不等于**应用/内核的完整兼容
 > 承诺。结构体只允许在尾部追加字段（旧字段偏移保持不变），因此必须用 `sizeof()` 并
@@ -204,7 +204,7 @@ row15 = ................
 - **用户态 .pth 库（classic / posix R3 均可链接）**：`.pth` 是 UTF-8 INI 文件（≤16 KiB，单行 ≤320 字节，最多 64 个扫描条目）。`pxe_theme_parse_file / pxe_theme_parse_buf / pxe_theme_serialize / pxe_theme_desc_validate / pxe_theme_desc_default / pxe_theme_builtin_desc / pxe_theme_builtin_name / pxe_theme_scan / pxe_theme_save_file / pxe_theme_delete_file / pxe_theme_dir / pxe_theme_path_for_name / pxe_theme_path_expand / pxe_theme_name_validate` 等；错误详情用 `pxe_theme_error_t`，扫描条目为 `pxe_theme_entry_t`（`kind` 为 `PXE_THEME_ITEM_BUILTIN / USER / BROKEN`）。
 - **文件对话框**：`int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts, char* out_path, size_t out_cap)`（`opts.mode` = `PXE_FDLG_OPEN (0)` / `PXE_FDLG_SAVE (1)`，可选 `title / initial_path / default_name / filter_label / filter_exts`（`;` 分隔、不带点，如 `"bmp;png;jpg"`）与 `zh`）。返回 1 = 已选择（`out_path` 写入完整路径）、0 = 取消、<0 = 错误。该调用会打开独立的模态 Windows 风格文件管理窗口，期间应用窗口事件循环阻塞直到对话框关闭。
 
-### 3.6 v26A415b → v26A454a2 变更速查（升级旧应用必读）
+### 3.6 v26A415b → v26A454a3 变更速查（升级旧应用必读）
 
 | 版本 | 新增 / 变化 | 头文件 |
 | :--- | :--- | :--- |
@@ -227,6 +227,7 @@ row15 = ................
 | v26A453k | API/ABI 无变化。NV43（6600LE）3D：修正 `TRANSFORM_TIMEOUT`（`0x1EF8`）参数为 `0x0020FFFF`（高 16 位 VP 寄存器数 = 32、低 16 位超时计数 = `0xFFFF`），修复此前 `0x0000FFFF` 触发的 `PGRAPH DATA_ERROR / INVALID_VALUE`；`scripts/test_nv43.c` 断言 `0x1EF8` 寄存器计数合法。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nv43_3d.inc`、`scripts/test_nv43.c` |
 | v26A454a1 | API/ABI 无变化。NV43（6600LE）3D：恢复 `TEX_FORMAT`（`0x1A04`）必备的 bit15（`0x8000`），修复 v26A453c 清除 NV30 日志尺寸位时误删该位导致的 `PGRAPH DATA_ERROR / INVALID_VALUE`（`data=00016529`）；现在发送 `0x0001E529`。`scripts/test_nv43.c` 断言 bit15 存在、bits `[31:20]` 为 0 且自检纹理格式精确匹配。CI 版本号解析支持 `a1` 这类多字符后缀。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nv43_3d.inc`、`scripts/test_nv43.c`、`.github/workflows/build.yml` |
 | v26A454a2 | API/ABI 无变化。NV43（6600LE）3D：补齐 `TEX_FILTER`（`0x1A14`）必备的 bit13（`0x2000`），修复缺少该位时 `MIN_LINEAR | MAG_LINEAR`（`0x02020000`）触发的 `PGRAPH DATA_ERROR / INVALID_VALUE`；现在发送 `0x02022000`（NEAREST 为 `0x01012000`）。`scripts/test_nv43.c` 断言 bit13 存在并校验自检线性过滤值。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nv43_3d.inc`、`scripts/test_nv43.c` |
+| v26A454a3 | API/ABI 无变化。NV43（6600LE）3D：修复 v26A454a2 进桌面前卡死与 3D 管线静默失效——`nv43_init_engines()` 复位前静默 PFIFO/PGRAPH 并装入 NV43（`0x43`）PGRAPH 3D 上下文默认寄存器；FP30 微码补齐 `COND_TR`（`0x1C9C0000`）并修正 `NONE_SRC`；修正 `RENDER_ENABLE`（`0x01000000`）、`ENGINE`（`0x00000001`）、`DEPTH_CONTROL`（`0x00000110`）、属性路由（`0x1FC4..0x1FD4`）、ZCULL（`0x1EA4..0x1EAC`）、`CONST_READ_LIMITS`（`0x1D64`）、`FP_REG_CONTROL`（`0x1450 = 0xF`）、16 纹理单元禁用、`VIEWPORT_SCALE_W = 0`、RT 切换纹理缓存失效及模式切换 `blur_ready` 恢复；`scripts/test_nv43.c` 全覆盖断言。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nv43_2d.inc`、`nv43_3d.inc`、`nv43_shaders.h`、`scripts/test_nv43.c` |
 
 > 注：v26A410a 起，`NEKO_SYSCALL_*` 编号只允许在尾部追加（102 `FONT_GET_SHM`、103 `THEME_CTL` 等）。**不要直接写 syscall 编号**，请统一调用 libpxe 的 `pxe_*` 包装。
 > 自 v26A410a（Neko Browse v3 / POSIX runtime）之后，旧的 `*.pxe` 二进制不再保证能在当前内核启动；**请用当前 `sdk/` 重新编译**（详见本文开头的兼容性说明）。

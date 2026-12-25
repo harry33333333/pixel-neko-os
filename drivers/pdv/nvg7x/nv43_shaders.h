@@ -30,7 +30,10 @@
 /* ------------------------------------------------------------------------- */
 /*   w0     = opcode<<24 | outmask<<9 | out_reg<<1 | OUT_REG_HALF(bit7)
  *            | input_src<<13 | tex_unit<<17 | saturate(bit31) | END(bit0)
- *   w1/w2/w3 = source 0/1/2:
+ *   w1     = source 0 + condition mask:
+ *            type(bits 0-1) | index<<2 | swizzle<<9 | negate(bit17)
+ *            | exec_if_lt/eq/gr(bits 18-20) | cond_swizzle(bits 21-28)
+ *   w2/w3  = source 1/2:
  *            type(bits 0-1) | index<<2 | swizzle<<9 | negate(bit17)
  *   Source types: 0 temp, 1 fragment input, 2 inline constant.
  *   A constant referenced by an instruction is stored as 4 extra dwords
@@ -74,11 +77,16 @@
 #define NV40_FP_SWZ_XXXX         NV40_FP_SWZ(0, 0, 0, 0)
 #define NV40_FP_SWZ_WWWW         NV40_FP_SWZ(3, 3, 3, 3)
 #define NV40_FP_NEGATE           0x00020000U
+/* Unconditional execution mask in SRC0 (w1): exec_if_lt|eq|gr (7 << 18) with
+ * identity condition swizzle (.xyzw = 0xE4 << 21).  Leaving bits 18..20 zero
+ * encodes COND=FL (never execute) on real NV40/NV43 silicon. */
+#define NV40_FP_COND_TR          ((7U << 18) | (0xE4U << 21)) /* 0x1C9C0000U */
 
-/* One 4-dword instruction; every word is half-word swapped on store. */
+/* One unconditional 4-dword instruction; every word is half-word swapped. */
 #define NV40_FP_I4(w0, w1, w2, w3) \
-    NV40_FP_SWAP(w0), NV40_FP_SWAP(w1), NV40_FP_SWAP(w2), NV40_FP_SWAP(w3)
-#define NV40_FP_NONE_SRC (NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID)
+    NV40_FP_SWAP(w0), NV40_FP_SWAP((w1) | NV40_FP_COND_TR), \
+    NV40_FP_SWAP(w2), NV40_FP_SWAP(w3)
+#define NV40_FP_NONE_SRC         (NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID) /* 0x0001C800U */
 /* Inline 4-dword constant block (scalar broadcast: r = g = b = a). */
 #define NV40_FP_CONST4(bits) \
     NV40_FP_SWAP(bits), NV40_FP_SWAP(bits), NV40_FP_SWAP(bits), NV40_FP_SWAP(bits)

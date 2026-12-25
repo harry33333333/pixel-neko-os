@@ -1,4 +1,4 @@
-# 网络（v26A454a2）
+# 网络（v26A454a3）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -80,6 +80,9 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   v26A454a2 未修改网络代码；该版本继续修复 6600LE 的 NV43 3D，补齐 `TEX_FILTER` 必备的
   bit13（`0x2000`，线性过滤 `0x02022000`）以消除 `PGRAPH DATA_ERROR / INVALID_VALUE`
   （详见 [DESKTOP.md](DESKTOP.md)）。
+  v26A454a3 未修改网络代码；该版本修复 6600LE 的 NV43 3D 进桌面前卡死与 3D 管线状态，
+  补齐 NV43 PGRAPH 3D 上下文默认寄存器、复位前 PFIFO/PGRAPH 静默、FP30 `COND_TR` 及
+  `RENDER_ENABLE`/`ENGINE`/`DEPTH_CONTROL`/属性路由初始化（详见 [DESKTOP.md](DESKTOP.md)）。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /
 WPA2 4 次握手 / RSN-CCMP 由内核 `net/wifi` 802.11 核心完成，PDV 通过 `kapi->wifi_register_device()` /

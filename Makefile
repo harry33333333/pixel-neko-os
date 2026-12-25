@@ -7,7 +7,7 @@ NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
 PIXEL_NEKO_BUILD_NUMBER ?= 454
-PIXEL_NEKO_BUILD_SUFFIX ?= a2
+PIXEL_NEKO_BUILD_SUFFIX ?= a3
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \

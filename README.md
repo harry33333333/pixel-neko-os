@@ -2,25 +2,27 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a2 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454a3 - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a2**：修复 **实机 GeForce 6600 LE（NV43）3D DWM 自检在 `TEX_FILTER`
-方法上触发 PGRAPH DATA_ERROR** 的问题——v26A454a1 实机日志确认 `TEX_FORMAT` 故障已消除，
-随后在 `mthd=1a14`（`NV40_3D TEX_FILTER0`）上报 `PGRAPH intr=00100000
-nstatus=02000000 (INVALID_VALUE) nsource=00000002 (DATA_ERROR)`，`data=02020000`。
-NV40 `TEX_FILTER` 的 bit13（`0x2000`）是 Envytools 未命名的必备位：Mesa `nv30_texture.c`
-对所有 sampler 执行 `so->filt = filter_mode(cso) | 0x00002000`，`nv30_transfer.c` 的
-NV40 blit 对 LINEAR / NEAREST 也均置位。此前缺少该位，使
-`MIN_LINEAR | MAG_LINEAR` 的 `0x02020000` 被实机 PGRAPH 拒绝。现发送 `0x02022000`
-（NEAREST 为 `0x01012000`），`scripts/test_nv43.c` 断言 bit13 存在并校验自检线性过滤值。
-另含此前全部 v26A452–v26A454a1 修复（NV43 `TEX_FORMAT` bit15、`TRANSFORM_TIMEOUT`、
-`DMA_FENCE` RAMHT null 对象、AR9280 CCMP 数据帧 TX/RX 与 DHCP/静态 IPv4 等）。6600LE 3D
-自检是否最终通过待下一份实机日志确认。
+**最新版本 v26A454a3**：修复 **实机 GeForce 6600 LE（NV43）从 v26A454a2 起进入桌面前卡死及 3D
+管线无法正常绘制的整组根因**——v26A454a2 补齐 `TEX_FILTER` bit13 后，NV43 3D 自检首次真正跨过
+纹理方法检验并执行首条 3D 纹理采样/绘制，但驱动在 `PMC_ENABLE` 复位后仅初始化了 X.Org `nv` 的
+2D PGRAPH 寄存器，未装入 NV43（`0x43`）3D PGRAPH 上下文默认寄存器，且恢复复位前未先静默
+PFIFO/PGRAPH，导致实机在首次 3D 绘制或恢复复位时卡死。本版补齐 NV43 PGRAPH 3D 上下文默认寄存器
+与复位前 PFIFO/PGRAPH 静默；同时修复此前一直被早期方法报错掩盖的多处 3D 静默失效缺陷：
+FP30 微码缺少 `COND_TR`（`exec_if_lt/eq/gr = 7`）导致全部片段着色器指令被硬件跳过、
+`NV40_FP_NONE_SRC` 源寄存器类型错设为 `INPUT`、`RENDER_ENABLE`（`0x1E98`）误置为 `0`（禁用渲染）
+而非 `0x01000000`、`ENGINE`（`0x1E94`）误置为 `0x00000103` 而非 `0x00000001`、
+`DEPTH_CONTROL`（`0x1D78`）缺少窗口空间坐标所需的 `0x00000110`、缺失 NV40_3D 属性路由
+（`0x1FC4..0x1FD4`）/ ZCULL 控制（`0x1EA4..0x1EAC`）/ `CONST_READ_LIMITS`（`0x1D64`）/
+`FP_REG_CONTROL`（`0x1450 = 0xF`）等必需状态、16 个纹理单元仅禁用前 8 个、视口 `SCALE_W` 与 RT
+切换纹理缓存失效，以及分辨率切换后 `blur_ready` 被清零未恢复。`scripts/test_nv43.c` 补齐全部
+微码、寄存器与模式切换回归断言。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a2 更新速览
+### 🆕 v26A452a → v26A454a3 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -129,6 +131,17 @@ NV40 blit 对 LINEAR / NEAREST 也均置位。此前缺少该位，使
   `so->filt = filter_mode(cso) | 0x00002000`，`nv30_transfer.c` 的 NV40 blit 对
   LINEAR / NEAREST 均置位）。现 `NV43_3D_TEXFILTER_LINEAR = 0x02022000`、
   `NEAREST = 0x01012000`；`scripts/test_nv43.c` 断言 bit13 必须存在并校验自检线性过滤值。
+- **v26A454a3**：**NV43（6600LE）3D 启动卡死、PGRAPH 上下文与 FP30/管线状态修复**——
+  v26A454a2 放行 `TEX_FILTER` 后，实机首次执行 3D 纹理绘制时因 `nv43_init_engines()` 缺少
+  NV43（`0x43`）PGRAPH 3D 上下文默认寄存器（`0x401954..0x403C18`、16 片段/4 顶点纹理单元及
+  clip rects），且 `PMC_ENABLE` 复位前未静默 PFIFO/PGRAPH 而卡死在进桌面前。现补齐 NV43 3D
+  PGRAPH 上下文默认寄存器与复位前引擎静默；同时修复 4 段 FP30 微码缺少 `COND_TR`（`0x1C9C0000`，
+  否则条件码 `FL` 跳过全部指令）与 `NONE_SRC` 寄存器类型错误、`RENDER_ENABLE`（`0x1E98`）改为
+  `0x01000000`、`ENGINE`（`0x1E94`）改为 `0x00000001`、`DEPTH_CONTROL`（`0x1D78`）改为窗口空间
+  `0x00000110`、补齐 NV40_3D 属性路由（`0x1FC4..0x1FD4`）/ ZCULL（`0x1EA4..0x1EAC`）/
+  `CONST_READ_LIMITS`（`0x1D64`）/ `FP_REG_CONTROL`（`0x1450 = 0xF`）与全部 16 纹理单元禁用、
+  修正 `VIEWPORT_SCALE_W = 0` 与 RT 切换纹理缓存失效，并修复模式切换后 `blur_ready` 未恢复。
+  `scripts/test_nv43.c` 补齐上述全部回归断言。
 
 ---
 
@@ -227,18 +240,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a2.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a3.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a2.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454a3.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a2.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a3.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -247,8 +260,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a2.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a2：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a2）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a3：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454a3）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

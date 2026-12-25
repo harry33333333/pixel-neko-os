@@ -353,6 +353,13 @@ static void nv43_init_objects(void) {
 }
 
 static void nv43_init_engines(void) {
+    /* Quiesce PFIFO/PGRAPH before toggling PMC_ENABLE so a recovery reset
+     * after a stalled 3D command never resets PGRAPH under active DMA. */
+    nv43_write(NV43_PFIFO_CACHES, 0);
+    nv43_write(NV43_PFIFO_PUSH, 0);
+    nv43_write(NV43_PFIFO_DMA_PUSH, 0);
+    nv43_write(NV43_PFIFO_PULL, 0);
+    nv43_write(NV43_PGRAPH_FIFO, 0);
     uint32_t enable = nv43_read(NV43_PMC_ENABLE);
     nv43_write(NV43_PMC_ENABLE, enable & ~NV43_2D_ENGINES);
     (void)nv43_read(NV43_PMC_ENABLE);
@@ -378,6 +385,66 @@ static void nv43_init_engines(void) {
     };
     for (unsigned int i = 0; i < sizeof(graph) / sizeof(graph[0]); ++i)
         nv43_write(0x400000U + graph[i][0], graph[i][1]);
+
+    /* NV43 (chipset 0x43) PGRAPH 3D context defaults (public Nouveau
+     * ctxnv40.c values).  Because this driver runs a single channel without
+     * a hardware ctxprog, leaving these internal 3D pipeline registers at
+     * their post-reset zeroes wedges the NV43 texture/shader/ROP pipe on
+     * the first textured 3D draw. */
+    static const uint32_t graph_3d[][2] = {
+        {0x00A4, 0x00000008}, {0x0314, 0x00000000},
+        {0x0514, 0x00040000}, {0x0524, 0x55555555}, {0x0528, 0x55555555},
+        {0x052C, 0x55555555}, {0x0530, 0x55555555},
+        {0x0568, 0x0000FFFF}, {0x056C, 0x0000FFFF},
+        {0x0724, 0x02008821},
+        {0x0880, 0x00000040}, {0x0884, 0x00000040},
+        {0x0888, 0x00000040}, {0x0894, 0x00000040},
+        {0x08A8, 0x80000000}, {0x08AC, 0x80000000},
+        {0x08B0, 0x80000000}, {0x08B4, 0x80000000},
+        {0x08B8, 0x80000000}, {0x08BC, 0x80000000},
+        {0x0B0C, 0x0B0B0B0C}, {0x0F5C, 0x00000002},
+        {0x1954, 0x00000111}, {0x1958, 0x00080060},
+        {0x1974, 0x00000080}, {0x1978, 0xFFFF0000},
+        {0x197C, 0x00000001}, {0x1990, 0x46400000},
+        {0x19BC, 0xFFFF0000},
+        {0x1A10, 0x0FFF0000}, {0x1A14, 0x0FFF0000}, {0x1A1C, 0x00011100},
+        {0x1A8C, 0x4B7FFFFF},
+        {0x1AD0, 0x30201000}, {0x1AD4, 0x70605040},
+        {0x1AD8, 0xB8A89888}, {0x1ADC, 0xF8E8D8C8},
+        {0x1B10, 0x40100000}, {0x1B34, 0x0000FFFF},
+        {0x1B68, 0x435185D6}, {0x1B6C, 0x2155B699},
+        {0x1B70, 0xFEDCBA98}, {0x1B74, 0x00000098},
+        {0x1B84, 0xFFFFFFFF}, {0x1B88, 0x00FF7000}, {0x1B8C, 0x0000FFFF},
+        {0x1B9C, 0x00FF0000}, {0x1BE0, 0x00FFFF00},
+        {0x2404, 0x00000021}, {0x2408, 0x030C30C3},
+        {0x2488, 0x3E020200}, {0x248C, 0x00FFFFFF},
+        {0x2490, 0x0C103F00}, {0x249C, 0x00020000},
+        {0x2530, 0x00008100},
+        {0x2800, 0x00000001}, {0x2844, 0x00001001}, {0x2854, 0x00000003},
+        {0x2C00, 0x00888001}, {0x2CD4, 0x00000005}, {0x2CE0, 0x0000FFFF},
+        {0x3420, 0x00005555}, {0x3424, 0x00005555}, {0x3428, 0x00005555},
+        {0x3440, 0x00001010},
+        {0x3600, 0x00000001}, {0x3C18, 0x00000001},
+    };
+    for (unsigned int i = 0; i < sizeof(graph_3d) / sizeof(graph_3d[0]); ++i)
+        nv43_write(0x400000U + graph_3d[i][0], graph_3d[i][1]);
+    for (unsigned int i = 0; i < 16U; ++i) {
+        nv43_write(0x401A44U + i * 4U, 0x07FF0000U);
+        /* Default fragment texture unit state (units 0..15). */
+        nv43_write(0x401C40U + i * 4U, 0x00018488U);
+        nv43_write(0x401C80U + i * 4U, 0x00028202U);
+        nv43_write(0x401D00U + i * 4U, 0x0000AAE4U);
+        nv43_write(0x401D40U + i * 4U, 0x01012000U);
+        nv43_write(0x401D80U + i * 4U, 0x00080008U);
+        nv43_write(0x401E00U + i * 4U, 0x00100008U);
+    }
+    for (unsigned int i = 0; i < 4U; ++i) {
+        /* Default vertex texture unit state (units 0..3). */
+        nv43_write(0x401E90U + i * 4U, 0x0001BC80U);
+        nv43_write(0x401EA0U + i * 4U, 0x00000202U);
+        nv43_write(0x401EC0U + i * 4U, 0x00000008U);
+        nv43_write(0x401EE0U + i * 4U, 0x00080008U);
+    }
     nv43_write(0x400710U, (nv43_read(0x400710U) & 0x0007FF00U) | 0x00020100U);
     nv43_write(0x400BC4U, nv43_read(0x400BC4U) | 0x8000U);
     uint32_t units = nv43_read(0x1540U) & 0xFFU;

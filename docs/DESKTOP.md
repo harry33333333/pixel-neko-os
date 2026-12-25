@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a2)
+# Pixel Neko OS Desktop (v26A454a3)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -196,6 +196,27 @@ emits `NV43_3D_TEXFILTER_LINEAR = 0x02022000` and
 `NV43_3D_TEXFILTER_NEAREST = 0x01012000`. `scripts/test_nv43.c` asserts that
 bit 13 is present and that the self-test linear filter value is exactly
 `0x02022000`.
+
+**NV43 3D PGRAPH context, FP30 condition mask & pipeline state fix (v26A454a3)** —
+fixing `TEX_FILTER` in v26A454a2 allowed real 6600LE silicon to pass the
+method validator and execute its first 3D textured draw, which exposed a boot
+hang right before entering the desktop because `nv43_init_engines()` only
+programmed X.Org `nv`'s 2D PGRAPH registers after `PMC_ENABLE` reset (leaving
+NV43 3D PGRAPH context registers zeroed without a `ctxprog`) and toggled
+`PMC_ENABLE` without quiescing PFIFO/PGRAPH first. v26A454a3 quiesces PFIFO
+and PGRAPH before engine reset and loads the NV43 (`0x43`) PGRAPH 3D context
+defaults (including all 16 fragment and 4 vertex texture unit defaults and
+clip rects). It also fixes silent 3D rendering blockers previously hidden
+behind the early method faults: missing `COND_TR` (`0x1C9C0000`) in all four
+FP30 shaders (which encoded `COND=FL`, skipping every instruction),
+`NV40_FP_NONE_SRC` using `INPUT` instead of `TEMP(0)`, `RENDER_ENABLE`
+(`0x1E98`) set to `0` instead of `0x01000000`, `ENGINE` (`0x1E94`) set to
+`0x00000103` instead of `0x00000001`, `DEPTH_CONTROL` (`0x1D78`) missing
+window-space `0x00000110`, missing NV40_3D attribute routing (`0x1FC4..0x1FD4`),
+ZCULL (`0x1EA4..0x1EAC`), `CONST_READ_LIMITS` (`0x1D64`), `FP_REG_CONTROL`
+(`0x1450 = 0xF`), and full 16-unit texture disable, `VIEWPORT_SCALE_W = 0.0f`,
+texture-cache invalidation on RT switch, and restoring `blur_ready` across
+mode switches. `scripts/test_nv43.c` verifies all of these invariants.
 
 ## Live mode
 
