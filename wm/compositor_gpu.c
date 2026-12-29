@@ -60,6 +60,8 @@ typedef struct {
      * windows (e.g. "系统信息" visible over 文件管理). */
     pdv_gpu_surf_t title_surf;
     int title_w, title_h;
+    uint64_t title_sig;
+    int title_sig_valid;
     /* Per-window ARGB shadow image ((frame_w+2*sh) x (frame_h+2*sh), the
      * window sits at (sh,sh)).  Drawn immediately before its own window in
      * z-order so the shadow falls on windows below it instead of being
@@ -94,6 +96,8 @@ typedef struct {
     /* Previous overlay geometry for incremental clearing. */
     int prev_valid;
     int prev_menubar_w, prev_menubar_h;
+    uint64_t prev_menubar_sig;
+    int prev_menubar_sig_valid;
     int prev_popup_count;
     int prev_popup_x[WM_GPU_MAX_POPUPS];
     int prev_popup_y[WM_GPU_MAX_POPUPS];
@@ -339,6 +343,8 @@ static void gpu_destroy_fixed(void) {
     g_gpu.prev_valid = 0;
     g_gpu.prev_menubar_w = 0;
     g_gpu.prev_menubar_h = 0;
+    g_gpu.prev_menubar_sig = 0;
+    g_gpu.prev_menubar_sig_valid = 0;
     g_gpu.prev_popup_count = 0;
     g_gpu.prev_notice_valid = 0;
     g_gpu.prev_vol_valid = 0;
@@ -839,11 +845,103 @@ static int gpu_build_window_shadow(gpu_win_surf_t* ws, const wm_gpu_window_t* w,
     return 1;
 }
 
-static void gpu_clear_prev_overlays(void) {
+static uint64_t gpu_sig_mix_u64(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t gpu_sig_mix_str(uint64_t h, const char* s) {
+    if (!s) return gpu_sig_mix_u64(h, 0xFFULL);
+    while (*s) {
+        h ^= (uint64_t)(unsigned char)(*s++);
+        h *= 1099511628211ULL;
+    }
+    return gpu_sig_mix_u64(h, 0xFEULL);
+}
+
+static uint64_t gpu_compute_menubar_sig(const wm_gpu_scene_t* sc) {
+    uint64_t h = 14695981039346656037ULL;
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)sc->screen_w);
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)sc->menubar_visible);
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)sc->menubar_h);
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)sc->menu_font_px);
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)screen_bpp);
+    h = gpu_sig_mix_u64(h, (uint64_t)(uint32_t)sc->menu_label_count);
+    for (int i = 0; i < sc->menu_label_count; i++) {
+        const wm_gpu_menu_label_t* ml = &sc->menu_labels[i];
+        h = gpu_sig_mix_u64(h, ((uint64_t)(ml->used & 1) << 32) |
+                               ((uint64_t)(ml->hovered & 1) << 16) |
+                               (uint64_t)(ml->enabled & 1));
+        if (!ml->used) continue;
+        h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)ml->text_x << 32) |
+                               (uint64_t)(uint32_t)ml->text_y);
+        h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)ml->hover_x << 32) |
+                               (uint64_t)(uint32_t)ml->hover_y);
+        h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)ml->hover_w << 32) |
+                               (uint64_t)(uint32_t)ml->hover_h);
+        h = gpu_sig_mix_str(h, ml->label);
+    }
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->hint_x << 32) |
+                           (uint64_t)(uint32_t)sc->hint_y);
+    h = gpu_sig_mix_str(h, sc->hint_text);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->clock_x << 32) |
+                           (uint64_t)(uint32_t)sc->clock_y);
+    h = gpu_sig_mix_str(h, sc->clock_text);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->tray_net_present << 48) |
+                           ((uint64_t)(uint32_t)sc->tray_net_type << 32) |
+                           ((uint64_t)(uint32_t)sc->tray_net_link << 16) |
+                           (uint64_t)(uint32_t)sc->tray_net_wifi_enabled);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->tray_net_wifi_rssi << 32) |
+                           (uint64_t)(uint32_t)sc->tray_net_x);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->tray_net_y << 32) |
+                           (uint64_t)(uint32_t)sc->tray_net_w);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->tray_ime_x << 32) |
+                           ((uint64_t)(uint32_t)sc->tray_ime_w << 16) |
+                           (uint64_t)(uint32_t)sc->tray_ime_active);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->tray_vol_x << 48) |
+                           ((uint64_t)(uint32_t)sc->tray_vol_y << 32) |
+                           ((uint64_t)(uint32_t)sc->tray_vol_w << 16) |
+                           ((uint64_t)(uint32_t)sc->tray_vol_muted << 8) |
+                           (uint64_t)(uint32_t)sc->tray_vol_level);
+    return h;
+}
+
+static uint64_t gpu_compute_title_sig(const wm_gpu_scene_t* sc,
+                                      const wm_gpu_window_t* w) {
+    uint64_t h = 14695981039346656037ULL;
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)w->frame_w << 32) |
+                           (uint64_t)(uint32_t)sc->titlebar_h);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)sc->title_font_px << 32) |
+                           ((uint64_t)(uint32_t)sc->corner_radius << 16) |
+                           ((uint64_t)(uint32_t)sc->title_glow << 8) |
+                           (uint64_t)(uint32_t)screen_bpp);
+    h = gpu_sig_mix_u64(h, ((uint64_t)(w->active ? 1u : 0u) << 0) |
+                           ((uint64_t)(w->no_close ? 1u : 0u) << 1) |
+                           ((uint64_t)(w->can_maximize ? 1u : 0u) << 2) |
+                           ((uint64_t)(w->maximized ? 1u : 0u) << 3) |
+                           ((uint64_t)(w->close_pressed ? 1u : 0u) << 4) |
+                           ((uint64_t)(w->max_pressed ? 1u : 0u) << 5) |
+                           ((uint64_t)(w->min_pressed ? 1u : 0u) << 6) |
+                           ((uint64_t)(uint8_t)w->hover_anim[0] << 8) |
+                           ((uint64_t)(uint8_t)w->hover_anim[1] << 16) |
+                           ((uint64_t)(uint8_t)w->hover_anim[2] << 24));
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)(w->btn_close_x - w->frame_x) << 32) |
+                           (uint64_t)(uint32_t)(w->btn_max_x - w->frame_x));
+    h = gpu_sig_mix_u64(h, ((uint64_t)(uint32_t)(w->btn_min_x - w->frame_x) << 32) |
+                           (uint64_t)(uint32_t)(w->btn_y - w->frame_y));
+    h = gpu_sig_mix_str(h, w->title);
+    return h;
+}
+
+static void gpu_clear_prev_overlays(int keep_menubar) {
     if (!g_gpu.prev_valid) return;
-    if (g_gpu.prev_menubar_w > 0 && g_gpu.prev_menubar_h > 0) {
+    if (!keep_menubar && g_gpu.prev_menubar_w > 0 && g_gpu.prev_menubar_h > 0) {
         (void)gpu_zero_rect(g_gpu.ui_surf, 0, 0,
                             g_gpu.prev_menubar_w, g_gpu.prev_menubar_h);
+        g_gpu.prev_menubar_w = 0;
+        g_gpu.prev_menubar_h = 0;
+        g_gpu.prev_menubar_sig_valid = 0;
     }
     for (int i = 0; i < g_gpu.prev_popup_count && i < WM_GPU_MAX_POPUPS; i++) {
         (void)gpu_zero_rect(g_gpu.ui_surf, g_gpu.prev_popup_x[i],
@@ -879,8 +977,6 @@ static void gpu_clear_prev_overlays(void) {
         g_gpu.prev_title[i].valid = 0;
         g_gpu.prev_shadow[i].valid = 0;
     }
-    g_gpu.prev_menubar_w = 0;
-    g_gpu.prev_menubar_h = 0;
     g_gpu.prev_popup_count = 0;
     g_gpu.prev_valid = 0;
 }
@@ -1254,15 +1350,21 @@ static int gpu_build_dragbox_overlay(const wm_gpu_scene_t* sc) {
 static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
     const pdv_dwm_ops_t* ops = gpu_ops();
     if (!ops || !g_gpu.strip) return 0;
-    gpu_clear_prev_overlays();
 
     const int sw = sc->screen_w;
     const int sh = sc->screen_h;
     const int mb_h = sc->menubar_h;
+    uint64_t menubar_sig = gpu_compute_menubar_sig(sc);
+    int menubar_cached = (g_gpu.prev_valid && g_gpu.prev_menubar_sig_valid &&
+                          g_gpu.prev_menubar_sig == menubar_sig &&
+                          sc->menubar_visible && mb_h > 0 && mb_h < sh &&
+                          g_gpu.prev_menubar_w == sw &&
+                          g_gpu.prev_menubar_h == mb_h);
+    gpu_clear_prev_overlays(menubar_cached);
     g_gpu.prev_valid = 1;
 
     /* ---- Menubar overlay strip (text, tray, hover highlights) ---- */
-    if (sc->menubar_visible && mb_h > 0 && mb_h < sh) {
+    if (!menubar_cached && sc->menubar_visible && mb_h > 0 && mb_h < sh) {
         if ((size_t)sw * (size_t)mb_h * 4u > g_gpu.strip_cap) return 0;
         uint32_t* strip = (uint32_t*)g_gpu.strip;
         memset(strip, 0, (size_t)sw * (size_t)mb_h * 4u);
@@ -1351,6 +1453,8 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
         }
         g_gpu.prev_menubar_w = sw;
         g_gpu.prev_menubar_h = mb_h;
+        g_gpu.prev_menubar_sig = menubar_sig;
+        g_gpu.prev_menubar_sig_valid = 1;
     }
 
     if (!gpu_build_volume_overlay(sc)) return 0;
@@ -1422,24 +1526,30 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
                     }
                 }
                 if (ws) {
+                    uint64_t tsig = gpu_compute_title_sig(sc, w);
                     if (!ws->title_surf || ws->title_w != w->frame_w ||
                         ws->title_h != sc->titlebar_h) {
                         if (ws->title_surf) ops->surf_destroy(ws->title_surf);
                         ws->title_surf = 0;
                         ws->title_w = 0;
                         ws->title_h = 0;
+                        ws->title_sig_valid = 0;
                         ws->title_surf = ops->surf_create(w->frame_w, sc->titlebar_h,
                                                           PDV_DWM_FMT_ARGB8888);
                         if (!ws->title_surf) return 0;
                         ws->title_w = w->frame_w;
                         ws->title_h = sc->titlebar_h;
                     }
-                    gpu_render_title_strip(sc, w, (uint32_t*)g_gpu.strip,
-                                           w->frame_w, sc->titlebar_h);
-                    if (!ops->surf_upload_rect(ws->title_surf, 0, 0, g_gpu.strip,
-                                               w->frame_w * 4, w->frame_w,
-                                               sc->titlebar_h)) {
-                        return 0;
+                    if (!ws->title_sig_valid || ws->title_sig != tsig) {
+                        gpu_render_title_strip(sc, w, (uint32_t*)g_gpu.strip,
+                                               w->frame_w, sc->titlebar_h);
+                        if (!ops->surf_upload_rect(ws->title_surf, 0, 0, g_gpu.strip,
+                                                   w->frame_w * 4, w->frame_w,
+                                                   sc->titlebar_h)) {
+                            return 0;
+                        }
+                        ws->title_sig = tsig;
+                        ws->title_sig_valid = 1;
                     }
                 }
             }
@@ -1570,22 +1680,26 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
         }
         int bw = sc->border_w;
         int round_bot = (sc->corner_radius >= WM_THEME_CORNER_RADIUS_CRYSTAL);
+        /* Render the 2px hairline side/bottom borders as translucent tinted
+         * glass quads instead of running three extra 4-pass blur pipelines per
+         * window (each 4-pass blur switches render targets 4 times and flushes
+         * texture caches, yet is visually indistinguishable at 2px width). */
         if (!w->shaded && bw > 0 && w->frame_h > tbh) {
             int bot_trim = round_bot ? WM_THEME_CLIENT_CORNER_R : 0;
             int side_h = w->frame_h - tbh - bw - bot_trim;
             if (side_h > 0) {
-                ops->draw_crystal_glass(w->frame_x, w->frame_y + tbh, bw, side_h,
-                                        0, tint_argb, 8u, 0u);
-                ops->draw_crystal_glass(w->frame_x + w->frame_w - bw,
-                                        w->frame_y + tbh, bw, side_h,
-                                        0, tint_argb, 8u, 0u);
+                ops->draw_quad_solid(w->frame_x, w->frame_y + tbh, bw, side_h,
+                                     tint_argb);
+                ops->draw_quad_solid(w->frame_x + w->frame_w - bw,
+                                     w->frame_y + tbh, bw, side_h, tint_argb);
             }
             if (round_bot && w->frame_w > bot_trim * 2) {
-                ops->draw_crystal_glass(w->frame_x + bot_trim, w->frame_y + w->frame_h - bw,
-                                        w->frame_w - bot_trim * 2, bw, 0, tint_argb, 8u, 0u);
+                ops->draw_quad_solid(w->frame_x + bot_trim,
+                                     w->frame_y + w->frame_h - bw,
+                                     w->frame_w - bot_trim * 2, bw, tint_argb);
             } else {
-                ops->draw_crystal_glass(w->frame_x, w->frame_y + w->frame_h - bw,
-                                        w->frame_w, bw, 0, tint_argb, 8u, 0u);
+                ops->draw_quad_solid(w->frame_x, w->frame_y + w->frame_h - bw,
+                                     w->frame_w, bw, tint_argb);
             }
         }
         if (!w->shaded && ws && ws->used && ws->valid &&

@@ -204,49 +204,39 @@ int SemCreate (SWelsDecSemphore* s, long value, long max) {
   s->max = max;
   if (pthread_mutex_init (& (s->m), NULL))
     return 1;
-  const char* event_name = "";
-  if (WelsEventOpen (& (s->e), event_name)) {
+  if (pthread_cond_init (& (s->c), NULL)) {
+    pthread_mutex_destroy (& (s->m));
     return 2;
   }
   return 0;
 }
 
 int SemWait (SWelsDecSemphore* s, int32_t timeout) {
-#if defined(__APPLE__)
   pthread_mutex_lock (& (s->m));
-#endif
   int rc = 0;
   if (timeout != 0) {
-    while ((s->v) == 0) {
+    struct timespec ts;
+    int has_deadline = 0;
+    while ((s->v) <= 0) {
       if (timeout == WELS_DEC_THREAD_WAIT_INFINITE || timeout < 0) {
-        // infinite wait until released
-#if defined(__APPLE__)
-        rc = pthread_cond_wait (& (s->e), & (s->m));
-#else
-        rc = sem_wait (s->e);
-        if (rc != 0) rc = errno;
-#endif
+        rc = pthread_cond_wait (& (s->c), & (s->m));
       } else {
-        struct timespec ts;
-        getTimespecFromTimeout (&ts, timeout);
-#if defined(__APPLE__)
-        rc = pthread_cond_timedwait (& (s->e), & (s->m), &ts);
-#else
-        rc = sem_timedwait (s->e, &ts);
-        if (rc != 0) rc = errno;
-#endif
-        if (rc != EINTR) {
-          // if timed out we return to the caller
+        if (!has_deadline) {
+          getTimespecFromTimeout (&ts, timeout);
+          has_deadline = 1;
+        }
+        rc = pthread_cond_timedwait (& (s->c), & (s->m), &ts);
+        if (rc != 0 && rc != EINTR) {
           break;
         }
       }
     }
-    // only decrement counter if semaphore was signaled
-    if (rc == 0)
+    if (rc == 0 && s->v > 0) {
       s->v -= 1;
-
+    } else if (rc == 0) {
+      rc = ETIMEDOUT;
+    }
   } else {
-    // Special handling for timeout of 0
     if (s->v > 0) {
       s->v -= 1;
       rc = 0;
@@ -254,10 +244,7 @@ int SemWait (SWelsDecSemphore* s, int32_t timeout) {
       rc = 1;
     }
   }
-#if defined(__APPLE__)
   pthread_mutex_unlock (& (s->m));
-#endif
-  // set return value
   if (rc == 0)
     return WELS_DEC_THREAD_WAIT_SIGNALED;
   else
@@ -266,28 +253,20 @@ int SemWait (SWelsDecSemphore* s, int32_t timeout) {
 
 void SemRelease (SWelsDecSemphore* s, long* o_pPrevCount) {
   long prevcount;
-#ifdef __APPLE__
   pthread_mutex_lock (& (s->m));
   prevcount = s->v;
   if (s->v < s->max)
     s->v += 1;
-  pthread_cond_signal (& (s->e));
+  pthread_cond_signal (& (s->c));
   pthread_mutex_unlock (& (s->m));
-#else
-  prevcount = s->v;
-  if (s->v < s->max)
-    s->v += 1;
-  sem_post (s->e);
-#endif
   if (o_pPrevCount != NULL) {
     *o_pPrevCount = prevcount;
   }
 }
 
 void SemDestroy (SWelsDecSemphore* s) {
+  pthread_cond_destroy (& (s->c));
   pthread_mutex_destroy (& (s->m));
-  const char* event_name = "";
-  WelsEventClose (& (s->e), event_name);
 }
 
 #endif /* !_WIN32 */

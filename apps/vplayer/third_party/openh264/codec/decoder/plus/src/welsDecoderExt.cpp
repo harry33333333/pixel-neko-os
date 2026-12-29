@@ -111,7 +111,13 @@ static DECODING_STATE  ConstructAccessUnit (CWelsDecoder* pWelsDecoder, PWelsDec
   if (GetThreadCount (pThrCtx->pCtx) > 1) {
     RESET_EVENT (&pThrCtx->sSliceDecodeFinish);
   }
-  iRet |= pWelsDecoder->DecodeFrame2WithCtx (pThrCtx->pCtx, NULL, 0, pThrCtx->ppDst, &pThrCtx->sDstInfo);
+  /* Use a worker-local dst array: DecodeFrameNoDelay() returns before the
+   * worker finishes, so writing through the caller's saved pThrCtx->ppDst
+   * would clobber the caller thread's stack (e.g. SemWait's saved registers
+   * during CloseDecoderThreads).  BufferingReadyPicture() publishes plane
+   * pointers via pThrCtx->sDstInfo, not ppDst. */
+  unsigned char* pWorkerDst[3] = { NULL, NULL, NULL };
+  iRet |= pWelsDecoder->DecodeFrame2WithCtx (pThrCtx->pCtx, NULL, 0, pWorkerDst, &pThrCtx->sDstInfo);
 
   //WelsMutexUnlock (&pWelsDecoder->m_csDecoder);
   return (DECODING_STATE)iRet;
@@ -1377,7 +1383,8 @@ DECODING_STATE CWelsDecoder::ParseAccessUnit (SWelsDecoderThreadCTX& sThreadCtx)
     sThreadCtx.pCtx->pAccessUnitList->uiActualUnitsNum = 0;
   }
 
-  int32_t iRet = DecodeFrame2WithCtx (sThreadCtx.pCtx, sThreadCtx.kpSrc, sThreadCtx.kiSrcLen, sThreadCtx.ppDst,
+  unsigned char* pParseDst[3] = { NULL, NULL, NULL };
+  int32_t iRet = DecodeFrame2WithCtx (sThreadCtx.pCtx, sThreadCtx.kpSrc, sThreadCtx.kiSrcLen, pParseDst,
                                       &sThreadCtx.sDstInfo);
 
   int32_t iErr = WelsDecodeInitAccessUnitStart (sThreadCtx.pCtx, &sThreadCtx.sDstInfo);
@@ -1471,7 +1478,8 @@ int CWelsDecoder::ThreadDecodeFrameInternal (const unsigned char* kpSrc, const i
   }
   m_pDecThrCtx[signal].kpSrc = const_cast<uint8_t*> (kpSrc);
   m_pDecThrCtx[signal].kiSrcLen = kiSrcLen;
-  m_pDecThrCtx[signal].ppDst = ppDst;
+  m_pDecThrCtx[signal].ppDst = NULL;
+  (void)ppDst;
   memcpy (&m_pDecThrCtx[signal].sDstInfo, pDstInfo, sizeof (SBufferInfo));
 
   state = ParseAccessUnit (m_pDecThrCtx[signal]);

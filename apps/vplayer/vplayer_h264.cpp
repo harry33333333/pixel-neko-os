@@ -6,6 +6,9 @@
 struct vp_h264_dec {
     ISVCDecoder* dec;
     int          num_threads;
+    /* Heap-resident plane pointer scratchpad so no stack address is ever
+     * handed to OpenH264's DecodeFrameNoDelay() / FlushFrame(). */
+    unsigned char* dst[3];
 };
 
 static void silent_trace_cb(void* ctx, int level, const char* msg) {
@@ -81,24 +84,24 @@ int vp_h264_decode(vp_h264_dec_t* h,
     memset(out, 0, sizeof(*out));
     if (!h || !h->dec || !annexb || len == 0) return -1;
 
-    unsigned char* dst[3] = { NULL, NULL, NULL };
+    h->dst[0] = h->dst[1] = h->dst[2] = NULL;
     SBufferInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.uiInBsTimeStamp = pts_us;
 
-    DECODING_STATE st = h->dec->DecodeFrameNoDelay(annexb, (int)len, dst, &bi);
+    DECODING_STATE st = h->dec->DecodeFrameNoDelay(annexb, (int)len, h->dst, &bi);
     if (st != dsErrorFree && bi.iBufferStatus != 1) {
         return -1;
     }
-    if (bi.iBufferStatus == 1 && dst[0] && dst[1] && dst[2]) {
+    if (bi.iBufferStatus == 1 && h->dst[0] && h->dst[1] && h->dst[2]) {
         out->got_frame = 1;
         out->width     = bi.UsrData.sSystemBuffer.iWidth;
         out->height    = bi.UsrData.sSystemBuffer.iHeight;
         out->y_stride  = bi.UsrData.sSystemBuffer.iStride[0];
         out->uv_stride = bi.UsrData.sSystemBuffer.iStride[1];
-        out->y_plane   = dst[0];
-        out->u_plane   = dst[1];
-        out->v_plane   = dst[2];
+        out->y_plane   = h->dst[0];
+        out->u_plane   = h->dst[1];
+        out->v_plane   = h->dst[2];
         out->pts_us    = bi.uiOutYuvTimeStamp ? bi.uiOutYuvTimeStamp : pts_us;
     }
     return 0;
@@ -109,20 +112,20 @@ int vp_h264_flush(vp_h264_dec_t* h, vp_h264_frame_t* out) {
     memset(out, 0, sizeof(*out));
     if (!h || !h->dec) return -1;
 
-    unsigned char* dst[3] = { NULL, NULL, NULL };
+    h->dst[0] = h->dst[1] = h->dst[2] = NULL;
     SBufferInfo bi;
     memset(&bi, 0, sizeof(bi));
 
-    h->dec->FlushFrame(dst, &bi);
-    if (bi.iBufferStatus == 1 && dst[0] && dst[1] && dst[2]) {
+    h->dec->FlushFrame(h->dst, &bi);
+    if (bi.iBufferStatus == 1 && h->dst[0] && h->dst[1] && h->dst[2]) {
         out->got_frame = 1;
         out->width     = bi.UsrData.sSystemBuffer.iWidth;
         out->height    = bi.UsrData.sSystemBuffer.iHeight;
         out->y_stride  = bi.UsrData.sSystemBuffer.iStride[0];
         out->uv_stride = bi.UsrData.sSystemBuffer.iStride[1];
-        out->y_plane   = dst[0];
-        out->u_plane   = dst[1];
-        out->v_plane   = dst[2];
+        out->y_plane   = h->dst[0];
+        out->u_plane   = h->dst[1];
+        out->v_plane   = h->dst[2];
         out->pts_us    = bi.uiOutYuvTimeStamp;
         return 1;
     }

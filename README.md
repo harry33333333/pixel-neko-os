@@ -2,14 +2,14 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a7 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454b - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a7**：修复 **v26A454a6 在 GeForce 6600 LE（NV43）实机点击启用 3D 加速（Neko Crystal）后鼠标光标冻结无法移动的回归**——v26A454a6 修改 `kernel/ui_compat.c` 时在 `ui_update_hardware_cursor()` 误加了 `|| wm_gpu_compositor_is_active()` 早退，导致进入 Tier 2 后停止调用 `gfx_accel_set_cursor()` 更新 NV43 RAMDAC 硬件光标，同时 `wm/compositor_gpu.c` 见硬件光标标志仍为激活而抑制了软件光标，表现为鼠标卡住不动而键盘快捷键仍正常响应。本版恢复 `ui_update_hardware_cursor()` 正常调用硬件光标，完整保留 v26A454a6 的 3D 去拖影与去撕裂修复。
+**最新版本 v26A454b**：**修复 GeForce 6600 LE（NV43）开启 3D 加速（Neko Crystal）后卡顿与 `vplayer.pxe` 播放视频 `#PF` 崩溃**——（1）3D 流畅度优化：`kernel/process/scheduler.c` 修复 Tier 2 GPU 合成等待硬件 VBlank 后再额外休眠一整帧导致帧率腰斩（30/37 FPS）的双重节拍问题；`drivers/pdv/nvg7x/nv43_3d.inc` 为顶点槽池与动态表面缓存持久 BAR1 WC 映射（消除每帧数十次 `mmio_map_wc` 关中断改页表/`invlpg` 开销）、`surf_upload_rect` 改用 64 位 WC 批量写入，且 `nv43_3d_wait_vblank_latch()` 在同一有界循环同时监测 `PCRTC_INTR_0` 与 VGA `0x3DA` 上升沿避免 100ms+ 轮询卡顿；`wm/compositor_gpu.c` 对顶栏与各窗口标题栏增加签名缓存避免拖拽窗口时重复 ClearType TTF 光栅化，并将 2px 细边框改为半透明着色四边形减少每窗口 75% 的 4-pass 模糊管线切换。（2）视频播放器 `#PF` 崩溃修复：定位到 `vplayer` 在多核 OpenH264 解码下 `vp_h264_decode()` 将栈局部数组 `dst[3]` 传给异步 `DecodeFrameNoDelay()` 后提前返回，工作线程在 `CloseDecoderThreads() -> SemWait()` 期间向已悬空的栈槽写入 Y/U/V 平面指针覆盖保存的 `%r15` 导致 `movl $0x1, 0x50(%rax,%r15,1)` 触发 `#PF`；修复 OpenH264 `ConstructAccessUnit`/`ParseAccessUnit` 使用线程局部输出指针并将 `vplayer_h264.cpp` 的 `dst[3]` 迁至堆结构，同时修复 `wels_decoder_thread.cpp` 非 Apple 分支 `SemWait`/`SemRelease` 无锁竞态与 `scheduler_block_on_join()` 线程退出唤醒竞态。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a7 更新速览
+### 🆕 v26A452a → v26A454b 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -159,6 +159,13 @@
 - **v26A454a7**：**NV43（6600LE）开启 3D 加速后硬件光标冻结回归修复**——修复 v26A454a6 在
   `kernel/ui_compat.c` 的 `ui_update_hardware_cursor()` 中误加 `wm_gpu_compositor_is_active()`
   早退导致进入 Tier 2 后硬件光标停止更新且软件光标被抑制的问题，恢复 6600LE 3D 模式下硬件光标平滑移动。
+- **v26A454b**：**NV43 3D 加速流畅度优化 + `vplayer` 多核视频解码 `#PF` 崩溃修复**——修复
+  `scheduler_compositor_entry()` 等待硬件 VBlank 后叠加整帧休眠导致的帧率减半；`nv43_3d.inc`
+  缓存持久 BAR1 WC 顶点/表面映射、启用 64 位 WC 上传并用 `PCRTC_INTR_0` + VGA `0x3DA` 双信号
+  有界等待 VBlank；`wm/compositor_gpu.c` 增加顶栏/标题栏叠加层签名缓存并精简 2px 边框 4-pass
+  模糊切换；修复 `vplayer` + OpenH264 异步解码回写已释放栈 `dst[3]` 覆盖 `SemWait` `%r15` 导致的
+  `#PF` 崩溃（`RIP=0x49e924`），并修复 `wels_decoder_thread.cpp` 信号量无锁竞态与
+  `scheduler_block_on_join()` 唤醒竞态。
 
 ---
 
@@ -257,18 +264,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a7.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454b.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a7.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454b.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a7.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454b.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -277,8 +284,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a7.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a7：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a7）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454b：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454b）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

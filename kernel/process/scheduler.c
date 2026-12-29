@@ -18,6 +18,7 @@
 #include "vm.h"
 #include "net.h"
 #include "gfx_accel.h"
+#include "compositor_gpu.h"
 
 extern void audio_poll(void);
 
@@ -672,6 +673,7 @@ void scheduler_compositor_entry(void) {
     for (;;) {
         scheduler_poll_desktop_input(false);
         if (cpu_monotonic_ns() >= next_frame_ns) {
+            uint64_t frame_start_ns = cpu_monotonic_ns();
             scheduler_compositor_frame();
             int hz = gfx_accel_get_current_refresh_hz();
             if (hz < 60) hz = 60;
@@ -680,7 +682,17 @@ void scheduler_compositor_entry(void) {
             next_frame_ns += frame_ns;
             uint64_t now_ns = cpu_monotonic_ns();
             if (next_frame_ns <= now_ns || next_frame_ns - now_ns > frame_ns * 2ULL) {
-                next_frame_ns = now_ns + frame_ns;
+                /* When Tier 2 GPU composition just synchronized on hardware
+                 * VBlank, sleeping another full frame_ns would skip every
+                 * second VBlank and halve the desktop to 30/37 FPS.  Re-enter
+                 * after a brief 1 ms breather so active frames hit full
+                 * refresh rate while idle frames still sleep a full frame. */
+                if (wm_gpu_compositor_is_active() &&
+                    (now_ns - frame_start_ns) >= (frame_ns / 2ULL)) {
+                    next_frame_ns = now_ns + 1000000ULL;
+                } else {
+                    next_frame_ns = now_ns + frame_ns;
+                }
             }
         }
         scheduler_block_current_ns(g_next_desktop_input_ns < next_frame_ns
@@ -1066,6 +1078,19 @@ void scheduler_block_on_join(uint64_t target_tid) {
             (cur->process && cur->process->state == PROCESS_ZOMBIE)) {
             cur->state = THREAD_ZOMBIE;
             per_cpu_request_reschedule();
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            return;
+        }
+        /* Re-verify under g_sched_lock so a target exiting between
+         * process_thread_join()'s check and here cannot cause a lost wakeup. */
+        bool target_alive = false;
+        for (thread_t* t = g_thread_list; t; t = t->next) {
+            if (t->tid == target_tid) {
+                if (t->state != THREAD_ZOMBIE) target_alive = true;
+                break;
+            }
+        }
+        if (!target_alive) {
             spin_unlock_irqrestore(&g_sched_lock, flags);
             return;
         }

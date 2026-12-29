@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a7)
+# Pixel Neko OS Desktop (v26A454b)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -309,6 +309,33 @@ Neko Crystal on real GeForce 6600 LE hardware stopped calling
 keyboard shortcuts (`Ctrl+Shift+Esc`) continued to work. v26A454a7 restores
 `ui_update_hardware_cursor()` to check only `g_hw_cursor_active` so the NV43
 RAMDAC hardware cursor tracks pointer motion smoothly under Tier 2.
+
+**NV43 3D stutter optimization & `vplayer` crash fix (v26A454b)** —
+real-hardware testing of v26A454a7 on GeForce 6600 LE (NV43, 8-core i7-870)
+showed smooth display correctness but sluggish 3D frame pacing plus repeatable
+`#PF` faults (`RIP=0x49e924`) in `vplayer.pxe`:
+1. `kernel/process/scheduler.c` (`scheduler_compositor_entry`) previously added
+   a full `frame_ns` sleep whenever `scheduler_compositor_frame()` already spent
+   a refresh period waiting on hardware VBlank, skipping every second VBlank
+   (halving 60/75 Hz to 30/37 FPS); active VBlank-paced Tier 2 frames now use a
+   1 ms breather before preparing the next frame.
+2. `drivers/pdv/nvg7x/nv43_3d.inc` caches persistent BAR1 WC mappings for the
+   vertex slot pool (`vert_map`) and dynamic surfaces (`surf[i].map`) to remove
+   dozens of per-frame `mmio_map_wc()` page-table/`invlpg` calls, copies surface
+   uploads via 64-bit WC stores, and polls both `NV_PCRTC_INTR_0` and VGA
+   `0x3DA` bit 3 rising edges in a single bounded VBlank latch loop.
+3. `wm/compositor_gpu.c` caches menubar and per-window titlebar overlays via
+   64-bit content signatures (skipping redundant ClearType TTF rasterization
+   during window dragging) and renders 2px hairline side/bottom borders with
+   tinted translucent quads instead of three extra 4-pass blur pipelines per
+   window.
+4. `apps/vplayer/vplayer_h264.cpp` + OpenH264 (`welsDecoderExt.cpp`,
+   `wels_decoder_thread.h/.cpp`): fixed asynchronous worker threads writing
+   decoded Y/U/V plane pointers back through `vp_h264_decode()`'s dangling
+   stack-local `dst[3]` (which overwrote `SemWait`'s saved `%r15` during
+   `CloseDecoderThreads()` and faulted at `0x49e924`), replaced the lockless
+   Linux `SemWait`/`SemRelease` counter with a mutex+condvar semaphore, and
+   closed a `scheduler_block_on_join()` lost-wakeup window.
 
 ## Live mode
 

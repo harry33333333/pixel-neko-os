@@ -81,6 +81,7 @@ typedef struct tagWelsDecSemphore {
   long v;
   WELS_EVENT  e;
   WELS_MUTEX  m;
+  pthread_cond_t c;
 } SWelsDecSemphore;
 
 typedef struct tagWelsDecEvent {

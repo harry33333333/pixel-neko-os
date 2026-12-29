@@ -344,6 +344,7 @@ typedef struct {
     uint32_t pitch;
     uint32_t format;
     uint32_t fixed;   /* 1 = handle aliases the fixed Back RT, not heap backed */
+    volatile uint8_t* map; /* Persistent BAR1 WC mapping for fast rect uploads */
 } nv43_3d_surf_t;
 
 typedef struct {
@@ -391,6 +392,7 @@ typedef struct {
     uint32_t rt_off;
     uint32_t rt_fmt;
     uint32_t vert_slot;
+    volatile uint32_t* vert_map; /* Persistent BAR1 WC mapping for vertex slots */
     nv43_3d_surf_t  surf[NV43_3D_SURF_MAX];
     nv43_3d_block_t block[NV43_3D_BLOCK_MAX];
     int      block_count;
@@ -537,21 +539,29 @@ static void nv43_3d_config_vsync_start(void) {
 
 /* Wait for one hardware VBlank edge on the active CRTC head after writing
  * NV_CRTC_START_REG so the VSYNC-latched flip has actually taken effect before
- * the old Front FB is recycled as the next frame's Back RT. */
+ * the old Front FB is recycled as the next frame's Back RT.  Monitor both
+ * PCRTC_INTR_0 bit 0 and the VGA 0x3DA bit 3 rising edge in the same bounded
+ * loop so boards that gate PCRTC_INTR_0 when masked never stall waiting for
+ * the fallback timeout. */
 static void nv43_3d_wait_vblank_latch(void) {
     if (!g_regs) return;
-    /* NV4x PCRTC_INTR_0 (0x600100 + head*0x2000) bit 0 latches every VBlank
-     * even while PCRTC_INTR_EN_0 (0x600140) is masked to 0. */
     nvidia_pcrtc_write(NV_PCRTC_INTR_0, 1U);
     (void)nvidia_pcrtc_read(NV_PCRTC_INTR_0);
-    for (unsigned int i = 0; i < 200000U; ++i) {
+    volatile unsigned char* pcio = nvidia_pcio();
+    unsigned int status_port = pcio ? nvidia_vga_status_port() : 0U;
+    int prev_vb = pcio ? ((pdv_mmio_read8(pcio + status_port) & 0x08U) != 0U) : 0;
+    for (unsigned int i = 0; i < 40000U; ++i) {
         if (nvidia_pcrtc_read(NV_PCRTC_INTR_0) & 1U) {
             nvidia_pcrtc_write(NV_PCRTC_INTR_0, 1U);
             return;
         }
+        if (pcio) {
+            int cur_vb = (pdv_mmio_read8(pcio + status_port) & 0x08U) != 0U;
+            if (cur_vb && !prev_vb) return;
+            prev_vb = cur_vb;
+        }
         __asm__ __volatile__("pause");
     }
-    nvidia_wait_vblank();
 }
 
 /* Restore the scanout to the DWM Front FB at VRAM offset 0x00000000.  The DWM
@@ -584,6 +594,7 @@ static void nv43_3d_layout_clear(void) {
     g_nv43_3d.layout_ready = 0;
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
+    g_nv43_3d.vert_map = NULL;
     for (int u = 0; u < NV43_3D_TEX_UNITS; ++u) g_nv43_3d.tex_valid[u] = 0;
     g_nv43_3d.blur_ready = 0;
     g_nv43_3d.back_handle_issued = 0;
@@ -1281,8 +1292,21 @@ static int nv43_3d_clip_axis(int* s, int* sl, int* d, int* dl, int limit) {
 static int nv43_3d_upload_quad8(uint32_t slot, int dx0, int dy0, int dx1, int dy1,
                                 uint32_t col0, uint32_t col1,
                                 const nv43_3d_uv_t tc[5]) {
-    volatile uint32_t* v =
-        (volatile uint32_t*)g_kapi->mmio_map_wc(g_bar1 + slot, NV43_3D_AT_VERT_SZ);
+    if (!g_nv43_3d.vert_map && g_nv43_3d.atlas_off) {
+        g_nv43_3d.vert_map = (volatile uint32_t*)g_kapi->mmio_map_wc(
+            g_bar1 + g_nv43_3d.atlas_off + NV43_3D_AT_VERT,
+            (size_t)NV43_3D_AT_VERT_SLOTS * NV43_3D_AT_VERT_SZ);
+    }
+    uint32_t vert_base = g_nv43_3d.atlas_off + NV43_3D_AT_VERT;
+    volatile uint32_t* v;
+    if (g_nv43_3d.vert_map && slot >= vert_base &&
+        slot - vert_base + NV43_3D_AT_VERT_SZ <=
+            NV43_3D_AT_VERT_SLOTS * NV43_3D_AT_VERT_SZ) {
+        v = g_nv43_3d.vert_map + ((slot - vert_base) >> 2);
+    } else {
+        v = (volatile uint32_t*)g_kapi->mmio_map_wc(g_bar1 + slot,
+                                                    NV43_3D_AT_VERT_SZ);
+    }
     if (!v) return 0;
     uint32_t fz = nv43_f32_from_i32(0);
     uint32_t fw = nv43_f32_from_i32(1);
@@ -1703,17 +1727,36 @@ static int nv43_3d_surf_upload_rect_locked(pdv_gpu_surf_t s, int dx, int dy,
     if (g_nv43_3d.draws_pending && !nv43_3d_wait_idle()) return 0;
     uint32_t first = e->off + (uint32_t)dy * e->pitch + (uint32_t)dx * 4U;
     size_t span = (size_t)(h - 1) * e->pitch + (size_t)w * 4U;
-    volatile uint8_t* dst =
-        (volatile uint8_t*)g_kapi->mmio_map_wc(g_bar1 + first, span);
+    if (!e->map && e->size > 0U && !e->fixed) {
+        e->map = (volatile uint8_t*)g_kapi->mmio_map_wc(g_bar1 + e->off,
+                                                        (size_t)e->size);
+    }
+    volatile uint8_t* dst = e->map
+        ? (e->map + (size_t)dy * e->pitch + (size_t)dx * 4U)
+        : (volatile uint8_t*)g_kapi->mmio_map_wc(g_bar1 + first, span);
     if (!dst) return 0;
     const uint8_t* s8 = (const uint8_t*)src_pixels;
     for (int row = 0; row < h; ++row) {
         const uint8_t* srow = s8 + (size_t)row * (size_t)src_pitch;
-        volatile uint32_t* drow = (volatile uint32_t*)(dst + (size_t)row * e->pitch);
-        for (int col = 0; col < w; ++col) {
-            const uint8_t* p = srow + (size_t)col * 4U;
-            drow[col] = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        volatile uint8_t* drow8 = dst + (size_t)row * e->pitch;
+        int col = 0;
+        if (w > 0 && ((uintptr_t)drow8 & 7U) == 4U) {
+            uint32_t px;
+            __builtin_memcpy(&px, srow, 4U);
+            *(volatile uint32_t*)drow8 = px;
+            col = 1;
+        }
+        if (((uintptr_t)(drow8 + (size_t)col * 4U) & 7U) == 0U) {
+            for (; col + 1 < w; col += 2) {
+                uint64_t px2;
+                __builtin_memcpy(&px2, srow + (size_t)col * 4U, 8U);
+                *(volatile uint64_t*)(drow8 + (size_t)col * 4U) = px2;
+            }
+        }
+        for (; col < w; ++col) {
+            uint32_t px;
+            __builtin_memcpy(&px, srow + (size_t)col * 4U, 4U);
+            *(volatile uint32_t*)(drow8 + (size_t)col * 4U) = px;
         }
     }
     __asm__ __volatile__("" ::: "memory");
