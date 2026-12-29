@@ -352,6 +352,362 @@ static void nv43_init_objects(void) {
     }
 }
 
+/* NV43 (chipset 0x43) PGRAPH hardware context program (ctxprog) and context
+ * buffer builder (clean-room MIT from public NV40 ctxprog instruction format
+ * and Nouveau nv40_grctx_generate / nv40_gr_init).  Without running ctxprog
+ * after a PMC_ENABLE PGRAPH reset, the non-MMIO 3D pipe RAM (0x800001) and
+ * the three vertex-shader unit SRAM blocks (0x800041, containing default
+ * vertex W=1.0 and internal VS pipe constants) stay uninitialized on real
+ * NV43 silicon even when MMIO defaults are poked directly. */
+#define NV43_CP_CTX                 0x00100000U
+#define NV43_CP_CTX_COUNT_SHIFT     14U
+#define NV43_CP_LOAD_SR             0x00200000U
+#define NV43_CP_BRA                 0x00400000U
+#define NV43_CP_BRA_IP_MASK         0x0000FF00U
+#define NV43_CP_BRA_IP_SHIFT        8U
+#define NV43_CP_BRA_IF_CLEAR        0x00000080U
+#define NV43_CP_WAIT                0x00500000U
+#define NV43_CP_WAIT_SET            0x00000080U
+#define NV43_CP_SET                 0x00700000U
+#define NV43_CP_SET_1               0x00000080U
+#define NV43_CP_NEXT_TO_SWAP        0x00600007U
+#define NV43_CP_NEXT_TO_CURRENT     0x00600009U
+#define NV43_CP_SET_CTX_PTR         0x0060000AU
+#define NV43_CP_END                 0x0060000EU
+#define NV43_CP_LOAD_STATE3D_3      0x00800001U
+#define NV43_CP_LOAD_NV40_VS        0x00800041U
+
+#define NV43_CP_F_SWAP_DIR          0U
+#define NV43_CP_F_USER_SAVE         5U
+#define NV43_CP_F_USER_LOAD         6U
+#define NV43_CP_F_STATUS            96U
+#define NV43_CP_F_AUTO_SAVE         100U
+#define NV43_CP_F_AUTO_LOAD         101U
+#define NV43_CP_F_ALWAYS            104U
+#define NV43_CP_F_UNK57             105U
+
+#define NV43_CP_MAX_INSNS           160U
+
+enum {
+    NV43_LBL_CHECK_LOAD = 1,
+    NV43_LBL_SETUP_AUTO_LOAD,
+    NV43_LBL_SETUP_LOAD,
+    NV43_LBL_SETUP_SAVE,
+    NV43_LBL_SWAP_STATE,
+    NV43_LBL_STATE3D_3_SAVE,
+    NV43_LBL_EXIT,
+};
+
+typedef struct {
+    int mode; /* 0 = emit ctxprog microcode, 1 = populate PRAMIN context buffer */
+    uint32_t* ucode;
+    volatile uint32_t* data;
+    uint32_t len;
+    uint32_t cur_reg;
+    uint32_t vals_base;
+    uint32_t vals_pos;
+    uint32_t label[16];
+} nv43_grctx_t;
+
+static void nv43_cp_out(nv43_grctx_t* c, uint32_t insn) {
+    if (c->mode == 0 && c->len < NV43_CP_MAX_INSNS) c->ucode[c->len++] = insn;
+}
+
+static void nv43_cp_lsr(nv43_grctx_t* c, uint32_t val) {
+    nv43_cp_out(c, NV43_CP_LOAD_SR | (val & 0xFFFFFU));
+}
+
+static void nv43_cp_ctx(nv43_grctx_t* c, uint32_t reg, uint32_t count) {
+    c->cur_reg = (reg - 0x400000U) >> 2;
+    c->vals_base = c->vals_pos;
+    c->vals_pos = c->vals_base + count;
+    if (count > 0x3FU) {
+        nv43_cp_lsr(c, count);
+        count = 0U;
+    }
+    nv43_cp_out(c, NV43_CP_CTX | (count << NV43_CP_CTX_COUNT_SHIFT) | c->cur_reg);
+}
+
+static void nv43_cp_def(nv43_grctx_t* c, uint32_t reg, uint32_t val) {
+    if (c->mode != 1 || !c->data) return;
+    uint32_t idx = ((reg - 0x400000U) >> 2) - c->cur_reg + c->vals_base;
+    if (idx < NV43_GRCTX_MAP_SIZE / 4U) pdv_mmio_write32(c->data + idx, val);
+}
+
+static void nv43_cp_pos(nv43_grctx_t* c, uint32_t dword_off) {
+    c->vals_pos = dword_off;
+    c->vals_base = dword_off;
+    nv43_cp_lsr(c, dword_off);
+    nv43_cp_out(c, NV43_CP_SET_CTX_PTR);
+}
+
+static void nv43_cp_name(nv43_grctx_t* c, uint32_t lbl) {
+    if (c->mode != 0) return;
+    c->label[lbl] = c->len;
+    for (uint32_t i = 0; i < c->len; ++i) {
+        if ((c->ucode[i] & 0xFFF00000U) != 0xFF400000U) continue;
+        if ((c->ucode[i] & NV43_CP_BRA_IP_MASK) != (lbl << NV43_CP_BRA_IP_SHIFT))
+            continue;
+        c->ucode[i] = (c->ucode[i] & 0x00FF00FFU) | (c->len << NV43_CP_BRA_IP_SHIFT);
+    }
+}
+
+static void nv43_cp_bra(nv43_grctx_t* c, uint32_t flag, int set, uint32_t lbl) {
+    uint32_t ip = c->label[lbl] << NV43_CP_BRA_IP_SHIFT;
+    if (ip == 0U) ip = 0xFF000000U | (lbl << NV43_CP_BRA_IP_SHIFT);
+    nv43_cp_out(c, NV43_CP_BRA | ip | flag | (set ? 0U : NV43_CP_BRA_IF_CLEAR));
+}
+
+static void nv43_cp_wait(nv43_grctx_t* c, uint32_t flag, int set) {
+    nv43_cp_out(c, NV43_CP_WAIT | flag | (set ? NV43_CP_WAIT_SET : 0U));
+}
+
+static void nv43_cp_set(nv43_grctx_t* c, uint32_t flag, int set) {
+    nv43_cp_out(c, NV43_CP_SET | flag | (set ? NV43_CP_SET_1 : 0U));
+}
+
+static void nv43_grctx_generate(nv43_grctx_t* c) {
+    /* Dispatch save vs load; single-channel NV43 always loads full 3D + VS
+     * state unconditionally so USER_LOAD initializes every 3D pipe SRAM. */
+    nv43_cp_bra(c, NV43_CP_F_AUTO_SAVE, 1, NV43_LBL_SETUP_SAVE);
+    nv43_cp_bra(c, NV43_CP_F_USER_SAVE, 1, NV43_LBL_SETUP_SAVE);
+    nv43_cp_name(c, NV43_LBL_CHECK_LOAD);
+    nv43_cp_bra(c, NV43_CP_F_AUTO_LOAD, 1, NV43_LBL_SETUP_AUTO_LOAD);
+    nv43_cp_bra(c, NV43_CP_F_USER_LOAD, 1, NV43_LBL_SETUP_LOAD);
+    nv43_cp_bra(c, NV43_CP_F_ALWAYS, 1, NV43_LBL_EXIT);
+
+    nv43_cp_name(c, NV43_LBL_SETUP_AUTO_LOAD);
+    nv43_cp_wait(c, NV43_CP_F_STATUS, 0);
+    nv43_cp_out(c, NV43_CP_NEXT_TO_SWAP);
+    nv43_cp_name(c, NV43_LBL_SETUP_LOAD);
+    nv43_cp_wait(c, NV43_CP_F_STATUS, 0);
+    nv43_cp_set(c, NV43_CP_F_SWAP_DIR, 0);
+    nv43_cp_out(c, 0x00910880U);
+    nv43_cp_out(c, 0x00901FFEU);
+    nv43_cp_out(c, 0x01940000U);
+    nv43_cp_lsr(c, 0x20U);
+    nv43_cp_out(c, 0x0060000BU);
+    nv43_cp_wait(c, NV43_CP_F_UNK57, 0);
+    nv43_cp_out(c, 0x0060000CU);
+    nv43_cp_bra(c, NV43_CP_F_ALWAYS, 1, NV43_LBL_SWAP_STATE);
+
+    nv43_cp_name(c, NV43_LBL_SETUP_SAVE);
+    nv43_cp_set(c, NV43_CP_F_SWAP_DIR, 1);
+
+    /* General PGRAPH state (NV43 / chipset 0x43). */
+    nv43_cp_name(c, NV43_LBL_SWAP_STATE);
+    nv43_cp_pos(c, 0x20U / 4U);
+    nv43_cp_ctx(c, 0x4000A4U, 1U);  nv43_cp_def(c, 0x4000A4U, 0x00000008U);
+    nv43_cp_ctx(c, 0x400144U, 58U); nv43_cp_def(c, 0x400144U, 0x00000001U);
+    nv43_cp_ctx(c, 0x400314U, 1U);  nv43_cp_def(c, 0x400314U, 0x00000000U);
+    nv43_cp_ctx(c, 0x400400U, 10U);
+    nv43_cp_ctx(c, 0x400480U, 10U);
+    nv43_cp_ctx(c, 0x400500U, 19U);
+    nv43_cp_def(c, 0x400514U, 0x00040000U);
+    nv43_cp_def(c, 0x400524U, 0x55555555U);
+    nv43_cp_def(c, 0x400528U, 0x55555555U);
+    nv43_cp_def(c, 0x40052CU, 0x55555555U);
+    nv43_cp_def(c, 0x400530U, 0x55555555U);
+    nv43_cp_ctx(c, 0x400560U, 6U);
+    nv43_cp_def(c, 0x400568U, 0x0000FFFFU);
+    nv43_cp_def(c, 0x40056CU, 0x0000FFFFU);
+    nv43_cp_ctx(c, 0x40057CU, 5U);
+    nv43_cp_ctx(c, 0x400710U, 3U);
+    nv43_cp_def(c, 0x400710U, 0x20010001U);
+    nv43_cp_def(c, 0x400714U, 0x0F73EF00U);
+    nv43_cp_ctx(c, 0x400724U, 1U);  nv43_cp_def(c, 0x400724U, 0x02008821U);
+    nv43_cp_ctx(c, 0x400770U, 3U);
+    nv43_cp_ctx(c, 0x400840U, 20U);
+    nv43_cp_def(c, 0x400880U, 0x00000040U);
+    nv43_cp_def(c, 0x400884U, 0x00000040U);
+    nv43_cp_def(c, 0x400888U, 0x00000040U);
+    nv43_cp_ctx(c, 0x400894U, 11U);
+    nv43_cp_def(c, 0x400894U, 0x00000040U);
+    for (uint32_t i = 0; i < 8U; ++i) nv43_cp_def(c, 0x4008A0U + i * 4U, 0x80000000U);
+    nv43_cp_ctx(c, 0x4008E0U, 2U);
+    nv43_cp_ctx(c, 0x4008F8U, 2U);
+    nv43_cp_ctx(c, 0x400A00U, 73U); nv43_cp_def(c, 0x400B0CU, 0x0B0B0B0CU);
+    nv43_cp_ctx(c, 0x401000U, 4U);
+    nv43_cp_ctx(c, 0x405004U, 1U);
+    nv43_cp_ctx(c, 0x403440U, 1U);  nv43_cp_def(c, 0x403440U, 0x00001010U);
+    nv43_cp_wait(c, NV43_CP_F_STATUS, 0);
+
+    /* 3D state, block 1 (NV43 / chipset 0x43). */
+    nv43_cp_ctx(c, 0x40194CU, 18U);
+    nv43_cp_def(c, 0x401954U, 0x00000111U);
+    nv43_cp_def(c, 0x401958U, 0x00080060U);
+    nv43_cp_def(c, 0x401974U, 0x00000080U);
+    nv43_cp_def(c, 0x401978U, 0xFFFF0000U);
+    nv43_cp_def(c, 0x40197CU, 0x00000001U);
+    nv43_cp_def(c, 0x401990U, 0x46400000U);
+    nv43_cp_ctx(c, 0x4019A0U, 1U);
+    nv43_cp_ctx(c, 0x4019B4U, 3U);  nv43_cp_def(c, 0x4019BCU, 0xFFFF0000U);
+    nv43_cp_ctx(c, 0x401A08U, 8U);
+    nv43_cp_def(c, 0x401A10U, 0x0FFF0000U);
+    nv43_cp_def(c, 0x401A14U, 0x0FFF0000U);
+    nv43_cp_def(c, 0x401A1CU, 0x00011100U);
+    nv43_cp_ctx(c, 0x401A2CU, 4U);
+    nv43_cp_ctx(c, 0x401A44U, 26U);
+    for (uint32_t i = 0; i < 16U; ++i) nv43_cp_def(c, 0x401A44U + i * 4U, 0x07FF0000U);
+    nv43_cp_def(c, 0x401A8CU, 0x4B7FFFFFU);
+    nv43_cp_ctx(c, 0x401AB8U, 1U);
+    nv43_cp_ctx(c, 0x401AC0U, 1U);
+    nv43_cp_ctx(c, 0x401AD0U, 8U);
+    nv43_cp_def(c, 0x401AD0U, 0x30201000U);
+    nv43_cp_def(c, 0x401AD4U, 0x70605040U);
+    nv43_cp_def(c, 0x401AD8U, 0xB8A89888U);
+    nv43_cp_def(c, 0x401ADCU, 0xF8E8D8C8U);
+    nv43_cp_ctx(c, 0x401B10U, 1U);  nv43_cp_def(c, 0x401B10U, 0x40100000U);
+    nv43_cp_ctx(c, 0x401B18U, 5U);  nv43_cp_def(c, 0x401B28U, 0x00000000U);
+    nv43_cp_ctx(c, 0x401B30U, 25U);
+    nv43_cp_def(c, 0x401B34U, 0x0000FFFFU);
+    nv43_cp_def(c, 0x401B68U, 0x435185D6U);
+    nv43_cp_def(c, 0x401B6CU, 0x2155B699U);
+    nv43_cp_def(c, 0x401B70U, 0xFEDCBA98U);
+    nv43_cp_def(c, 0x401B74U, 0x00000098U);
+    nv43_cp_def(c, 0x401B84U, 0xFFFFFFFFU);
+    nv43_cp_def(c, 0x401B88U, 0x00FF7000U);
+    nv43_cp_def(c, 0x401B8CU, 0x0000FFFFU);
+    nv43_cp_ctx(c, 0x401B94U, 1U);
+    nv43_cp_ctx(c, 0x401B98U, 8U);  nv43_cp_def(c, 0x401B9CU, 0x00FF0000U);
+    nv43_cp_ctx(c, 0x401BC0U, 9U);  nv43_cp_def(c, 0x401BE0U, 0x00FFFF00U);
+    nv43_cp_ctx(c, 0x401C00U, 192U);
+    for (uint32_t i = 0; i < 16U; ++i) {
+        nv43_cp_def(c, 0x401C40U + i * 4U, 0x00018488U);
+        nv43_cp_def(c, 0x401C80U + i * 4U, 0x00028202U);
+        nv43_cp_def(c, 0x401D00U + i * 4U, 0x0000AAE4U);
+        nv43_cp_def(c, 0x401D40U + i * 4U, 0x01012000U);
+        nv43_cp_def(c, 0x401D80U + i * 4U, 0x00080008U);
+        nv43_cp_def(c, 0x401E00U + i * 4U, 0x00100008U);
+    }
+    for (uint32_t i = 0; i < 4U; ++i) {
+        nv43_cp_def(c, 0x401E90U + i * 4U, 0x0001BC80U);
+        nv43_cp_def(c, 0x401EA0U + i * 4U, 0x00000202U);
+        nv43_cp_def(c, 0x401EC0U + i * 4U, 0x00000008U);
+        nv43_cp_def(c, 0x401EE0U + i * 4U, 0x00080008U);
+    }
+    nv43_cp_ctx(c, 0x400F5CU, 3U);  nv43_cp_def(c, 0x400F5CU, 0x00000002U);
+    nv43_cp_ctx(c, 0x400F84U, 1U);
+    nv43_cp_wait(c, NV43_CP_F_STATUS, 0);
+
+    /* 3D state, block 2 (NV43 / chipset 0x43). */
+    nv43_cp_ctx(c, 0x402000U, 1U);
+    nv43_cp_ctx(c, 0x402404U, 2U);
+    nv43_cp_def(c, 0x402404U, 0x00000021U);
+    nv43_cp_def(c, 0x402408U, 0x030C30C3U);
+    nv43_cp_ctx(c, 0x402480U, 9U);
+    nv43_cp_def(c, 0x402488U, 0x3E020200U);
+    nv43_cp_def(c, 0x40248CU, 0x00FFFFFFU);
+    nv43_cp_def(c, 0x402490U, 0x0C103F00U);
+    nv43_cp_def(c, 0x40249CU, 0x00020000U);
+    nv43_cp_ctx(c, 0x402500U, 31U); nv43_cp_def(c, 0x402530U, 0x00008100U);
+    nv43_cp_ctx(c, 0x402594U, 16U);
+    nv43_cp_ctx(c, 0x402800U, 17U); nv43_cp_def(c, 0x402800U, 0x00000001U);
+    nv43_cp_ctx(c, 0x402844U, 1U);  nv43_cp_def(c, 0x402844U, 0x00001001U);
+    nv43_cp_ctx(c, 0x402850U, 2U);  nv43_cp_def(c, 0x402854U, 0x00000003U);
+    nv43_cp_ctx(c, 0x402C00U, 4U);  nv43_cp_def(c, 0x402C00U, 0x00888001U);
+    nv43_cp_ctx(c, 0x402C10U, 4U);
+    nv43_cp_ctx(c, 0x402C20U, 16U);
+    nv43_cp_ctx(c, 0x402CB0U, 13U);
+    nv43_cp_def(c, 0x402CD4U, 0x00000005U);
+    nv43_cp_def(c, 0x402CE0U, 0x0000FFFFU);
+    nv43_cp_ctx(c, 0x403400U, 3U);
+    nv43_cp_ctx(c, 0x403410U, 3U);
+    nv43_cp_ctx(c, 0x403420U, 3U);
+    for (uint32_t i = 0; i < 3U; ++i) nv43_cp_def(c, 0x403420U + i * 4U, 0x00005555U);
+    nv43_cp_ctx(c, 0x403600U, 1U);  nv43_cp_def(c, 0x403600U, 0x00000001U);
+    nv43_cp_ctx(c, 0x403800U, 1U);
+    nv43_cp_ctx(c, 0x403C18U, 1U);  nv43_cp_def(c, 0x403C18U, 0x00000001U);
+    nv43_cp_ctx(c, 0x405800U, 11U);
+    nv43_cp_ctx(c, 0x407000U, 1U);
+
+    /* 3D state, block 3 (NV40_3D non-MMIO internal state: 0x684 dwords). */
+    nv43_cp_out(c, 0x00300000U);
+    nv43_cp_lsr(c, 0x0684U - 4U);
+    nv43_cp_bra(c, NV43_CP_F_SWAP_DIR, 1, NV43_LBL_STATE3D_3_SAVE);
+    nv43_cp_lsr(c, 0x0684U);
+    nv43_cp_name(c, NV43_LBL_STATE3D_3_SAVE);
+    nv43_cp_out(c, NV43_CP_LOAD_STATE3D_3);
+    c->vals_pos += 0x0684U;
+
+    /* Per-vertex-shader internal state: NV43 has 3 VS units, each 0x4A40 B. */
+    nv43_cp_pos(c, c->vals_pos);
+    {
+        const uint32_t vs_nr = 3U;
+        const uint32_t vs_len = 0x4A40U / 4U;
+        const uint32_t b0_off = 0x1D40U / 4U;
+        const uint32_t b1_off = 0x3F40U / 4U;
+        uint32_t off = c->vals_pos;
+        nv43_cp_lsr(c, vs_len * vs_nr + 0x0300U / 4U);
+        nv43_cp_out(c, NV43_CP_LOAD_NV40_VS);
+        c->vals_pos += 0x0300U / 4U + vs_nr * vs_len;
+        if (c->mode == 1 && c->data) {
+            off += 0x0280U / 4U;
+            for (uint32_t i = 0; i < 16U; ++i, off += 2U)
+                pdv_mmio_write32(c->data + off, 0x3F800000U); /* default W=1.0f */
+            for (uint32_t vs = 0; vs < vs_nr; ++vs, off += vs_len) {
+                for (uint32_t i = 0; i < 363U * 6U; i += 6U)
+                    pdv_mmio_write32(c->data + off + b0_off + i, 0x00000001U);
+                for (uint32_t i = 0; i < 64U * 4U; i += 4U)
+                    pdv_mmio_write32(c->data + off + b1_off + i, 0x3F800000U);
+            }
+        }
+    }
+
+    nv43_cp_bra(c, NV43_CP_F_SWAP_DIR, 1, NV43_LBL_CHECK_LOAD);
+    nv43_cp_bra(c, NV43_CP_F_USER_SAVE, 1, NV43_LBL_EXIT);
+    nv43_cp_out(c, NV43_CP_NEXT_TO_CURRENT);
+
+    nv43_cp_name(c, NV43_LBL_EXIT);
+    nv43_cp_set(c, NV43_CP_F_USER_SAVE, 0);
+    nv43_cp_set(c, NV43_CP_F_USER_LOAD, 0);
+    nv43_cp_out(c, NV43_CP_END);
+}
+
+static int nv43_load_grctx(int verbose) {
+    if (!g_nv43.grctx) return 0;
+    uint32_t ucode[NV43_CP_MAX_INSNS];
+    nv43_grctx_t gen = {0};
+    gen.mode = 0;
+    gen.ucode = ucode;
+    nv43_grctx_generate(&gen);
+    if (gen.len == 0U || gen.len >= NV43_CP_MAX_INSNS ||
+        gen.vals_pos * 4U > NV43_GRCTX_MAP_SIZE)
+        return 0;
+
+    for (uint32_t i = 0; i < gen.vals_pos; ++i) pdv_mmio_write32(g_nv43.grctx + i, 0U);
+    nv43_grctx_t fill = {0};
+    fill.mode = 1;
+    fill.data = g_nv43.grctx;
+    nv43_grctx_generate(&fill);
+    pdv_mmio_write32(g_nv43.grctx, NV43_GRCTX_INST);
+    (void)pdv_mmio_read32(g_nv43.grctx);
+
+    nv43_write(0x400324U, 0U);
+    for (uint32_t i = 0; i < gen.len; ++i) nv43_write(0x400328U, ucode[i]);
+
+    uint32_t inst = 0x01000000U | NV43_GRCTX_INST;
+    nv43_write(0x40032CU, 0U);
+    nv43_write(0x400330U, inst);
+    nv43_write(0x400784U, inst);
+    nv43_write(0x400310U, nv43_read(0x400310U) | 0x00000040U); /* USER_LOAD */
+    nv43_write(0x400304U, nv43_read(0x400304U) | 0x00000001U); /* XFER_CTX  */
+    for (unsigned int i = 0; i < 200000U; ++i) {
+        if (!(nv43_read(0x400300U) & 1U)) {
+            if (verbose)
+                klog_info("[NV43] PGRAPH ctxprog loaded inst=0x%x size=%u insns=%u cur=%08x",
+                          NV43_GRCTX_INST, gen.vals_pos * 4U, gen.len,
+                          nv43_read(0x40032CU));
+            return 1;
+        }
+        __asm__ __volatile__("pause");
+    }
+    if (verbose)
+        klog_info("[NV43] PGRAPH ctxprog timeout stat=%08x ucode=%08x cur=%08x",
+                  nv43_read(0x400300U), nv43_read(0x400308U), nv43_read(0x40032CU));
+    return 0;
+}
+
 static void nv43_init_engines(void) {
     /* Quiesce PFIFO/PGRAPH before toggling PMC_ENABLE so a recovery reset
      * after a stalled 3D command never resets PGRAPH under active DMA. */
@@ -369,33 +725,30 @@ static void nv43_init_engines(void) {
     nv43_write(NV43_PGRAPH_FIFO, 0);
     nv43_init_objects();
 
-    /* NV43 PGRAPH pipe startup values from X.Org nv. Mirror both tile
-     * banks without modifying PFB or the display engine. */
+    /* NV43 PGRAPH global startup values (Nouveau nv40_gr_init / X.Org nv). */
     static const uint32_t graph[][2] = {
+        {0x032C, 0},
         {0x0080, 0xFFFFFFFF}, {0x0080, 0},
         {0x0140, 0}, {0x0100, 0xFFFFFFFF}, {0x0144, 0x10010100},
-        {0x0714, 0xFFFFFFFF}, {0x0084, 0x401287C0}, {0x008C, 0x60DE8051},
+        {0x0714, 0xFFFFFFFF}, {0x0084, 0x401287C0}, {0x008C, 0xE0DE8055},
         {0x0090, 0x00008000}, {0x0610, 0x00BE3C5F},
         {0x0820, 0x83280EFF}, {0x0824, 0x000000A0},
         {0x0828, 0x0072CB77}, {0x082C, 0x00000108},
         {0x0B38, 0x2FFFF800}, {0x0B3C, 0x00006000},
-        {0x032C, 0x01000000}, {0x0220, NV43_DMA_VRAM_INST},
         {0x0840, 0}, {0x0844, 0}, {0x0B20, 0}, {0x0B04, 0xFFFFFFFF},
         {0x053C, 0}, {0x0540, 0}, {0x0544, 0x7FFF}, {0x0548, 0x7FFF},
     };
     for (unsigned int i = 0; i < sizeof(graph) / sizeof(graph[0]); ++i)
         nv43_write(0x400000U + graph[i][0], graph[i][1]);
 
-    /* NV43 (chipset 0x43) PGRAPH 3D context defaults (public Nouveau
-     * ctxnv40.c values).  Because this driver runs a single channel without
-     * a hardware ctxprog, leaving these internal 3D pipeline registers at
-     * their post-reset zeroes wedges the NV43 texture/shader/ROP pipe on
-     * the first textured 3D draw. */
+    /* NV43 (chipset 0x43) PGRAPH 3D context defaults (also mirrored into
+     * MMIO as a fallback when ctxprog is not mapped in unit tests). */
     static const uint32_t graph_3d[][2] = {
         {0x00A4, 0x00000008}, {0x0314, 0x00000000},
         {0x0514, 0x00040000}, {0x0524, 0x55555555}, {0x0528, 0x55555555},
         {0x052C, 0x55555555}, {0x0530, 0x55555555},
         {0x0568, 0x0000FFFF}, {0x056C, 0x0000FFFF},
+        {0x0710, 0x20010001}, {0x0714, 0x0F73EF00},
         {0x0724, 0x02008821},
         {0x0880, 0x00000040}, {0x0884, 0x00000040},
         {0x0888, 0x00000040}, {0x0894, 0x00000040},
@@ -445,14 +798,29 @@ static void nv43_init_engines(void) {
         nv43_write(0x401EC0U + i * 4U, 0x00000008U);
         nv43_write(0x401EE0U + i * 4U, 0x00080008U);
     }
-    nv43_write(0x400710U, (nv43_read(0x400710U) & 0x0007FF00U) | 0x00020100U);
-    nv43_write(0x400BC4U, nv43_read(0x400BC4U) | 0x8000U);
     uint32_t units = nv43_read(0x1540U) & 0xFFU;
     if (units) {
         unsigned int first = 0;
         while (!(units & (1U << first))) ++first;
         nv43_write(0x405000U, first);
     }
+    /* Execute the NV43 hardware ctxprog USER_LOAD to initialize non-MMIO 3D
+     * pipeline RAMs and all three vertex shader units. */
+    g_nv43.grctx_loaded = nv43_load_grctx(!g_nv43.engine_ready);
+    if (!g_nv43.grctx_loaded) {
+        nv43_write(0x40032CU, 0x01000000U);
+    }
+    /* Restore channel-active control, 2D defaults, tiles and VRAM limits
+     * after ctxprog load (ctxprog loads 0x80000000 into 0x4008A0/A4 and 0
+     * into 0x400220 / 0x400544-548). */
+    nv43_write(0x400144U, 0x10010100U);
+    nv43_write(0x400220U, NV43_DMA_VRAM_INST);
+    nv43_write(0x40053CU, 0U);
+    nv43_write(0x400540U, 0U);
+    nv43_write(0x400544U, 0x7FFFU);
+    nv43_write(0x400548U, 0x7FFFU);
+    nv43_write(0x400840U, 0U);
+    nv43_write(0x400844U, 0U);
     for (unsigned int i = 0; i < NV43_PFB_TILE_COUNT * 16U; i += 4U) {
         uint32_t tile = nv43_read(NV43_PFB_TILE + i);
         nv43_write(0x400900U + i, tile);
@@ -482,6 +850,7 @@ static void nv43_init_engines(void) {
     };
     for (unsigned int i = 0; i < sizeof(fifo) / sizeof(fifo[0]); ++i)
         nv43_write(fifo[i][0], fifo[i][1]);
+    nv43_write(0x32E0U, g_nv43.grctx_loaded ? NV43_GRCTX_INST : 0U);
     for (unsigned int i = 0; i < NV43_CMD_PAD; ++i) pdv_mmio_write32(g_nv43.ring + i, 0);
     g_nv43.put = NV43_CMD_PAD; /* GET starts at 0 and reads the initialized NOPs. */
     g_nv43.pending = 0;
@@ -529,6 +898,8 @@ static void nv43_recover_2d_engine(void) {
 static int nv43_start_2d(void) {
     if (!g_nv43.pramin && g_pci->bar[0].size >= NV43_PRAMIN + NV43_PRAMIN_MAP_SIZE)
         g_nv43.pramin = g_kapi->mmio_map_uc(g_bar0 + NV43_PRAMIN, NV43_PRAMIN_MAP_SIZE);
+    if (!g_nv43.grctx && g_pci->bar[0].size >= NV43_GRCTX_BAR0_OFF + NV43_GRCTX_MAP_SIZE)
+        g_nv43.grctx = g_kapi->mmio_map_uc(g_bar0 + NV43_GRCTX_BAR0_OFF, NV43_GRCTX_MAP_SIZE);
     if (!g_nv43.user && g_pci->bar[0].size >= NV43_USER + 0x1000U)
         g_nv43.user = g_kapi->mmio_map_uc(g_bar0 + NV43_USER, 0x1000U);
     if (!g_nv43.pramin || !g_nv43.user) return 0;

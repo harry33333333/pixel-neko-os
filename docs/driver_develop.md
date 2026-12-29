@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a4`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a5`）
 
-在当前 `main` 主干（**`v26A454a4`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a5`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454a4`）
+## 一、 核心架构与规范（`v26A454a5`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -681,6 +681,19 @@ v26A454a4 修复 NV43（6600LE）实机 v26A454a3 零报错但 Stage 1 回读 `0
    `CONST_READ_LIMITS`（`0x01D300D4`）、`MIPMAP_ROUNDING`（`0x00100000`）、`DEPTH_CONTROL`
    （`0x00000010`）及 `DMA_UNK190/1AC/1B0`（null）对齐 Mesa NV40 初始化，并在每次绘制前发送
    `0x1710`/`0x1714`/`0x1718`×3 顶点缓存失效；`scripts/test_nv43.c` 同步校验原始小端微码、256B 对齐与全部寄存器。
+v26A454a5 修复 NV43（6600LE）实机 v26A454a4 零报错但 Stage 1 回读未渲染杂色（`ece733ff` vs `ff2a6cd0`）的根因：
+1. `nvg7x.c` / `nv43_2d.inc` 映射 PRAMIN 独立 GRCTX 缓冲（BAR0 `0x00720000`、实例 `0x2000`），
+   在 `nv43_init_engines()` 中为 NV43（`0x43`）生成并上传硬件 `ctxprog`，通过同步 `USER_LOAD`
+   （`0x400310 |= 0x40`、`0x400304 |= 1` 并轮询 `0x400300 & 1`）一次性初始化所有非 MMIO
+   3D 管线 RAM（`0x800001`）与 3 组顶点着色器内部 SRAM（`0x800041`，含 `W=1.0f` 与内部常量）；
+   同时修正 `DEBUG_3`（`0x40008C = 0xE0DE8055`）、停止在 NV43 上篡改 `0x400BC4`、补齐
+   `0x400710`/`0x400714` 并编程 `PFIFO_GRCTX_INSTANCE`（`0x0032E0 = 0x2000`）；
+2. `nv43_3d.inc` 将 `NV43_3D_INST` 修正为标准 NV40 3D 对象布局 `{0x00004097, 0, 0, 0, 0}`，
+   移除未在 NV40_3D 使用的方法 `0x1FEC` 与 `0x1D84`，在 `nv43_3d_bind_fp()` 中补齐
+   `TEX_CACHE_CTL`（`2`、`1`）着色器缓存刷新，并在 BAR1 VRAM 上传后执行回读排空与 `mfence`；
+3. `nv43_shaders.h` 为全部 4 段 FP30 微码追加末尾 NOP+END 指令（`{0x00000001, 0, 0, 0}`）；
+   `nv43_3d_selftest()` 在 Stage 1 绘制前用哨兵 `0x5A5AA5A5` 填充 RT 并输出 `ctxprog` 诊断状态；
+   `scripts/test_nv43.c` 模拟 `ctxprog`/`USER_LOAD` 并对上述全部修正做回归断言。
 
 ---
 

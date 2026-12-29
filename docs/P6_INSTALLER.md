@@ -1,6 +1,6 @@
 # P6 Desktop and Offline Installer
 
-Build version: `26A454a4`
+Build version: `26A454a5`
 
 ## Boot modes
 

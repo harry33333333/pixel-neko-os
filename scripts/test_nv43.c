@@ -33,7 +33,10 @@ static uint8_t crtc[2][256];
 static uint8_t crtc_index[2];
 static uint32_t user[0x1000U / 4U];
 static uint32_t pramin[NV43_PRAMIN_MAP_SIZE / 4U];
+static uint32_t grctx[NV43_GRCTX_MAP_SIZE / 4U];
 static uint32_t work[NV43_WORK_BYTES / 4U];
+static uint32_t ctxprog_buf[NV43_CP_MAX_INSNS];
+static unsigned int ctxprog_len;
 static uint32_t pixels[32 * 8];             /* legacy 2D LFB mock (1 KiB) */
 static uint8_t vram[3U * 1024U * 1024U];    /* model VRAM for DWM offsets < 3 MiB */
 static pdv_fb_surface_t surface;
@@ -59,7 +62,7 @@ static struct {
     uint32_t engine, render_enable, depth_control, fp_reg_control;
     uint32_t attrib_color, attrib_tex_coord, attrib_tex_coord_ex;
     uint32_t const_read_limits, mipmap_rounding, vp_scale_w;
-    unsigned int vtx_inv_1710, r1718_flushes;
+    unsigned int vtx_inv_1710, r1718_flushes, tex_cache_flushes;
     uint32_t color0_off, color0_pitch, color1_pitch, color2_pitch, color3_pitch;
     uint32_t rt_fmt, rt_w, rt_h;
     uint32_t scissor_x, scissor_y, scissor_w, scissor_h;
@@ -134,6 +137,7 @@ static void emu_method(uint32_t method, uint32_t v) {
     else if (method == 0x0A3CU) emu.vp_scale_w = v;
     else if (method == NV43_3D_M_VTX_CACHE_INV_1710) emu.vtx_inv_1710++;
     else if (method == NV43_3D_M_R1718) emu.r1718_flushes++;
+    else if (method == NV43_3D_M_TEX_CACHE_CTL) emu.tex_cache_flushes++;
     else if (method == NV43_3D_M_TRANSFORM_TIMEOUT) {
         /* Real NV43 PGRAPH rejects REGISTER_COUNT==0 (bits 31:16) with
          * DATA_ERROR / INVALID_VALUE; valid allocations are 32 or 48 regs. */
@@ -301,7 +305,6 @@ static int emu_valid_3d_method(uint32_t method) {
     case NV43_3D_M_CONST_READ_LIMITS:
     case NV43_3D_M_DEPTH_CONTROL:
     case NV43_3D_M_MULTISAMPLE_CTL:
-    case NV43_3D_M_ZCULL_ENABLE:
     case NV43_3D_M_COORD_CONVENTIONS:
     case NV43_3D_M_PRIM_RESTART_EN:
     case NV43_3D_M_LINE_STIPPLE_EN:
@@ -320,7 +323,6 @@ static int emu_valid_3d_method(uint32_t method) {
     case NV43_3D_M_ATTRIB_UCLIP0:
     case NV43_3D_M_ATTRIB_UCLIP1:
     case NV43_3D_M_TEX_CACHE_CTL:
-    case NV43_3D_M_FP_PACKER:
     case NV43_3D_M_VP_ATTRIB_EN:
     case NV43_3D_M_VP_RESULT_EN:
         return 1;
@@ -629,7 +631,16 @@ static void test_write32(volatile void* address, uint32_t value) {
         *(volatile uint32_t*)address &= ~value; /* write to clear */
         return;
     }
+    if (address == regs + 0x400324U / 4U && value == 0U) {
+        ctxprog_len = 0U;
+    } else if (address == regs + 0x400328U / 4U) {
+        if (ctxprog_len < NV43_CP_MAX_INSNS) ctxprog_buf[ctxprog_len++] = value;
+    }
     *(volatile uint32_t*)address = value;
+    if (address == regs + 0x400304U / 4U && (value & 1U)) {
+        /* Emulate NV40 hardware ctxprog USER_LOAD finishing: NEXT -> CUR. */
+        regs[0x40032CU / 4U] = regs[0x400330U / 4U];
+    }
     if (address == user + NV43_USER_PUT / 4U) {
         if (nputs < sizeof(put_history) / sizeof(put_history[0])) put_history[nputs] = value;
         nputs++;
@@ -667,6 +678,7 @@ static uint8_t test_read8(const volatile void* address) {
 static volatile void* test_map(uint64_t phys, size_t bytes) {
     map_count++;
     if (phys == g_bar0 + NV43_PRAMIN && bytes == sizeof(pramin)) return pramin;
+    if (phys == g_bar0 + NV43_GRCTX_BAR0_OFF && bytes == sizeof(grctx)) return grctx;
     if (phys == g_bar0 + NV43_USER && bytes == sizeof(user)) return user;
     uint64_t usable = (uint64_t)g_nv43.vram_bytes - NV43_RAMIN_RESERVE;
     if (usable > pci.bar[1].size) usable = pci.bar[1].size;
@@ -747,6 +759,9 @@ static void setup(void) {
     memset(crtc_index, 0, sizeof(crtc_index));
     memset(user, 0, sizeof(user));
     memset(pramin, 0, sizeof(pramin));
+    memset(grctx, 0, sizeof(grctx));
+    memset(ctxprog_buf, 0, sizeof(ctxprog_buf));
+    ctxprog_len = 0;
     memset(work, 0, sizeof(work));
     memset(pixels, 0, sizeof(pixels));
     memset(vram, 0, sizeof(vram));
@@ -1009,8 +1024,8 @@ static void test_3d_shader_microcode(void) {
     /* Sizes: whole 128-bit instructions, large enough for the documented
      * programs and well inside the 1 MiB atlas pool.  Every FP30 program
      * offset must be 256-byte aligned for NV40 FP_ACTIVE_PROGRAM. */
-    assert(NV43_FP_SOLID_DWORDS == 4 && NV43_FP_TEX_DWORDS == 8 &&
-           NV43_FP_BLUR_DWORDS == 64 && NV43_FP_GLASS_DWORDS == 36);
+    assert(NV43_FP_SOLID_DWORDS == 8 && NV43_FP_TEX_DWORDS == 12 &&
+           NV43_FP_BLUR_DWORDS == 64 && NV43_FP_GLASS_DWORDS == 40);
     assert((NV43_FP_SOLID_DWORDS % 4U) == 0 && (NV43_FP_TEX_DWORDS % 4U) == 0 &&
            (NV43_FP_BLUR_DWORDS % 4U) == 0 && (NV43_FP_GLASS_DWORDS % 4U) == 0);
     assert((NV43_3D_AT_FP_SOLID & 0xFFU) == 0U &&
@@ -1029,7 +1044,8 @@ static void test_3d_shader_microcode(void) {
     const uint32_t lens[4] = {NV43_FP_SOLID_DWORDS, NV43_FP_TEX_DWORDS,
                               NV43_FP_BLUR_DWORDS, NV43_FP_GLASS_DWORDS};
     /* Dword offsets of every instruction word0 inside each program (inline
-     * constant blocks occupy the gaps in fp_blur_separable). */
+     * constant blocks occupy the gaps in fp_blur_separable); every program
+     * also ends with a 4-dword NOP+END trailer matching Mesa nvfx_fragprog.c. */
     static const uint32_t insn_at[4][10] = {
         {0},
         {0, 4},
@@ -1045,6 +1061,11 @@ static void test_3d_shader_microcode(void) {
             uint32_t w = progs[p][i];
             assert(NV40_FP_WORD(NV40_FP_WORD(w)) == w);
         }
+        /* Verify the trailing NOP + END terminator. */
+        assert(progs[p][lens[p] - 4U] == NV40_FP_WORD(NV40_FP_END_BIT));
+        assert(progs[p][lens[p] - 3U] == 0U &&
+               progs[p][lens[p] - 2U] == 0U &&
+               progs[p][lens[p] - 1U] == 0U);
         for (uint32_t i = 0; i < insn_n[p]; ++i) {
             uint32_t w0 = fp_logic(progs[p], insn_at[p][i]);
             uint32_t w1 = fp_logic(progs[p], insn_at[p][i] + 1U);
@@ -1176,6 +1197,7 @@ static void test_3d_layout_and_heap(void) {
     setup();
     assert(nv43_prepare_vram(&surface));
     g_nv43.pramin = pramin;
+    g_nv43.grctx = grctx;
     g_nv43.user = (volatile uint8_t*)user;
     g_nv43.engine_ready = 1;
     g_nv43.mode_bpp = 32;
@@ -1304,6 +1326,7 @@ static void setup_3d(int with_gpu) {
     g_cur_pitch = 512;
     assert(nv43_prepare_vram(&surface));
     g_nv43.pramin = pramin;
+    g_nv43.grctx = grctx;
     g_nv43.user = (volatile uint8_t*)user;
     g_nv43.engine_ready = 1;
     g_nv43.mode_bpp = 32;
@@ -1366,10 +1389,10 @@ static void test_3d_object_and_selftest(void) {
     uint32_t rdbase = (NV43_DMA_RING_INST - 0x1000U) * 4U;
     assert(pramin[rdbase + 2U] == pramin[rdbase + 3U]);
     uint32_t base = (NV43_3D_INST - 0x1000U) * 4U;
-    assert(pramin[base + 0U] == 0x02084097U);
+    assert(pramin[base + 0U] == 0x00004097U);
     assert(pramin[base + 1U] == 0U);
-    assert(pramin[base + 2U] == NV43_3D_DMA_INST);
-    assert(pramin[base + 3U] == NV43_3D_DMA_INST);
+    assert(pramin[base + 2U] == 0U);
+    assert(pramin[base + 3U] == 0U);
     assert(pramin[base + 4U] == 0U && pramin[base + 5U] == 0U);
     /* The 2D objects must be untouched by the 3D registration. */
     uint32_t h2d = NV43_HANDLE_SURF;
@@ -1422,6 +1445,7 @@ static void test_3d_object_and_selftest(void) {
     assert(emu.mipmap_rounding == NV43_3D_MIPMAP_ROUNDING_DOWN);
     assert(emu.vp_scale_w == 0x3F800000U);
     assert(emu.vtx_inv_1710 >= emu.draws && emu.r1718_flushes >= emu.draws * 3U);
+    assert(emu.tex_cache_flushes >= 2U);
     /* NV40 TEX_FORMAT/TEX_SWIZZLE must not carry NV30-only high bits. */
     assert((emu.tex_fmt[0] & 0xFFF00000U) == 0U);
     assert((emu.tex_swz[0] & 0xFFFF0000U) == 0U);
@@ -1813,7 +1837,26 @@ static void test_3d_timeout_fault_isolation(void) {
     assert(strstr(g_status, "3D DWM fault") != NULL);
     /* 2D is still alive: the engine never faulted and cursor keeps working. */
     assert(!g_nv43.faulted && nvidia_g7x_is_2d_active());
-    /* Recovery re-initialized the NV43 3D PGRAPH context defaults cleanly. */
+    /* Recovery re-initialized the NV43 PGRAPH ctxprog + 3D defaults cleanly. */
+    assert(g_nv43.grctx_loaded == 1);
+    assert(ctxprog_len > 80U && ctxprog_len < NV43_CP_MAX_INSNS);
+    assert(ctxprog_buf[ctxprog_len - 1U] == NV43_CP_END);
+    {
+        /* Every branch target must be resolved, and both non-MMIO 3D load
+         * opcodes (0x800001 state3d_3 and 0x800041 NV40 VS state) present. */
+        int saw_state3d_3 = 0, saw_vs_load = 0;
+        for (unsigned int i = 0; i < ctxprog_len; ++i) {
+            assert((ctxprog_buf[i] & 0xFF000000U) != 0xFF000000U);
+            if (ctxprog_buf[i] == NV43_CP_LOAD_STATE3D_3) saw_state3d_3 = 1;
+            if (ctxprog_buf[i] == NV43_CP_LOAD_NV40_VS) saw_vs_load = 1;
+        }
+        assert(saw_state3d_3 && saw_vs_load);
+    }
+    assert(grctx[0] == NV43_GRCTX_INST);
+    assert(regs[0x40008CU / 4U] == 0xE0DE8055U);
+    assert(regs[0x40032CU / 4U] == (0x01000000U | NV43_GRCTX_INST));
+    assert(regs[0x400784U / 4U] == (0x01000000U | NV43_GRCTX_INST));
+    assert(regs[0x0032E0U / 4U] == NV43_GRCTX_INST);
     assert(regs[0x402404U / 4U] == 0x00000021U);
     assert(regs[0x402800U / 4U] == 0x00000001U);
     assert(regs[0x402C00U / 4U] == 0x00888001U);

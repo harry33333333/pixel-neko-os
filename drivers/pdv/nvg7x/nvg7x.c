@@ -103,6 +103,9 @@ static uint32_t g_nv43_pll_stage2;
 
 #define NV43_PRAMIN              0x00710000U
 #define NV43_PRAMIN_MAP_SIZE     0x00003000U
+#define NV43_GRCTX_INST          0x2000U
+#define NV43_GRCTX_BAR0_OFF      0x00720000U
+#define NV43_GRCTX_MAP_SIZE      0x00018000U
 #define NV43_USER                0x00800000U
 #define NV43_USER_PUT            0x40U
 #define NV43_USER_GET            0x44U
@@ -148,7 +151,9 @@ typedef struct {
     volatile uint32_t* cursor;
     volatile uint32_t* ring;
     volatile uint32_t* pramin;
+    volatile uint32_t* grctx;
     volatile uint8_t* user;
+    int grctx_loaded;
     uint32_t put;
     int pending;
     uint32_t surface_off;

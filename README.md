@@ -2,14 +2,14 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a4 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454a5 - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a4**：精准修复 **实机 GeForce 6600 LE（NV43）3D 自检 Stage 1 回读全零（`00000000` vs `ff2a6cd0`，PFIFO/PGRAPH 零报错）及 3D 管线静默渲染失效根因**——v26A454a3 实机日志证实启动不再卡死且命令流完整执行至 `BEGIN_END(STOP)` 无任何 PFIFO/PGRAPH 中断，但 `nv43_shaders.h` 在小端 x86-64 上无条件执行了仅大端主机（PowerPC/Cell）才需要的 16 位半字交换 `NV40_FP_SWAP`，导致全部 4 段 FP30 片段着色器微码与内联高斯权重的高低 16 位颠倒（操作码、END 位、写掩码与 `COND_TR` 全部失效）；同时 `NV40_3D ENGINE`（`0x1E94`）在窗口空间直通顶点模式下应为 `0x00000103`（含 `VIEWPORT_SCALE_W = 1.0f`，对齐 Mesa `nv30_transfer.c`/`nv30_draw.c`），`FP_ACTIVE_PROGRAM`（`0x08E4`）要求 256 字节对齐（此前 `fp_tex`/`fp_blur`/`fp_crystal_glass` 偏移 `0x40`/`0x80`/`0x180` 会被硬件截断），且 `FP_REG_CONTROL`/`ATTRIB_TEX_COORD_EX`/`CONST_READ_LIMITS`/`MIPMAP_ROUNDING`/`DEPTH_CONTROL` 与顶点缓存失效（`0x1710`/`0x1718`）需对齐 NV40 实机规范。本版取消小端主机上的 FP30 半字交换、按 256 字节对齐图集与全部 4 段片段程序并补齐上述管线与缓存状态，同步更新 `scripts/test_nv43.c` 回归断言。
+**最新版本 v26A454a5**：根治 **实机 GeForce 6600 LE（NV43）3D 自检 Stage 1 命令流零报错却回读未渲染杂色（`ece733ff` vs `ff2a6cd0`）的底层 PGRAPH 初始化缺陷**——v26A454a4 实机日志（`testlogs/20261225-1.log`）证实 3D 命令流正常排空（`GET==PUT==0x890`，`PFIFO/PGRAPH intr=0`），但 `nv43_init_engines()` 在 `PMC_ENABLE` 复位后从未执行 NV43（`0x43`）硬件 `ctxprog`（`USER_LOAD`），导致所有无法经 MMIO 访问的内部 3D 管线 RAM（`0x800001`）与 3 组顶点着色器 SRAM（`0x800041`）保持未初始化状态，同时存在 `DEBUG_3` 错误（`0x60DE8051` vs `0xE0DE8055`）、篡改 `0x400BC4`、`PFIFO_GRCTX_INSTANCE`（`0x0032E0`）为零、`NV43_3D_INST` 误填 2D 类字与 DMA 字（`0x02084097`/`0x1214` vs `{0x00004097,0,0,0,0}`）、发送 NV40_3D 未定义方法 `0x1FEC`/`0x1D84`、绑定 FP 缺少 `TEX_CACHE_CTL` 刷新、FP30 缺少末尾 `END` 指令及 BAR1 写回缺少排空。本版新增 PRAMIN GRCTX（`0x00720000`/实例 `0x2000`）与 NV43 硬件 `ctxprog` 同步 `USER_LOAD`，一次性修正上述全部问题并在自检 RT 预置哨兵 `0x5A5AA5A5` 与 `ctxprog` 诊断，同步扩展 `scripts/test_nv43.c` 完整仿真与回归断言。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a4 更新速览
+### 🆕 v26A452a → v26A454a5 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -139,6 +139,15 @@
   （`0x0000006F`）、`CONST_READ_LIMITS`（`0x01D300D4`）、`MIPMAP_ROUNDING`（`0x00100000`）、
   `DEPTH_CONTROL`（`0x00000010`）、`DMA_UNK190/1AC/1B0`（null）及绘制前顶点缓存失效
   （`0x1710`/`0x1714`/`0x1718`×3）完全对齐 Mesa NV40 实机管线，同步更新 `scripts/test_nv43.c` 断言。
+- **v26A454a5**：**NV43（6600LE）3D 硬件 PGRAPH `ctxprog`、`NV40_3D` 对象布局与 FP 缓存刷新修复**——
+  v26A454a4 实机日志（`testlogs/20261225-1.log`）证实 3D 命令流无报错排空，但 Stage 1 回读未渲染杂色
+  `ece733ff`（期望 `ff2a6cd0`）。根因为 `nv43_init_engines()` 在 `PMC_ENABLE` 复位后未执行 NV43（`0x43`）
+  硬件 `ctxprog` 同步 `USER_LOAD`，导致非 MMIO 3D 管线 RAM（`0x800001`）与 3 组顶点着色器 SRAM
+  （`0x800041`）未初始化，叠加 `DEBUG_3`（`0x60DE8051` vs `0xE0DE8055`）、误写 `0x400BC4`、`0x0032E0=0`、
+  `NV43_3D_INST` 误填 2D 类/DMA 字（改为 `{0x00004097,0,0,0,0}`）、发送未定义方法 `0x1FEC`/`0x1D84`、
+  `nv43_3d_bind_fp()` 缺少 `TEX_CACHE_CTL` 刷新、FP30 缺少末尾 `END` 指令及 BAR1 上传缺少回读排空。
+  本版映射 PRAMIN GRCTX（`0x00720000`/实例 `0x2000`）并执行完整 NV43 `ctxprog` `USER_LOAD`，修复上述
+  全部缺陷并在自检 RT 预置哨兵 `0x5A5AA5A5` 与诊断日志，`scripts/test_nv43.c` 补齐 `ctxprog` 仿真断言。
 
 ---
 
@@ -237,18 +246,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a4.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a5.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a4.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454a5.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a4.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a5.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -257,8 +266,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a4.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a4：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a4）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a5：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454a5）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

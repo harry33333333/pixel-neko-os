@@ -39,7 +39,9 @@
 /* ------------------------------------------------------------------------- */
 #define NV43_HANDLE_3D        0x80000020U
 #define NV43_3D_INST          0x1210U
-#define NV43_3D_CLASS_WORD    0x02084097U
+/* NV40 graphics object descriptor (Nouveau nv40_gr_object_bind): word 0 holds
+ * the 16-bit class ID (0x4097) only, with words 1..4 cleared on LE hosts. */
+#define NV43_3D_CLASS_WORD    0x00004097U
 #define NV43_SUB_3D           7U
 /* Methods 0x0180..0x01FC take RAMHT object handles (looked up by PFIFO puller)
  * and PGRAPH validates the DMA object class (0x003D = NV_DMA_IN_MEMORY RW). */
@@ -172,7 +174,6 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_CONST_READ_LIMITS   0x1D64U
 #define NV43_3D_M_DEPTH_CONTROL       0x1D78U
 #define NV43_3D_M_MULTISAMPLE_CTL     0x1D7CU
-#define NV43_3D_M_ZCULL_ENABLE        0x1D84U
 #define NV43_3D_M_COORD_CONVENTIONS   0x1D88U
 #define NV43_3D_M_PRIM_RESTART_EN     0x1DACU
 #define NV43_3D_M_LINE_STIPPLE_EN     0x1DB4U
@@ -189,7 +190,6 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_M_ATTRIB_UCLIP0       0x1FD0U
 #define NV43_3D_M_ATTRIB_UCLIP1       0x1FD4U
 #define NV43_3D_M_TEX_CACHE_CTL       0x1FD8U
-#define NV43_3D_M_FP_PACKER           0x1FECU
 #define NV43_3D_M_VP_ATTRIB_EN        0x1FF0U
 #define NV43_3D_M_VP_RESULT_EN        0x1FF4U
 
@@ -291,10 +291,10 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 /* Offsets inside the Shader & UI Atlas pool.  NV40 FP_ACTIVE_PROGRAM masks
  * the program base address to 256-byte alignment (bits [31:8], with DMA0/DMA1
  * in bits [1:0]), so atlas_off and every FP30 program offset are 256B aligned. */
-#define NV43_3D_AT_FP_SOLID   0x0000U  /* fp_solid            4 dwords (0x000..0x00F) */
-#define NV43_3D_AT_FP_TEX     0x0100U  /* fp_tex_tint         8 dwords (0x100..0x11F) */
+#define NV43_3D_AT_FP_SOLID   0x0000U  /* fp_solid            8 dwords (0x000..0x01F) */
+#define NV43_3D_AT_FP_TEX     0x0100U  /* fp_tex_tint        12 dwords (0x100..0x12F) */
 #define NV43_3D_AT_FP_BLUR    0x0200U  /* fp_blur_separable  64 dwords (0x200..0x2FF) */
-#define NV43_3D_AT_FP_GLASS   0x0300U  /* fp_crystal_glass   36 dwords (0x300..0x38F) */
+#define NV43_3D_AT_FP_GLASS   0x0300U  /* fp_crystal_glass   40 dwords (0x300..0x39F) */
 #define NV43_3D_AT_GLASS_TEX  0x1000U  /* 64x64 crystal mask/highlight atlas (16 KiB) */
 #define NV43_3D_AT_GLASS_TEX_BYTES (64U * 64U * 4U)
 #define NV43_3D_AT_VERT       0x5000U  /* per-quad vertex slots */
@@ -319,6 +319,7 @@ _Static_assert((NV43_3D_NULL_INST + 1U - 0x1000U) * 16U <= NV43_PRAMIN_MAP_SIZE,
 #define NV43_3D_SELF_DEST_X   8
 #define NV43_3D_SELF_DEST_Y   8
 #define NV43_3D_SELF_SOLID    0xFF2A6CD0U
+#define NV43_3D_SELF_SENTINEL 0x5A5AA5A5U  /* pre-draw RT sentinel for readback diagnostics */
 #define NV43_3D_SELF_BG       0xFF203040U  /* blur / glass stage background */
 #define NV43_3D_SELF_TINT     0xFF0000FFU  /* opaque tint used by the glass checks */
 
@@ -640,6 +641,7 @@ static int nv43_3d_vram_write(uint32_t off, const uint32_t* src, uint32_t words)
     for (uint32_t i = 0; i < words; ++i) dst[i] = src[i];
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
+    (void)dst[0]; /* Drain posted PCIe BAR1 writes to VRAM. */
     return 1;
 }
 
@@ -805,6 +807,7 @@ static int nv43_3d_upload_glass_atlas(uint32_t off) {
                 nv43_glass_atlas_pixel(x, y);
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
+    (void)dst[0];
     return 1;
 }
 
@@ -861,8 +864,8 @@ static int nv43_3d_init_object(void) {
     pdv_mmio_write32(g_nv43.pramin + hash * 2U + 1U, 0x00100000U | NV43_3D_INST);
     nv43_instance_word(NV43_3D_INST, 0, NV43_3D_CLASS_WORD);
     nv43_instance_word(NV43_3D_INST, 1, 0U);
-    nv43_instance_word(NV43_3D_INST, 2, NV43_3D_DMA_INST);
-    nv43_instance_word(NV43_3D_INST, 3, NV43_3D_DMA_INST);
+    nv43_instance_word(NV43_3D_INST, 2, 0U);
+    nv43_instance_word(NV43_3D_INST, 3, 0U);
     nv43_instance_word(NV43_3D_INST, 4, 0U);
     nv43_instance_word(NV43_3D_INST, 5, 0U);
     /* Register the NV01_NULL_CLASS object at RAMHT handle 0.  Methods
@@ -931,7 +934,9 @@ static int nv43_3d_bind_fp(uint32_t which) {
             NV43_3D_P(NV43_3D_M_FP_ACTIVE_PROGRAM, 1U),
             prog | NV43_3D_FP_DMA0,
             NV43_3D_P(NV43_3D_M_FP_CONTROL, 1U), g_nv43_fp_tbl[which - 1U].ctrl,
-            NV43_3D_P(NV43_3D_M_UNK_0B40, 1U), 0U))
+            NV43_3D_P(NV43_3D_M_UNK_0B40, 1U), 0U,
+            NV43_3D_P(NV43_3D_M_TEX_CACHE_CTL, 1U), 2U,
+            NV43_3D_P(NV43_3D_M_TEX_CACHE_CTL, 1U), 1U))
         return 0;
     g_nv43_3d.cur_fp = which;
     return 1;
@@ -1079,7 +1084,6 @@ static int nv43_3d_emit_static(void) {
         {NV43_3D_M_DEPTH_WRITE_ENABLE,   0U},
         {NV43_3D_M_DEPTH_TEST_ENABLE,    0U},
         {NV43_3D_M_DEPTH_BOUNDS_EN,      0U},
-        {NV43_3D_M_ZCULL_ENABLE,         0U},
         {NV43_3D_M_STENCIL_ENABLE0,      0U},
         {NV43_3D_M_STENCIL_MASK0,        0xFFU},
         {NV43_3D_M_STENCIL_ENABLE1,      0U},
@@ -1127,7 +1131,6 @@ static int nv43_3d_emit_static(void) {
          * Leaving bits [31:16] as 0 (0x0000FFFF) triggers PGRAPH DATA_ERROR /
          * INVALID_VALUE on real NV43 silicon. */
         {NV43_3D_M_TRANSFORM_TIMEOUT,    0x0020FFFFU},
-        {NV43_3D_M_FP_PACKER,            0U},
         {NV43_3D_M_VTX_CACHE_INV_1710,   0U},
         {NV43_3D_M_VTX_CACHE_INVALIDATE, 0U},
     };
@@ -1286,6 +1289,7 @@ static int nv43_3d_upload_quad8(uint32_t slot, int dx0, int dy0, int dx1, int dy
     }
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
+    (void)v[0];
     return 1;
 }
 
@@ -1827,6 +1831,7 @@ static int nv43_3d_rt_readback(const nv43_3d_surf_t* rte,
                                const volatile uint32_t** out) {
     if (!nv43_3d_wait_idle() || g_nv43_3d.faulted) return 0;
     g_kapi->fb_flush();
+    __asm__ __volatile__("mfence" ::: "memory");
     const volatile uint32_t* px = (const volatile uint32_t*)
         g_kapi->mmio_map_wc(g_bar1 + rte->off,
                             (size_t)rte->pitch * NV43_3D_SELF_SIZE);
@@ -1880,6 +1885,15 @@ static int nv43_3d_selftest(void) {
     }
     nv43_3d_surf_t* rte = &g_nv43_3d.surf[rt - 1U];
     uint32_t stride = rte->pitch >> 2;
+    /* Pre-seed the off-screen self-test RT with a known sentinel so any
+     * readback failure unambiguously distinguishes untouched VRAM from
+     * corrupted rasterizer / shader output. */
+    for (int y = 0; y < NV43_3D_SELF_SIZE && ok; ++y) {
+        uint32_t row[NV43_3D_SELF_SIZE];
+        for (int x = 0; x < NV43_3D_SELF_SIZE; ++x) row[x] = NV43_3D_SELF_SENTINEL;
+        ok = nv43_3d_surf_upload_rect_locked(rt, 0, y, row, NV43_3D_SELF_SIZE * 4,
+                                             NV43_3D_SELF_SIZE, 1);
+    }
     if (ok) ok = nv43_3d_emit_static() && nv43_3d_wait_idle();
     if (ok) ok = nv43_3d_emit_rt(rte->off, NV43_3D_SELF_SIZE, NV43_3D_SELF_SIZE,
                                  rte->pitch, PDV_DWM_FMT_ARGB8888) &&
@@ -1909,6 +1923,7 @@ static int nv43_3d_selftest(void) {
         return 0;
     }
     g_kapi->fb_flush();
+    __asm__ __volatile__("mfence" ::: "memory");
 
     const volatile uint32_t* px = (const volatile uint32_t*)
         g_kapi->mmio_map_wc(g_bar1 + rte->off,
@@ -1924,8 +1939,16 @@ static int nv43_3d_selftest(void) {
         for (int x = 0; x < NV43_3D_SELF_SIZE; ++x) {
             uint32_t got = px[(uint32_t)y * stride + (uint32_t)x];
             uint32_t want = nv43_3d_self_expected(x, y);
-            if (got != want)
+            if (got != want) {
+                uint32_t p00 = px[0];
+                uint32_t pmid = px[15U * stride + 15U];
+                uint32_t ctx_cur = g_regs ? nv43_read(0x40032CU) : 0U;
+                uint32_t ctx_ucode = g_regs ? nv43_read(0x400308U) : 0U;
+                klog_info("[NV43] 3D DWM self-test diag: sentinel=%08x rt(0,0)=%08x rt(15,15)=%08x grctx=%d cur=%08x ucode=%08x",
+                          NV43_3D_SELF_SENTINEL, p00, pmid, g_nv43.grctx_loaded,
+                          ctx_cur, ctx_ucode);
                 return nv43_3d_selftest_fail(1, x, y, got, want);
+            }
         }
     }
 

@@ -100,6 +100,11 @@
 /* Inline 4-dword constant block (scalar broadcast: r = g = b = a). */
 #define NV40_FP_CONST4(bits) \
     NV40_FP_WORD(bits), NV40_FP_WORD(bits), NV40_FP_WORD(bits), NV40_FP_WORD(bits)
+/* Trailing NOP + END instruction (matching Mesa nvfx_fragprog.c) so the
+ * hardware prefetcher always encounters a valid END terminator after the final
+ * instruction or inline constant block. */
+#define NV40_FP_TRAILER_END \
+    NV40_FP_WORD(NV40_FP_END_BIT), 0U, 0U, 0U
 
 /* 5 bilinear taps equivalent to the 9-tap separable gaussian kernel:
  *   w0 + 2*w1 + 2*w2 == 0.2270270270 + 2*0.3162162162 + 2*0.0702702703 == 1.0
@@ -122,18 +127,19 @@
 /* ------------------------------------------------------------------------- */
 /* 1) fp_solid: MOVR_END r0, f[COL0]                                          */
 /* ------------------------------------------------------------------------- */
-static const uint32_t nv43_fp_solid[4] = {
+static const uint32_t nv43_fp_solid[8] = {
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_MOV) | NV40_FP_OUTMASK_ALL |
                    NV40_FP_OUT_REG_HALF | NV40_FP_INPUT(NV40_FP_INPUT_COL0) |
                    NV40_FP_END_BIT,
                NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
+    NV40_FP_TRAILER_END,
 };
 
 /* ------------------------------------------------------------------------- */
 /* 2) fp_tex_tint: TEX r0, f[TEX0], tex0 ; MULR_END r0, r0, f[COL0]           */
 /* ------------------------------------------------------------------------- */
-static const uint32_t nv43_fp_tex_tint[8] = {
+static const uint32_t nv43_fp_tex_tint[12] = {
     /* TEX r0, f[TEX0] from texture unit 0 (RECT / LN / PITCH). */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(0)) | NV40_FP_TEX_UNIT(0U),
@@ -145,6 +151,7 @@ static const uint32_t nv43_fp_tex_tint[8] = {
                    NV40_FP_END_BIT,
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID, NV40_FP_SRC_INPUT | NV40_FP_SWZ_ID,
                NV40_FP_NONE_SRC),
+    NV40_FP_TRAILER_END,
 };
 
 /* ------------------------------------------------------------------------- */
@@ -215,6 +222,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
                NV40_FP_SRC_CONST | NV40_FP_SWZ_ID,
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID),
     NV40_FP_CONST4(NV43_BLUR_W2_F32),
+    NV40_FP_TRAILER_END,
 };
 
 /* ------------------------------------------------------------------------- */
@@ -224,7 +232,7 @@ static const uint32_t nv43_fp_blur_separable[64] = {
 /*    tex0 = blurred background, tex1 = 64x64 atlas (r = highlight, a = mask) */
 /*    f[COL0] = tint (rgb + tint_a), f[COL1] = hl_a                           */
 /* ------------------------------------------------------------------------- */
-static const uint32_t nv43_fp_crystal_glass[36] = {
+static const uint32_t nv43_fp_crystal_glass[40] = {
     /* TEX r0, f[TEX0], tex0 : blurred background */
     NV40_FP_I4(NV40_FP_OP(NV40_FP_OP_TEX) | NV40_FP_OUTMASK_ALL |
                    NV40_FP_INPUT(NV40_FP_INPUT_TC(0)) | NV40_FP_TEX_UNIT(0U),
@@ -274,6 +282,7 @@ static const uint32_t nv43_fp_crystal_glass[36] = {
                    NV40_FP_OUT_REG_HALF | NV40_FP_SATURATE | NV40_FP_END_BIT,
                NV40_FP_SRC_TEMP(0) | NV40_FP_SWZ_ID, NV40_FP_NONE_SRC,
                NV40_FP_NONE_SRC),
+    NV40_FP_TRAILER_END,
 };
 
 /* Word counts in dwords (all multiples of 4). */

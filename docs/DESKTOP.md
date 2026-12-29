@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a4)
+# Pixel Neko OS Desktop (v26A454a5)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -240,6 +240,34 @@ four FP30 program offsets (`0x000`/`0x100`/`0x200`/`0x300`) to 256 bytes for
 `0x1710`/`0x1714`/`0x1718` (x3) vertex cache invalidation before each quad.
 `scripts/test_nv43.c` asserts raw little-endian FP30 words, 256B alignment and
 all updated pipeline state values.
+
+**NV43 3D hardware PGRAPH ctxprog, NV40_3D object class & FP cache flush fix (v26A454a5)** —
+the v26A454a4 real GeForce 6600 LE hardware log (`testlogs/20261225-1.log`)
+confirmed the 3D command stream drained cleanly (`GET == PUT == 0x890`,
+`PFIFO intr=0`, `PGRAPH intr=0`, `mthd=1808`, `data=0`), yet Stage 1 still
+read back unrendered garbage `ece733ff` at `(0,0)` instead of `ff2a6cd0`.
+Cross-checking against MIT NV40/NV43 hardware documentation (`nouveau`
+`gr_nv40.c`/`gr_ctxnv40.c`, Mesa `nv30`/`nvfx`, `xf86-video-nouveau`)
+identified five root causes: (1) `nv43_init_engines()` never ran the NV43
+(`0x43`) hardware `ctxprog` via `USER_LOAD` (`0x400304`) after `PMC_ENABLE`
+reset, leaving the non-MMIO internal 3D pipe RAM (`0x800001`) and all 3
+vertex-shader unit internal SRAM blocks (`0x800041`) completely uninitialized,
+while writing wrong `DEBUG_3` (`0x60DE8051` instead of `0xE0DE8055`),
+stomping `0x400BC4`, omitting `0x400710`/`0x400714`, and leaving
+`PFIFO_GRCTX_INSTANCE` (`0x0032E0`) zero; (2) `NV43_3D_INST` used 2D-style
+class/context words `{0x02084097, 0, 0x1214, 0x1214, 0}` instead of the NV40
+3D object layout `{0x00004097, 0, 0, 0, 0}`; (3) `nv43_3d_emit_static()`
+emitted unreferenced methods `0x1FEC` (`FP_PACKER`) and `0x1D84`
+(`ZCULL_ENABLE`); (4) `nv43_3d_bind_fp()` lacked `TEX_CACHE_CTL` (`2`, `1`)
+flushes after FP microcode upload, all four FP30 shaders lacked Mesa's
+trailing NOP+END instruction (`{0x00000001, 0, 0, 0}`), and BAR1 uploads
+lacked a readback drain; (5) the self-test RT was not pre-seeded, masking
+whether the GPU wrote at all. v26A454a5 maps a PRAMIN GRCTX buffer
+(`0x00720000`, instance `0x2000`), generates and executes the full NV43
+`ctxprog` (`USER_LOAD`) during `nv43_init_engines()`, fixes all four
+PGRAPH/object/FP/cache issues, pre-seeds the `32x32` self-test RT with
+`0x5A5AA5A5` plus `ctxprog` diagnostics on failure, and expands
+`scripts/test_nv43.c` to emulate `ctxprog`/`USER_LOAD` and assert every fix.
 
 ## Live mode
 
