@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a6)
+# Pixel Neko OS Desktop (v26A454a7)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -298,6 +298,17 @@ before swapping `front_off`/`back_off`, suppressing GPU software cursor when
 a hardware cursor is active, gating all CPU LFB copies while Tier 2 is
 active, restoring scanout to `0` on `back_rt` teardown) and adds VBlank
 latch + `NV_CRTC_CONFIG_REG` + teardown assertions to `scripts/test_nv43.c`.
+
+**NV43 3D hardware cursor freeze regression fix (v26A454a7)** —
+in v26A454a6, an unintended edit in `kernel/ui_compat.c` added
+`|| wm_gpu_compositor_is_active()` to `ui_update_hardware_cursor()` in
+addition to `copy_direct_surface_to_lfb()`. As a result, switching to Tier 2
+Neko Crystal on real GeForce 6600 LE hardware stopped calling
+`gfx_accel_set_cursor()` while `ui_desktop_uses_hw_cursor()` remained true
+(suppressing the GPU software cursor), freezing the pointer in place while
+keyboard shortcuts (`Ctrl+Shift+Esc`) continued to work. v26A454a7 restores
+`ui_update_hardware_cursor()` to check only `g_hw_cursor_active` so the NV43
+RAMDAC hardware cursor tracks pointer motion smoothly under Tier 2.
 
 ## Live mode
 

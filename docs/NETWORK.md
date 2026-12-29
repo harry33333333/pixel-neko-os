@@ -1,4 +1,4 @@
-# 网络（v26A454a6）
+# 网络（v26A454a7）
 
 Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含 T1/T2 续租）、UDP DNS（多服务器，A/CNAME）以及
 完整的 BSD 风格套接字 API（主动 TCP 客户端，另含 UDP 套接字）。网络状态可在桌面状态栏、系统信息、
@@ -94,6 +94,9 @@ Pixel Neko OS 提供 IPv4 网络栈：以太网、ARP、ICMP Echo、DHCPv4（含
   （禁止 Tier 2 激活时 CPU `backbuffer` 覆写 LFB/VRAM `0x0`、`NV_CRTC_CONFIG_REG` VSYNC
   锁存、先写 `NV_CRTC_START_REG` 再等 `PCRTC_INTR_0` VBlank 锁存后交换前后缓冲、抑制硬件
   光标下的双重软件光标残影、切回 Basic 恢复基址 `0x0` 及 BAR1 回读排空，详见
+  [DESKTOP.md](DESKTOP.md)）。
+  v26A454a7 未修改网络代码；该版本修复 v26A454a6 中 `ui_update_hardware_cursor()` 误加
+  `wm_gpu_compositor_is_active()` 早退导致 6600LE 开启 3D 加速后鼠标无法移动的回归（详见
   [DESKTOP.md](DESKTOP.md)）。
 
 系统信息应用的“驱动”页只列出真实加载的 `.pdv` 模块，不再有 `(built-in)` 伪条目。Wi-Fi 的扫描 / 关联 /

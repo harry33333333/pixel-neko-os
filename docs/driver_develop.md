@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a6`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a7`）
 
-在当前 `main` 主干（**`v26A454a6`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a7`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454a6`）
+## 一、 核心架构与规范（`v26A454a7`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -707,6 +707,9 @@ v26A454a6 修复 NV43（6600LE）实机 v26A454a5 3D 加速通过后的画面拖
 3. `wm/compositor_gpu.c` 在硬件光标激活时抑制 GPU 软件光标与鼠标移动冗余全屏重绘，消除双光标拖影，
    同时避免背景三倍全屏重绘并支持拖出屏幕边缘窗口更新标题栏；`scripts/test_nv43.c` 补齐 `PCRTC_INTR_0`
    VBlank 锁存顺序、`NV_CRTC_CONFIG_REG` 与 `back_rt` 销毁扫描恢复回归断言。
+v26A454a7 修复 v26A454a6 的 `kernel/ui_compat.c` 回归：恢复 `ui_update_hardware_cursor()` 仅判断
+`g_hw_cursor_active`（移除误加的 `wm_gpu_compositor_is_active()` 早退），解决 NV43（6600LE）
+点击启用 3D 加速后硬件光标停止更新且软件光标被抑制导致鼠标无法移动的问题。
 
 ---
 

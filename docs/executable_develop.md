@@ -1,8 +1,8 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A454a6`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A454a7`）
 
-本指南对应当前 **`v26A454a6`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+本指南对应当前 **`v26A454a7`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
 
-> ⚠️ **先读：应用二进制兼容性（v26A454a6）**
+> ⚠️ **先读：应用二进制兼容性（v26A454a7）**
 >
 > **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
 > / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
@@ -15,7 +15,7 @@
 > 2. 重新编译你的源码（容器由 `sdk/tools/mkpxe.py` 重新打包）——不要复用旧的 `.pxe`；
 > 3. 若你的代码直接调用 `NEKO_SYSCALL_*` 或使用硬编码的结构体偏移/尺寸，改为使用
 >    `<pxe/*.h>` 的 libpxe 包装函数，并对所有 ABI 结构体先 `memset(&x, 0, sizeof x)`；
-> 4. 参考下文 §3.6 的“v26A415b → v26A454a6 新增能力速查”把旧应用真正更新到新能力。
+> 4. 参考下文 §3.6 的“v26A415b → v26A454a7 新增能力速查”把旧应用真正更新到新能力。
 >
 > `PXE_ABI_VERSION_1_0 (0x0100)` 是 `*.pxe` 容器格式版本，**不等于**应用/内核的完整兼容
 > 承诺。结构体只允许在尾部追加字段（旧字段偏移保持不变），因此必须用 `sizeof()` 并
@@ -204,7 +204,7 @@ row15 = ................
 - **用户态 .pth 库（classic / posix R3 均可链接）**：`.pth` 是 UTF-8 INI 文件（≤16 KiB，单行 ≤320 字节，最多 64 个扫描条目）。`pxe_theme_parse_file / pxe_theme_parse_buf / pxe_theme_serialize / pxe_theme_desc_validate / pxe_theme_desc_default / pxe_theme_builtin_desc / pxe_theme_builtin_name / pxe_theme_scan / pxe_theme_save_file / pxe_theme_delete_file / pxe_theme_dir / pxe_theme_path_for_name / pxe_theme_path_expand / pxe_theme_name_validate` 等；错误详情用 `pxe_theme_error_t`，扫描条目为 `pxe_theme_entry_t`（`kind` 为 `PXE_THEME_ITEM_BUILTIN / USER / BROKEN`）。
 - **文件对话框**：`int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts, char* out_path, size_t out_cap)`（`opts.mode` = `PXE_FDLG_OPEN (0)` / `PXE_FDLG_SAVE (1)`，可选 `title / initial_path / default_name / filter_label / filter_exts`（`;` 分隔、不带点，如 `"bmp;png;jpg"`）与 `zh`）。返回 1 = 已选择（`out_path` 写入完整路径）、0 = 取消、<0 = 错误。该调用会打开独立的模态 Windows 风格文件管理窗口，期间应用窗口事件循环阻塞直到对话框关闭。
 
-### 3.6 v26A415b → v26A454a6 变更速查（升级旧应用必读）
+### 3.6 v26A415b → v26A454a7 变更速查（升级旧应用必读）
 
 | 版本 | 新增 / 变化 | 头文件 |
 | :--- | :--- | :--- |
@@ -231,6 +231,7 @@ row15 = ................
 | v26A454a4 | API/ABI 无变化。NV43（6600LE）3D：修复 v26A454a3 实机零报错但 Stage 1 回读全零（`00000000`）根因——取消小端 x86-64 上错误的 FP30 16 位半字交换（`NV40_FP_WORD`，仅大端主机交换，对齐 Mesa `nv30_fragprog.c`/`nv30_transfer.c`）；将 `ENGINE`（`0x1E94`）设为窗口空间直通 VP 模式 `0x00000103` 并设 `VIEWPORT_SCALE_W = 1.0f`；`atlas_off` 与 4 段 FP30 偏移按 256B 对齐（`0x000`/`0x100`/`0x200`/`0x300`）；将 `FP_REG_CONTROL`（`0x00000004`）、`ATTRIB_TEX_COORD_EX`（`0x0000006F`）、`CONST_READ_LIMITS`（`0x01D300D4`）、`MIPMAP_ROUNDING`（`0x00100000`）、`DEPTH_CONTROL`（`0x00000010`）、`DMA_UNK190/1AC/1B0`（null）及绘制前顶点缓存失效（`0x1710`/`0x1714`/`0x1718`×3）对齐 Mesa NV40 实机管线；`scripts/test_nv43.c` 同步校验。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nv43_3d.inc`、`nv43_shaders.h`、`scripts/test_nv43.c` |
 | v26A454a5 | API/ABI 无变化。NV43（6600LE）3D：修复 v26A454a4 实机零报错但 Stage 1 回读未渲染杂色（`ece733ff`）根因——在 `nv43_init_engines()` 中为 NV43（`0x43`）生成并执行硬件 PGRAPH `ctxprog` 同步 `USER_LOAD`（初始化非 MMIO 3D 管线 RAM `0x800001` 与 3 组顶点着色器 SRAM `0x800041`，映射 PRAMIN GRCTX `0x00720000`/实例 `0x2000`），修正 `DEBUG_3`（`0xE0DE8055`）、`0x400710`/`0x400714` 与 `0x0032E0`；`NV43_3D_INST` 修正为 `{0x00004097,0,0,0,0}`；移除未定义方法 `0x1FEC`/`0x1D84`；`nv43_3d_bind_fp()` 补齐 `TEX_CACHE_CTL` 刷新；全部 4 段 FP30 追加末尾 `END` 指令；BAR1 写入补齐回读排空与 `mfence`；自检 RT 预置哨兵 `0x5A5AA5A5` 并输出 `ctxprog` 诊断；`scripts/test_nv43.c` 模拟 `ctxprog`/`USER_LOAD` 全覆盖断言。未新增 `WIFI_STATUS` 字段 | `drivers/pdv/nvg7x/nvg7x.c`、`nv43_2d.inc`、`nv43_3d.inc`、`nv43_shaders.h`、`scripts/test_nv43.c` |
 | v26A454a6 | API/ABI 无变化。NV43（6600LE）3D 拖影与撕裂修复：禁止 Tier 2 GPU 合成激活时 `kernel/ui_compat.c` 将陈旧 CPU `backbuffer` 覆写至 LFB（VRAM `0x0` = NV43 Front FB）；修正 `nvidia_wait_vblank()` 等待 VBlank 起始而非结束；`NV_CRTC_CONFIG_REG` 置位 `MMIO_START` 并清除 `HSYNC_START`，`frame_present()` 先写 `NV_CRTC_START_REG` 再等 `PCRTC_INTR_0` 硬件 VBlank 锁存后交换前后缓冲；硬件光标激活时抑制 GPU 双重软件光标残影与鼠标移动冗余整屏重绘；销毁 `back_rt` 切回 Basic 时恢复扫描基址 `0x0`；`surf_upload_rect` 补齐 BAR1 回读排空、模糊边距 `+2` 并去除背景三倍重绘；`scripts/test_nv43.c` 补齐 VBlank 锁存与扫描恢复断言。未新增 `WIFI_STATUS` 字段 | `kernel/ui_compat.c`、`wm/compositor_gpu.c`、`drivers/pdv/nvg7x/nvg7x.c`、`nv43_3d.inc`、`scripts/test_nv43.c` |
+| v26A454a7 | API/ABI 无变化。修复 v26A454a6 中 `kernel/ui_compat.c` 的 `ui_update_hardware_cursor()` 误加 `wm_gpu_compositor_is_active()` 早退导致 6600LE 点击开启 3D 加速后硬件光标冻结、鼠标无法移动的回归。未新增 `WIFI_STATUS` 字段 | `kernel/ui_compat.c` |
 
 > 注：v26A410a 起，`NEKO_SYSCALL_*` 编号只允许在尾部追加（102 `FONT_GET_SHM`、103 `THEME_CTL` 等）。**不要直接写 syscall 编号**，请统一调用 libpxe 的 `pxe_*` 包装。
 > 自 v26A410a（Neko Browse v3 / POSIX runtime）之后，旧的 `*.pxe` 二进制不再保证能在当前内核启动；**请用当前 `sdk/` 重新编译**（详见本文开头的兼容性说明）。

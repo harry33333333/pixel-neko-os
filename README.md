@@ -2,14 +2,14 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a6 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454a7 - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a6**：修复 **实机 GeForce 6600 LE（NV43）启用 3D 加速（Neko Crystal）后画面拖影与撕裂的 5 处核心缺陷**——v26A454a5 实机日志（`testlogs/20261229-1.log`）证实 6600 LE 3D 自检已全部通过（`solid/tex/blur/crystal_glass`）并成功启用 Tier 2 合成，但画面存在明显拖影和撕裂。根因为：（1）`kernel/ui_compat.c` 在 Tier 2 激活时仍按 `need_mr` 将陈旧 CPU `backbuffer` 拷入 `lfb`，而 NV43 的 Front FB 位于 VRAM `0x00000000`（即 `lfb`），导致每次悬停/点击/拖动都在扫描中途覆写前缓冲；（2）`nvidia_wait_vblank()` 等到 VBlank 结束才返回，`nv43_3d_frame_present()` 先等 VBlank 再写 `NV_CRTC_START_REG` 并立即交换前后缓冲，且开机未配置 `NV_CRTC_CONFIG_REG`（清除 `HSYNC_START`、置位 `MMIO_START`），导致下一帧直接画入正在扫描输出的缓冲；（3）NV43 已启用硬件光标，但 `wm/compositor_gpu.c` 仍在 3D 帧中叠加软件光标造成双重光标滞后残影并因鼠标移动高频重绘；（4）销毁 `back_rt` 切回 Basic 时未恢复扫描基址 `0x0`；（5）`surf_upload_rect` 缺少 BAR1 回读排空、模糊边距偏紧且背景存在三倍重绘。本版一次根治上述全部问题，同步扩展 `scripts/test_nv43.c` 回归断言。
+**最新版本 v26A454a7**：修复 **v26A454a6 在 GeForce 6600 LE（NV43）实机点击启用 3D 加速（Neko Crystal）后鼠标光标冻结无法移动的回归**——v26A454a6 修改 `kernel/ui_compat.c` 时在 `ui_update_hardware_cursor()` 误加了 `|| wm_gpu_compositor_is_active()` 早退，导致进入 Tier 2 后停止调用 `gfx_accel_set_cursor()` 更新 NV43 RAMDAC 硬件光标，同时 `wm/compositor_gpu.c` 见硬件光标标志仍为激活而抑制了软件光标，表现为鼠标卡住不动而键盘快捷键仍正常响应。本版恢复 `ui_update_hardware_cursor()` 正常调用硬件光标，完整保留 v26A454a6 的 3D 去拖影与去撕裂修复。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a6 更新速览
+### 🆕 v26A452a → v26A454a7 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -156,6 +156,9 @@
   `NV_CRTC_START_REG` 再等 `NV_PCRTC_INTR_0` 硬件 VBlank 锁存后才交换前后缓冲；硬件光标激活时抑制
   GPU 软件光标重影与鼠标移动冗余全屏重绘；销毁 `back_rt` 切回 Basic 时恢复扫描基址 `0x0`；补齐
   `surf_upload_rect` BAR1 回读排空、模糊边距 `+2` 并消除背景三倍重绘。`scripts/test_nv43.c` 补齐回归断言。
+- **v26A454a7**：**NV43（6600LE）开启 3D 加速后硬件光标冻结回归修复**——修复 v26A454a6 在
+  `kernel/ui_compat.c` 的 `ui_update_hardware_cursor()` 中误加 `wm_gpu_compositor_is_active()`
+  早退导致进入 Tier 2 后硬件光标停止更新且软件光标被抑制的问题，恢复 6600LE 3D 模式下硬件光标平滑移动。
 
 ---
 
@@ -254,18 +257,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a6.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a7.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a6.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454a7.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a6.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a7.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -274,8 +277,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a6.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a6：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a6）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a7：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454a7）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)

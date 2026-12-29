@@ -506,7 +506,7 @@ static void ui_select_cursor_mode(void) {
 }
 
 static bool ui_update_hardware_cursor(void) {
-    if (!g_hw_cursor_active || wm_gpu_compositor_is_active()) return false;
+    if (!g_hw_cursor_active) return false;
     if (gfx_accel_set_cursor(g_mouse_x, g_mouse_y, 1)) return true;
     (void)gfx_accel_set_cursor(0, 0, 0);
     g_hw_cursor_active = false;
