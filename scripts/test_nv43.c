@@ -18,14 +18,17 @@
 #include <pdv/ddk.h>
 
 static void test_write32(volatile void* address, uint32_t value);
+static uint32_t test_read32(const volatile void* address);
 static void test_write8(volatile void* address, uint8_t value);
 static uint8_t test_read8(const volatile void* address);
 #define pdv_mmio_write32 test_write32
+#define pdv_mmio_read32 test_read32
 #define pdv_mmio_write8 test_write8
 #define pdv_mmio_read8 test_read8
 #include "../drivers/pdv/nvg7x/nvg7x.c"
 #undef pdv_mmio_read8
 #undef pdv_mmio_write8
+#undef pdv_mmio_read32
 #undef pdv_mmio_write32
 
 static uint32_t regs[0x700000U / 4U];
@@ -43,6 +46,9 @@ static pdv_fb_surface_t surface;
 static pdv_pci_device_t pci;
 static uint32_t put_history[8];
 static unsigned int nputs, map_count, flush_count, set_surface_count;
+static unsigned int vblank_clears, vblank_polls;
+static int vblank_armed;
+static uint32_t last_start_at_vblank_clear;
 static char log_buf[16384];
 static size_t log_len;
 
@@ -625,10 +631,40 @@ static void emu_process(uint32_t from, uint32_t to) {
     }
 }
 
+static uint32_t test_read32(const volatile void* address) {
+    if (address == regs + (NV_PCRTC_BASE + NV_PCRTC_INTR_0) / 4U ||
+        address == regs + (NV_PCRTC_BASE + NV_HEAD_STRIDE + NV_PCRTC_INTR_0) / 4U) {
+        if (vblank_armed) {
+            vblank_polls++;
+            if (vblank_polls >= 2U) {
+                /* Simulate next hardware VBlank latching bit 0. */
+                *(volatile uint32_t*)(uintptr_t)address |= 1U;
+                vblank_armed = 0;
+            }
+        }
+    }
+    return *(const volatile uint32_t*)address;
+}
+
 static void test_write32(volatile void* address, uint32_t value) {
     if (address == regs + NV43_PFIFO_INTR / 4U ||
         address == regs + NV43_PGRAPH_INTR / 4U) {
         *(volatile uint32_t*)address &= ~value; /* write to clear */
+        return;
+    }
+    if (address == regs + (NV_PCRTC_BASE + NV_PCRTC_INTR_0) / 4U ||
+        address == regs + (NV_PCRTC_BASE + NV_HEAD_STRIDE + NV_PCRTC_INTR_0) / 4U) {
+        *(volatile uint32_t*)address &= ~value;
+        if (value & 1U) {
+            if (!vblank_armed) {
+                vblank_clears++;
+                vblank_polls = 0U;
+                vblank_armed = 1;
+                last_start_at_vblank_clear =
+                    regs[(NV_PCRTC_BASE + (unsigned int)g_head * NV_HEAD_STRIDE +
+                          NV_CRTC_START_REG) / 4U];
+            }
+        }
         return;
     }
     if (address == regs + 0x400324U / 4U && value == 0U) {
@@ -798,6 +834,9 @@ static void setup(void) {
     g_cur_h = (int)surface.height;
     g_cur_pitch = (int)surface.pitch;
     nputs = map_count = flush_count = set_surface_count = 0;
+    vblank_clears = vblank_polls = 0;
+    vblank_armed = 0;
+    last_start_at_vblank_clear = 0xFFFFFFFFU;
     regs[NV43_PFIFO_CACHE_STATUS / 4U] = NV43_PFIFO_CACHE_EMPTY;
 }
 
@@ -1546,11 +1585,22 @@ static void test_3d_compose_and_present(void) {
     /* Nothing was drawn outside the combined quad area. */
     assert((fb[63 * 128 + 127] & 0x00FFFFFFU) == 0x00102030U);
 
-    /* Second frame renders into the other buffer and flips back to offset 0. */
+    /* Second frame renders into the other buffer and flips back to offset 0
+     * using wait_vblank=1: verify NV_CRTC_CONFIG has MMIO_START set and
+     * HSYNC_START cleared, and NV_CRTC_START_REG is written *before* clearing
+     * PCRTC_INTR_0 to await the hardware VBlank latch edge. */
+    regs[(NV_PCRTC_BASE + NV_CRTC_CONFIG_REG) / 4U] = NV_CRTC_CONFIG_HSYNC_START;
+    vblank_clears = 0U;
+    vblank_armed = 0;
     assert(ops->frame_begin() == 1);
     assert(g_nv43_3d.rt_off == 0U);
     ops->draw_quad_solid(0, 0, 8, 8, 0xFF00FF00U);
-    assert(ops->frame_present(0) == 1);
+    assert(ops->frame_present(1) == 1);
+    assert((regs[(NV_PCRTC_BASE + NV_CRTC_CONFIG_REG) / 4U] &
+            (NV_CRTC_CONFIG_MMIO_START | NV_CRTC_CONFIG_HSYNC_START)) ==
+           NV_CRTC_CONFIG_MMIO_START);
+    assert(vblank_clears >= 1U);
+    assert(last_start_at_vblank_clear == 0U);
     assert(regs[(NV_PCRTC_BASE + NV_CRTC_START_REG) / 4U] == 0U);
     assert(((const uint32_t*)vram)[0] == 0xFF00FF00U);
     assert(g_nv43_3d.front_off == 0U && g_nv43_3d.back_off == back);
@@ -1569,6 +1619,14 @@ static void test_3d_compose_and_present(void) {
     assert(fb2[0] == (0xFF000000U | (128U << 16) | (96U << 8) | 0x40U));
     assert(fb2[1 * 128 + 7] == (0xFF000000U | (240U << 16) | (144U << 8) | 0x40U));
     assert(fb2[2 * 128 + 0] == stale); /* nothing drawn below the clipped height */
+
+    /* Destroying the fixed Back RT handle while scanout is on the secondary
+     * buffer (Tier 2 -> Tier 1 suspend) must restore CRTC start to offset 0. */
+    pdv_gpu_surf_t back_rt = ops->surf_create(128, 64, PDV_DWM_FMT_XRGB8888);
+    assert(back_rt != 0U && g_nv43_3d.front_off == clip_buf);
+    ops->surf_destroy(back_rt);
+    assert(regs[(NV_PCRTC_BASE + NV_CRTC_START_REG) / 4U] == 0U);
+    assert(g_nv43_3d.front_off == 0U && g_nv43_3d.back_off == clip_buf);
 
     /* Draws are ignored when no frame is open; fault-free. */
     ops->draw_quad_solid(0, 0, 4, 4, 0xFF000000U);

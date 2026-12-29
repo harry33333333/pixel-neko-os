@@ -526,13 +526,43 @@ static int nv43_3d_wait_idle(void) {
     return 0;
 }
 
+/* Ensure NV43 CRTC uses MMIO PCRTC_START (bit 0) and latches start-address
+ * flips on VSYNC rather than HSYNC (clear bit 1 = NV10 START_ADDRESS_HSYNC). */
+static void nv43_3d_config_vsync_start(void) {
+    if (!g_nv43.eligible || !g_regs) return;
+    uint32_t cfg = nvidia_pcrtc_read(NV_CRTC_CONFIG_REG);
+    uint32_t want = (cfg & ~NV_CRTC_CONFIG_HSYNC_START) | NV_CRTC_CONFIG_MMIO_START;
+    if (cfg != want) nvidia_pcrtc_write(NV_CRTC_CONFIG_REG, want);
+}
+
+/* Wait for one hardware VBlank edge on the active CRTC head after writing
+ * NV_CRTC_START_REG so the VSYNC-latched flip has actually taken effect before
+ * the old Front FB is recycled as the next frame's Back RT. */
+static void nv43_3d_wait_vblank_latch(void) {
+    if (!g_regs) return;
+    /* NV4x PCRTC_INTR_0 (0x600100 + head*0x2000) bit 0 latches every VBlank
+     * even while PCRTC_INTR_EN_0 (0x600140) is masked to 0. */
+    nvidia_pcrtc_write(NV_PCRTC_INTR_0, 1U);
+    (void)nvidia_pcrtc_read(NV_PCRTC_INTR_0);
+    for (unsigned int i = 0; i < 200000U; ++i) {
+        if (nvidia_pcrtc_read(NV_PCRTC_INTR_0) & 1U) {
+            nvidia_pcrtc_write(NV_PCRTC_INTR_0, 1U);
+            return;
+        }
+        __asm__ __volatile__("pause");
+    }
+    nvidia_wait_vblank();
+}
+
 /* Restore the scanout to the DWM Front FB at VRAM offset 0x00000000.  The DWM
  * pipeline is only ever enabled when the kernel 2D LFB already lives at
  * offset 0 (see nv43_3d_configure), so this is simultaneously the crisp
  * "Front FB" fallback and the 2D desktop buffer the CPU/2D compositor uses. */
 static void nv43_3d_restore_scanout(void) {
     if (!g_nv43.eligible || !g_regs) return;
+    nv43_3d_config_vsync_start();
     nvidia_pcrtc_write(NV_CRTC_START_REG, NV43_3D_FRONT_OFF);
+    (void)nvidia_pcrtc_read(NV_CRTC_START_REG);
 }
 
 static void nv43_3d_status_text(void) {
@@ -1413,8 +1443,9 @@ static int nv43_3d_glass_impl(int x, int y, int w, int h, int corner_radius,
                              NV43_BLUR_REF_RADIUS);
 
     /* Half-resolution window covering the clipped panel, expanded by the
-     * outermost tap radius so the blur never samples stale ping-pong data. */
-    int margin = (int)(((int64_t)off2 + 65535) >> 16) + 1;
+     * outermost tap radius + bilinear edge pad so neither Pass 2/3 nor Pass 4
+     * ever samples stale ping-pong texels from an earlier frame. */
+    int margin = (int)(((int64_t)off2 + 65535) >> 16) + 2;
     int hx = (px0 >> 1) - margin, hy = (py0 >> 1) - margin;
     int hx1 = ((px1 + 1) >> 1) + margin, hy1 = ((py1 + 1) >> 1) + margin;
     if (hx < 0) hx = 0;
@@ -1638,7 +1669,16 @@ static void nv43_3d_surf_destroy_locked(pdv_gpu_surf_t s) {
     nv43_3d_surf_t* e = &g_nv43_3d.surf[s - 1U];
     if (!e->used) return;
     if (e->fixed) {
-        /* Back RT handle: just release the handle slot. */
+        /* Back RT handle teardown (e.g. switching from Tier 2 Crystal back to
+         * Tier 1 Basic): wait idle and restore scanout to Front FB 0 so CPU
+         * Tier 1 immediately renders to the visible buffer. */
+        if (!g_nv43_3d.faulted && g_nv43_3d.draws_pending) (void)nv43_3d_wait_idle();
+        if (g_nv43_3d.front_off != NV43_3D_FRONT_OFF) {
+            nv43_3d_restore_scanout();
+            nv43_3d_wait_vblank_latch();
+            g_nv43_3d.back_off = g_nv43_3d.front_off;
+            g_nv43_3d.front_off = NV43_3D_FRONT_OFF;
+        }
         g_nv43_3d.back_handle_issued = 0;
         *e = (nv43_3d_surf_t){0};
         return;
@@ -1678,6 +1718,7 @@ static int nv43_3d_surf_upload_rect_locked(pdv_gpu_surf_t s, int dx, int dy,
     }
     __asm__ __volatile__("" ::: "memory");
     g_kapi->fb_flush();
+    (void)dst[0]; /* Drain posted PCIe BAR1 WC writes before GPU texture reads. */
     for (int u = 0; u < NV43_3D_TEX_UNITS; ++u)
         if (g_nv43_3d.tex_valid[u] && g_nv43_3d.tex_off[u] == e->off)
             g_nv43_3d.tex_valid[u] = 0;
@@ -1785,11 +1826,16 @@ static int nv43_3d_frame_present(int wait_vblank) {
         return 0;
     }
     g_kapi->fb_flush();
-    if (wait_vblank) nvidia_wait_vblank();
-    /* Single 32-bit CRTC start write flips the scanout to the freshly
-     * rendered Back RT (VBlank aligned, tear free). */
-    nvidia_pcrtc_write(NV_CRTC_START_REG, g_nv43_3d.back_off);
+    /* Ensure CRTC uses VSYNC-latched MMIO PCRTC_START (bit 0 set, bit 1 HSYNC
+     * flip cleared).  Write NV_CRTC_START_REG *before* waiting for the VBlank
+     * latch edge so hardware atomically switches scanout to back_off on VSYNC
+     * and the previous front_off is completely idle before we recycle it as
+     * the next frame's Back RT. */
+    nv43_3d_config_vsync_start();
     uint32_t presented = g_nv43_3d.back_off;
+    nvidia_pcrtc_write(NV_CRTC_START_REG, presented);
+    (void)nvidia_pcrtc_read(NV_CRTC_START_REG);
+    if (wait_vblank) nv43_3d_wait_vblank_latch();
     g_nv43_3d.back_off = g_nv43_3d.front_off;
     g_nv43_3d.front_off = presented;
     /* Keep the Back RT handle (if handed out) pointing at the buffer the next
@@ -2153,6 +2199,7 @@ static void nv43_3d_configure(const pdv_fb_surface_t* surf) {
     g_nv43_3d.active = 1;
     g_nv43_3d.frame_open = 0;
     g_nv43_3d.vert_slot = 0;
+    nv43_3d_config_vsync_start();
     nv43_3d_status_text();
     klog_info("[NV43] 3D DWM ready: front=0x%x back=0x%x blur=0x%x/0x%x (%ux%u p%u) atlas=0x%x heap=0x%x-0x%x %ux%u caps=%08x",
               g_nv43_3d.front_off, g_nv43_3d.back_off, g_nv43_3d.blur_a_off,

@@ -1,4 +1,4 @@
-# Pixel Neko OS Desktop (v26A454a5)
+# Pixel Neko OS Desktop (v26A454a6)
 
 The desktop uses ordinary files on the installed system volume:
 
@@ -268,6 +268,36 @@ whether the GPU wrote at all. v26A454a5 maps a PRAMIN GRCTX buffer
 PGRAPH/object/FP/cache issues, pre-seeds the `32x32` self-test RT with
 `0x5A5AA5A5` plus `ctxprog` diagnostics on failure, and expands
 `scripts/test_nv43.c` to emulate `ctxprog`/`USER_LOAD` and assert every fix.
+
+**NV43 3D ghosting & tearing fix (v26A454a6)** —
+the v26A454a5 real GeForce 6600 LE hardware log (`testlogs/20261229-1.log`)
+confirmed NV43 3D self-test passed end-to-end (`solid/tex/blur/crystal_glass`)
+and Tier 2 Neko Crystal activated on real silicon, but live rendering showed
+heavy ghosting ("拖影") and tearing ("撕裂"). Root-cause analysis identified
+five compounding bugs: (1) `kernel/ui_compat.c` (`ui_desktop_poll`,
+`ui_desktop_start`, `ui_desktop_poll_pointer`, `copy_direct_surface_to_lfb`)
+continued copying the stale CPU `backbuffer` (and XOR dragbox) into `lfb`
+whenever `need_mr` was set; on NV43, `lfb` is VRAM offset `0x00000000`
+(`NV43_3D_FRONT_OFF`), so every alternate GPU frame had its live visible
+front buffer clobbered mid-scanout by the stale CPU backbuffer;
+(2) `nvidia_wait_vblank()` waited for VBlank to *end* (`0->1->0`) instead of
+VBlank entry, `nv43_3d_frame_present()` wrote `NV_CRTC_START_REG` *after*
+waiting and immediately swapped `front_off`/`back_off` (causing the next
+frame to draw into the buffer still being scanned out until the following
+VBlank), and boot-mode `NV_CRTC_CONFIG_REG` (`0x600804`) never cleared
+`NV10_PCRTC_CONFIG_START_ADDRESS_HSYNC` (bit 1) or set `MMIO_START` (bit 0);
+(3) NV43 already has a RAMDAC hardware cursor, yet `wm/compositor_gpu.c`
+still composited a second lagging software cursor and re-rendered the full
+screen on every mouse move; (4) tearing down `back_rt` (Tier 2 -> Tier 1
+switch) left CRTC scanout on the secondary buffer if `front_off != 0`;
+(5) `nv43_3d_surf_upload_rect` lacked a BAR1 readback drain, blur margin was
+1 texel tight for Pass 4 bilinear edges, and `gpu_draw_frame()` overdrew the
+full-screen background 3x. v26A454a6 fixes all five issues (writing
+`NV_CRTC_START_REG` first and awaiting `NV_PCRTC_INTR_0` bit 0 VBlank latch
+before swapping `front_off`/`back_off`, suppressing GPU software cursor when
+a hardware cursor is active, gating all CPU LFB copies while Tier 2 is
+active, restoring scanout to `0` on `back_rt` teardown) and adds VBlank
+latch + `NV_CRTC_CONFIG_REG` + teardown assertions to `scripts/test_nv43.c`.
 
 ## Live mode
 

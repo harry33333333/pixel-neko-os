@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a5`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454a6`）
 
-在当前 `main` 主干（**`v26A454a5`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `main` 主干（**`v26A454a6`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454a5`）
+## 一、 核心架构与规范（`v26A454a6`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -694,6 +694,19 @@ v26A454a5 修复 NV43（6600LE）实机 v26A454a4 零报错但 Stage 1 回读未
 3. `nv43_shaders.h` 为全部 4 段 FP30 微码追加末尾 NOP+END 指令（`{0x00000001, 0, 0, 0}`）；
    `nv43_3d_selftest()` 在 Stage 1 绘制前用哨兵 `0x5A5AA5A5` 填充 RT 并输出 `ctxprog` 诊断状态；
    `scripts/test_nv43.c` 模拟 `ctxprog`/`USER_LOAD` 并对上述全部修正做回归断言。
+v26A454a6 修复 NV43（6600LE）实机 v26A454a5 3D 加速通过后的画面拖影与撕裂缺陷：
+1. `kernel/ui_compat.c` 在 `wm_gpu_compositor_is_active()` 为真时禁止向 `lfb` 拷贝陈旧 CPU
+   `backbuffer`、软件光标与 XOR 虚线框（NV43 Front FB 位于 VRAM `0x00000000` 即 `lfb`，
+   此前每次 `need_mr` 都会把旧 `backbuffer` 覆写到活动前缓冲造成剧烈撕裂与残影）；
+2. `nvg7x.c` / `nv43_3d.inc` 修正 `nvidia_wait_vblank()` 等待 VBlank 起始而非结束；
+   `nv43_3d_configure()`、`nv43_3d_frame_present()` 与 `set_mode_ex()` 对 `NV_CRTC_CONFIG_REG`
+   置位 `MMIO_START`（bit 0）并清除 `HSYNC_START`（bit 1），`frame_present()` 先写
+   `NV_CRTC_START_REG` 再等待 `NV_PCRTC_INTR_0` bit 0 硬件 VBlank 锁存后才交换 `front_off`/`back_off`，
+   销毁固定 `back_rt` 句柄时自动将扫描基址切回 `0x0`；`surf_upload_rect` 补齐 BAR1 回读排空，
+   模糊半分辨率边距扩大至 `+2`；
+3. `wm/compositor_gpu.c` 在硬件光标激活时抑制 GPU 软件光标与鼠标移动冗余全屏重绘，消除双光标拖影，
+   同时避免背景三倍全屏重绘并支持拖出屏幕边缘窗口更新标题栏；`scripts/test_nv43.c` 补齐 `PCRTC_INTR_0`
+   VBlank 锁存顺序、`NV_CRTC_CONFIG_REG` 与 `back_rt` 销毁扫描恢复回归断言。
 
 ---
 

@@ -384,7 +384,7 @@ bool copy_direct_surface_to_lfb(const void* src_pixels, int src_pitch, uint32_t 
      * pointer is rendered by a hardware cursor overlay.  In software-cursor
      * modes (standard VGA / installer LFB), always composite through
      * backbuffer so pointer save/restore and dirty rects stay in sync. */
-    if (!g_hw_cursor_active) return false;
+    if (!g_hw_cursor_active || wm_gpu_compositor_is_active()) return false;
     if (!src_pixels || !lfb || width <= 0 || height <= 0) return false;
     int hw_w = (int)g_main_surface.width;
     int hw_h = (int)g_main_surface.height;
@@ -506,7 +506,7 @@ static void ui_select_cursor_mode(void) {
 }
 
 static bool ui_update_hardware_cursor(void) {
-    if (!g_hw_cursor_active) return false;
+    if (!g_hw_cursor_active || wm_gpu_compositor_is_active()) return false;
     if (gfx_accel_set_cursor(g_mouse_x, g_mouse_y, 1)) return true;
     (void)gfx_accel_set_cursor(0, 0, 0);
     g_hw_cursor_active = false;
@@ -646,8 +646,17 @@ void ui_desktop_start(void) {
     sys_sound_schedule_startup();
     wm_init();
     wm_draw(backbuffer);
-    ui_draw_cursor(backbuffer);
-    copy_fullscreen_to_lfb(backbuffer);
+    if (wm_gpu_compositor_is_active()) {
+        (void)ui_update_hardware_cursor();
+        (void)wm_need_mouse_reset();
+        int dx, dy, dw, dh;
+        while (wm_pop_dirty_rect(&dx, &dy, &dw, &dh)) {}
+        g_cursor_invalidated = false;
+        g_frame_lfb_dirty = false;
+    } else {
+        ui_draw_cursor(backbuffer);
+        copy_fullscreen_to_lfb(backbuffer);
+    }
     g_started = true;
 }
 
@@ -716,7 +725,8 @@ void ui_desktop_poll_pointer(bool hardware_only) {
         ui_queue_motion(&event);
     }
 
-    if (ui_update_hardware_cursor() || hardware_only) return;
+    if (ui_update_hardware_cursor() || hardware_only ||
+        wm_gpu_compositor_is_active()) return;
     if (!g_cursor_saved_valid ||
         (g_cursor_saved_x == g_mouse_x && g_cursor_saved_y == g_mouse_y)) return;
     mouse_reset(backbuffer);
@@ -821,6 +831,21 @@ void ui_desktop_poll(void) {
     }
     wm_set_input_event_tick((int)now);
     wm_draw(backbuffer);
+
+    if (wm_gpu_compositor_is_active()) {
+        /* Tier 2 GPU compositor owns the CRTC scanout and flips between its
+         * VRAM front/back buffers (on NV43, Front FB is VRAM offset 0 == lfb).
+         * Never write the CPU backbuffer, software cursor or XOR dragbox into
+         * lfb while Tier 2 is active, or it clobbers the live scanout mid-frame
+         * and causes tearing and stale-frame ghosting. */
+        (void)ui_update_hardware_cursor();
+        (void)wm_need_mouse_reset();
+        int dx, dy, dw, dh;
+        while (wm_pop_dirty_rect(&dx, &dy, &dw, &dh)) {}
+        g_cursor_invalidated = false;
+        g_frame_lfb_dirty = false;
+        return;
+    }
 
     int bx = 0, by = 0, bw = 0, bh = 0;
     bool has_drag_box = (wm_get_drag_box(&bx, &by, &bw, &bh) != 0);

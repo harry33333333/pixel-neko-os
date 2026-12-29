@@ -40,6 +40,7 @@
 #include "log.h"
 #include "string.h"
 #include "ui_cursor_shape.h"
+#include "ui_compat.h"
 #include "neko_abi.h"
 
 extern int screen_bpp;
@@ -475,6 +476,11 @@ int wm_gpu_compositor_is_active(void) {
 }
 
 int wm_gpu_compositor_set_cursor(int x, int y, int visible) {
+    /* When a hardware cursor overlay is active (e.g. NV43 6600LE RAMDAC
+     * cursor), suppress the GPU software cursor so a second lagging cursor
+     * ghost is never drawn behind the hardware cursor and plain pointer
+     * motion does not force redundant full-screen 3D flips. */
+    if (ui_desktop_uses_hw_cursor()) visible = 0;
     visible = visible ? 1 : 0;
     int changed = (visible != g_gpu.cursor_visible) ||
                   (visible && (x != g_gpu.cursor_x || y != g_gpu.cursor_y));
@@ -1398,8 +1404,7 @@ static int gpu_build_overlays(const wm_gpu_scene_t* sc) {
             if (sws && !gpu_build_window_shadow(sws, w, sc->shadow_size)) return 0;
         }
         if (sc->titlebar_h > 0 && sc->titlebar_h < sh &&
-            w->frame_w <= sw && w->frame_x >= 0 && w->frame_y >= 0 &&
-            w->frame_x + w->frame_w <= sw && w->frame_y + sc->titlebar_h <= sh) {
+            w->frame_w > 0 && w->frame_w <= sw) {
             size_t bytes = (size_t)w->frame_w * (size_t)sc->titlebar_h * 4u;
             if (bytes <= g_gpu.strip_cap) {
                 /* Titlebar overlays live on a per-window ARGB surface and are
@@ -1498,16 +1503,17 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
     const int sw = sc->screen_w;
     const int sh = sc->screen_h;
 
-    /* Step 2/3: background + desktop icon layer */
-    uint32_t desk = (sc->desktop_color & 0x00FFFFFFu) | 0xFF000000u;
-    ops->draw_quad_solid(0, 0, sw, sh, desk);
-    if (g_gpu.have_bg && g_gpu.bg_surf) {
-        ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, sw, sh, 0, 0, sw, sh,
-                           0xFFFFFFFFu, 0u);
-    }
+    /* Step 2/3: background + desktop icon layer (avoid 3x full-screen overdraw:
+     * icons_surf already contains the rendered background + icons). */
     if (sc->desktop_icons_active && g_gpu.have_icons && g_gpu.icons_surf) {
         ops->draw_quad_tex(g_gpu.icons_surf, 0, 0, sw, sh, 0, 0, sw, sh,
                            0xFFFFFFFFu, 0u);
+    } else if (g_gpu.have_bg && g_gpu.bg_surf) {
+        ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, sw, sh, 0, 0, sw, sh,
+                           0xFFFFFFFFu, 0u);
+    } else {
+        uint32_t desk = (sc->desktop_color & 0x00FFFFFFu) | 0xFF000000u;
+        ops->draw_quad_solid(0, 0, sw, sh, desk);
     }
 
     /* Step 4: Z-order bottom-up windows.  Each window's shadow is drawn just
@@ -1675,7 +1681,7 @@ static int gpu_draw_frame(const wm_gpu_scene_t* sc) {
     /* Software cursor is the last overlay of the GPU frame: the SVGA3D STDU
      * scanout shows the Back RT, not the CPU backbuffer the legacy cursor
      * path draws into. */
-    if (g_gpu.cursor_surf && g_gpu.cursor_visible) {
+    if (g_gpu.cursor_surf && g_gpu.cursor_visible && !ui_desktop_uses_hw_cursor()) {
         ops->draw_quad_tex(g_gpu.cursor_surf, 0, 0, CURSOR_W, CURSOR_H,
                            g_gpu.cursor_x, g_gpu.cursor_y, CURSOR_W, CURSOR_H,
                            0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);
@@ -1765,7 +1771,7 @@ int wm_gpu_compositor_present_cpu_frame(const uint8_t* pixels, int w, int h,
     ops->draw_quad_solid(0, 0, w, h, 0xFF000000u);
     ops->draw_quad_tex(g_gpu.bg_surf, 0, 0, w, h, 0, 0, w, h, 0xFFFFFFFFu, 0u);
     if (ops->has_faulted()) { gpu_degrade("fault during cpu frame"); return 0; }
-    if (g_gpu.cursor_surf && g_gpu.cursor_visible) {
+    if (g_gpu.cursor_surf && g_gpu.cursor_visible && !ui_desktop_uses_hw_cursor()) {
         ops->draw_quad_tex(g_gpu.cursor_surf, 0, 0, CURSOR_W, CURSOR_H,
                            g_gpu.cursor_x, g_gpu.cursor_y, CURSOR_W, CURSOR_H,
                            0xFFFFFFFFu, PDV_DWM_FLAG_ALPHA_BLEND);

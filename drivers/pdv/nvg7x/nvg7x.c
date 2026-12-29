@@ -40,7 +40,8 @@ static const pdv_kernel_api_t* g_kapi;
 #define NV_CRTC_PITCH_REG      0x00000820U
 #define NV_CRTC_START_REG      0x00000800U
 #define NV_CRTC_CONFIG_REG     0x00000804U
-#define NV_CRTC_CONFIG_MMIO_START 1U
+#define NV_CRTC_CONFIG_MMIO_START  1U
+#define NV_CRTC_CONFIG_HSYNC_START 2U
 #define NV_HEAD_CONTROL_REG    0x00000860U
 #define NV_SECOND_HEAD_REG     0x00002860U
 #define NV_RAMDAC_PLL_REG      0x00000500U
@@ -324,10 +325,14 @@ static void nvidia_wait_vblank(void) {
     if (!pcio) return;
     unsigned int status_port = nvidia_vga_status_port();
     int timeout = 200000;
-    while (!(pdv_mmio_read8(pcio + status_port) & 0x08U) && --timeout) {
+    /* Wait for VBlank entry (exit current VBlank first if already inside it,
+     * then spin until vertical retrace begins). */
+    while ((pdv_mmio_read8(pcio + status_port) & 0x08U) && --timeout) {
+        __asm__ __volatile__("pause");
     }
     timeout = 200000;
-    while ((pdv_mmio_read8(pcio + status_port) & 0x08U) && --timeout) {
+    while (!(pdv_mmio_read8(pcio + status_port) & 0x08U) && --timeout) {
+        __asm__ __volatile__("pause");
     }
 }
 
@@ -1171,7 +1176,8 @@ static int nvidia_g7x_set_mode_ex(int w, int h, int bpp, int refresh_hz,
         /* NV43 pitch is in CR13/19/42. PCRTC_CONFIG selects the linear
          * framebuffer start register instead of the legacy VGA address. */
         nvidia_pcrtc_write(NV_CRTC_CONFIG_REG,
-                           saved.nv43_crtc_config | NV_CRTC_CONFIG_MMIO_START);
+                           (saved.nv43_crtc_config & ~NV_CRTC_CONFIG_HSYNC_START) |
+                           NV_CRTC_CONFIG_MMIO_START);
     } else {
         nvidia_pcrtc_write(NV_CRTC_PITCH_REG, (unsigned int)pitch);
     }

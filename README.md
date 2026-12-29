@@ -2,14 +2,14 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454a5 - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A454a6 - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454a5**：根治 **实机 GeForce 6600 LE（NV43）3D 自检 Stage 1 命令流零报错却回读未渲染杂色（`ece733ff` vs `ff2a6cd0`）的底层 PGRAPH 初始化缺陷**——v26A454a4 实机日志（`testlogs/20261225-1.log`）证实 3D 命令流正常排空（`GET==PUT==0x890`，`PFIFO/PGRAPH intr=0`），但 `nv43_init_engines()` 在 `PMC_ENABLE` 复位后从未执行 NV43（`0x43`）硬件 `ctxprog`（`USER_LOAD`），导致所有无法经 MMIO 访问的内部 3D 管线 RAM（`0x800001`）与 3 组顶点着色器 SRAM（`0x800041`）保持未初始化状态，同时存在 `DEBUG_3` 错误（`0x60DE8051` vs `0xE0DE8055`）、篡改 `0x400BC4`、`PFIFO_GRCTX_INSTANCE`（`0x0032E0`）为零、`NV43_3D_INST` 误填 2D 类字与 DMA 字（`0x02084097`/`0x1214` vs `{0x00004097,0,0,0,0}`）、发送 NV40_3D 未定义方法 `0x1FEC`/`0x1D84`、绑定 FP 缺少 `TEX_CACHE_CTL` 刷新、FP30 缺少末尾 `END` 指令及 BAR1 写回缺少排空。本版新增 PRAMIN GRCTX（`0x00720000`/实例 `0x2000`）与 NV43 硬件 `ctxprog` 同步 `USER_LOAD`，一次性修正上述全部问题并在自检 RT 预置哨兵 `0x5A5AA5A5` 与 `ctxprog` 诊断，同步扩展 `scripts/test_nv43.c` 完整仿真与回归断言。
+**最新版本 v26A454a6**：修复 **实机 GeForce 6600 LE（NV43）启用 3D 加速（Neko Crystal）后画面拖影与撕裂的 5 处核心缺陷**——v26A454a5 实机日志（`testlogs/20261229-1.log`）证实 6600 LE 3D 自检已全部通过（`solid/tex/blur/crystal_glass`）并成功启用 Tier 2 合成，但画面存在明显拖影和撕裂。根因为：（1）`kernel/ui_compat.c` 在 Tier 2 激活时仍按 `need_mr` 将陈旧 CPU `backbuffer` 拷入 `lfb`，而 NV43 的 Front FB 位于 VRAM `0x00000000`（即 `lfb`），导致每次悬停/点击/拖动都在扫描中途覆写前缓冲；（2）`nvidia_wait_vblank()` 等到 VBlank 结束才返回，`nv43_3d_frame_present()` 先等 VBlank 再写 `NV_CRTC_START_REG` 并立即交换前后缓冲，且开机未配置 `NV_CRTC_CONFIG_REG`（清除 `HSYNC_START`、置位 `MMIO_START`），导致下一帧直接画入正在扫描输出的缓冲；（3）NV43 已启用硬件光标，但 `wm/compositor_gpu.c` 仍在 3D 帧中叠加软件光标造成双重光标滞后残影并因鼠标移动高频重绘；（4）销毁 `back_rt` 切回 Basic 时未恢复扫描基址 `0x0`；（5）`surf_upload_rect` 缺少 BAR1 回读排空、模糊边距偏紧且背景存在三倍重绘。本版一次根治上述全部问题，同步扩展 `scripts/test_nv43.c` 回归断言。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454a5 更新速览
+### 🆕 v26A452a → v26A454a6 更新速览
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增
@@ -148,6 +148,14 @@
   `nv43_3d_bind_fp()` 缺少 `TEX_CACHE_CTL` 刷新、FP30 缺少末尾 `END` 指令及 BAR1 上传缺少回读排空。
   本版映射 PRAMIN GRCTX（`0x00720000`/实例 `0x2000`）并执行完整 NV43 `ctxprog` `USER_LOAD`，修复上述
   全部缺陷并在自检 RT 预置哨兵 `0x5A5AA5A5` 与诊断日志，`scripts/test_nv43.c` 补齐 `ctxprog` 仿真断言。
+- **v26A454a6**：**NV43（6600LE）3D 实机拖影与撕裂修复**——v26A454a5 实机日志
+  （`testlogs/20261229-1.log`）证实 6600LE 3D 加速自检已全部通过，但存在拖影与撕裂。本版修复 5 处
+  根因：禁止 Tier 2 GPU 合成激活时 `kernel/ui_compat.c` 将陈旧 CPU `backbuffer` / XOR 框覆写到
+  `lfb`（NV43 Front FB 位于 VRAM `0x0`）；修正 `nvidia_wait_vblank()` 等待 VBlank 起始而非结束，
+  对 `NV_CRTC_CONFIG_REG` 置位 `MMIO_START` 并清除 `HSYNC_START`，`nv43_3d_frame_present()` 改为先写
+  `NV_CRTC_START_REG` 再等 `NV_PCRTC_INTR_0` 硬件 VBlank 锁存后才交换前后缓冲；硬件光标激活时抑制
+  GPU 软件光标重影与鼠标移动冗余全屏重绘；销毁 `back_rt` 切回 Basic 时恢复扫描基址 `0x0`；补齐
+  `surf_upload_rect` BAR1 回读排空、模糊边距 `+2` 并消除背景三倍重绘。`scripts/test_nv43.c` 补齐回归断言。
 
 ---
 
@@ -246,18 +254,18 @@ make iso
 ### QEMU 启动测试
 - **UEFI 模式**:
 ```bash
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a5.iso -m 512M -serial stdio
+qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom pixel-neko-os_26A454a6.iso -m 512M -serial stdio
 ```
 - **Legacy BIOS 模式**:
 ```bash
-qemu-system-x86_64 -cdrom pixel-neko-os_26A454a5.iso -m 512M -serial stdio -boot d
+qemu-system-x86_64 -cdrom pixel-neko-os_26A454a6.iso -m 512M -serial stdio -boot d
 ```
 
 ### 自动化冒烟测试
 `scripts/qemu_smoke_test.sh` 执行桌面引导、多控制器热插拔与安装器全流程测试：
 
 ```bash
-bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a5.iso
+bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a6.iso
 ```
 
 图形化安装器、离线载荷与独立启动流程详见 [`docs/P6_INSTALLER.md`](docs/P6_INSTALLER.md)。
@@ -266,8 +274,8 @@ bash scripts/qemu_smoke_test.sh pixel-neko-os_26A454a5.iso
 
 ## 📚 详细文档索引
 - [PDV 显卡 / 声卡 / 网卡硬件驱动开发指南 (`*.pdv`)](docs/driver_develop.md)（含 GPU DWM 合成后端 `pdv_dwm_ops_t` 契约）
-- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a5：SDK v1.1、兼容性 / 升级说明与 API 速查）
-- [网络与 Wi-Fi 说明（v26A454a5）](docs/NETWORK.md)
+- [PXE 原生可执行程序开发指南 (`*.pxe`)](docs/executable_develop.md)（v26A454a6：SDK v1.1、兼容性 / 升级说明与 API 速查）
+- [网络与 Wi-Fi 说明（v26A454a6）](docs/NETWORK.md)
 - [Neko Browse v3 浏览器说明](docs/BROWSER.md)
 - [USB 子系统规范与芯片组兼容矩阵](docs/USB.md)
 - [统一音频引擎与解码流设计](docs/AUDIO.md)
