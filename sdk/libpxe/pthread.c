@@ -27,7 +27,7 @@
 #define CLOCK_MONOTONIC 4
 #endif
 
-#define PXE_PTHREAD_DEFAULT_STACK (256u * 1024u)
+#define PXE_PTHREAD_DEFAULT_STACK (512u * 1024u)
 
 enum {
     PTH_RUNNING = 0,

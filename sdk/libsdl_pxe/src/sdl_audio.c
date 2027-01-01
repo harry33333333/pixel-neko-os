@@ -37,6 +37,7 @@ typedef struct {
     pthread_t         thread;
     bool              thread_started;
     pthread_mutex_t   lock;
+    pthread_mutex_t   pump_lock;
     SDL_AudioStream*  streams[SDL_AUDIO_MAX_STREAMS];
 } sdl_audio_dev_t;
 
@@ -81,7 +82,7 @@ static int stream_pull_frames_s16_stereo(SDL_AudioStream* s, int16_t* dst_s16, i
         cb(ud, s, want_bytes - cur_len, want_bytes);
     }
 
-    uint8_t tmp[4096 * 8];
+    uint8_t tmp[1024 * 8];
     if (want_bytes > (int)sizeof(tmp)) want_bytes = (int)sizeof(tmp);
 
     pthread_mutex_lock(&s->lock);
@@ -137,6 +138,7 @@ static void* sdl_audio_pump_thread(void* arg) {
         memset(mix_acc, 0, sizeof(mix_acc));
         int max_frames = 0;
 
+        pthread_mutex_lock(&dev->pump_lock);
         pthread_mutex_lock(&dev->lock);
         SDL_AudioStream* local_streams[SDL_AUDIO_MAX_STREAMS];
         memcpy(local_streams, dev->streams, sizeof(local_streams));
@@ -150,6 +152,7 @@ static void* sdl_audio_pump_thread(void* arg) {
                 mix_acc[f] += (int32_t)tmp_s16[f];
             }
         }
+        pthread_mutex_unlock(&dev->pump_lock);
 
         if (max_frames > 0) {
             for (int f = 0; f < max_frames * 2; f++) {
@@ -193,6 +196,7 @@ SDL_AudioDeviceID SDL_OpenAudioDevice(SDL_AudioDeviceID devid, const SDL_AudioSp
     d->spec.channels = (spec && spec->channels > 0) ? spec->channels : 2;
     d->spec.format = (spec && spec->format != 0) ? spec->format : SDL_AUDIO_S16;
     pthread_mutex_init(&d->lock, NULL);
+    pthread_mutex_init(&d->pump_lock, NULL);
 
     /* Open kernel mixer channel; if hardware is absent, keep pxe_ch = -1
      * so game continues running silently without crashing. */
@@ -217,6 +221,7 @@ void SDL_CloseAudioDevice(SDL_AudioDeviceID devid) {
         pxe_audio_ch_close(d->pxe_ch);
         d->pxe_ch = -1;
     }
+    pthread_mutex_destroy(&d->pump_lock);
     pthread_mutex_destroy(&d->lock);
     d->in_use = false;
 }
@@ -285,11 +290,13 @@ void SDL_UnbindAudioStream(SDL_AudioStream* stream) {
     int slot = stream->bound_dev - 1;
     if (slot >= 0 && slot < SDL_AUDIO_MAX_DEVS && g_devs[slot].in_use) {
         sdl_audio_dev_t* d = &g_devs[slot];
+        pthread_mutex_lock(&d->pump_lock);
         pthread_mutex_lock(&d->lock);
         for (int i = 0; i < SDL_AUDIO_MAX_STREAMS; i++) {
             if (d->streams[i] == stream) d->streams[i] = NULL;
         }
         pthread_mutex_unlock(&d->lock);
+        pthread_mutex_unlock(&d->pump_lock);
     }
     stream->bound_dev = 0;
 }
@@ -363,3 +370,4 @@ void sdl_audio_shutdown_all(void) {
         }
     }
 }
+
