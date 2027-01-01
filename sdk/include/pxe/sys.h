@@ -3,6 +3,10 @@
 
 #include "abi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void     pxe_exit(int status) __attribute__((noreturn));
 int      pxe_getpid(void);
 void     pxe_yield(void);
@@ -10,6 +14,8 @@ void     pxe_sleep_ms(uint32_t ms);
 void     pxe_sleep_us(uint64_t us);
 uint64_t pxe_get_ticks(void);
 uint64_t pxe_get_time_ns(void);
+uint64_t pxe_get_ticks_ms(void);
+void*    pxe_shm_attach(uint64_t shm_id);
 int      pxe_spawn(const char* path, int argc, const char* const* argv);
 int      pxe_waitpid(int pid, int* out_status);
 
@@ -303,5 +309,9 @@ typedef struct {
 
 void     pxe_net_ctrl_init(pxe_net_ctrl_t* req, uint32_t cmd);
 int      pxe_net_ctrl(pxe_net_ctrl_t* req);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _PXE_SYS_H */

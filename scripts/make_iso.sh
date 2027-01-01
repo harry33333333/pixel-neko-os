@@ -45,6 +45,10 @@ if [ ! -f "bin/kernel.elf" ]; then
     exit 1
 fi
 cp bin/kernel.elf iso_root/boot/
+if [ ! -f "bin/KERNEL.SYM" ]; then
+    python3 scripts/gen_symtab.py bin/kernel.elf bin/KERNEL.SYM
+fi
+cp bin/KERNEL.SYM iso_root/boot/KERNEL.SYM
 cp boot/limine.conf iso_root/boot/limine.conf
 cp boot/limine.conf iso_root/boot/limine/
 
@@ -59,7 +63,7 @@ fi
 cp "${PDV_FILES[@]}" iso_root/PDEVICE/
 cp "${PDV_FILES[@]}" iso_root/payload/PDEVICE/
 
-# Copy user games into the root GAME directory
+# Copy user games into the root GAME directory (never copy *.pak assets)
 shopt -s nullglob
 GAME_FILES=(build/games/*.pxe)
 shopt -u nullglob
@@ -67,8 +71,28 @@ if [ "${#GAME_FILES[@]}" -eq 0 ]; then
     echo "Error: No game binaries found in build/games/! Run make first."
     exit 1
 fi
-cp "${GAME_FILES[@]}" iso_root/GAME/
-cp "${GAME_FILES[@]}" iso_root/payload/GAME/
+for gf in "${GAME_FILES[@]}"; do
+    base="$(basename "${gf}")"
+    if [ "${base}" = "pvz.pxe" ] || [ "${base}" = "pvz_trainer.pxe" ]; then
+        mkdir -p iso_root/GAME/pvz iso_root/payload/GAME/pvz
+        cp "${gf}" iso_root/GAME/pvz/
+        cp "${gf}" iso_root/payload/GAME/pvz/
+    else
+        cp "${gf}" iso_root/GAME/
+        cp "${gf}" iso_root/payload/GAME/
+    fi
+done
+if [ -f "iso_root/GAME/pvz/pvz.pxe" ]; then
+    cat > iso_root/GAME/pvz/README.txt <<'EOF'
+Plants vs. Zombies for Pixel Neko OS (64-bit)
+=============================================
+1. Copy your own PC GOTY main.pak to C:\GAME\pvz\main.pak
+   (or simply launch pvz.pxe and select main.pak in the file dialog).
+2. Optional standalone trainer: C:\GAME\pvz\pvz_trainer.pxe
+3. Built-in hotkeys: Ctrl+F1..F12, Ctrl+NUM0..9, F11 fullscreen.
+EOF
+    cp iso_root/GAME/pvz/README.txt iso_root/payload/GAME/pvz/README.txt
+fi
 
 # Copy modular built-in system applications (*.pxe in APPS\) for Live CD and offline installer payload
 REQUIRED_APPS=(about clock calc notepad cpanel cmd player vplayer browser viewer files sysinfo cpuz taskmgr install)
@@ -109,6 +133,7 @@ fi
 
 # Build the offline install payload.
 cp bin/kernel.elf iso_root/payload/boot/kernel.elf
+cp bin/KERNEL.SYM iso_root/payload/boot/KERNEL.SYM
 cp boot/limine.conf iso_root/payload/limine.conf
 cp boot/limine.conf iso_root/payload/boot/limine.conf
 cp boot/limine.conf iso_root/payload/boot/limine/limine.conf

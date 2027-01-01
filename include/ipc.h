@@ -8,7 +8,7 @@
 
 #define IPC_MAX_QUEUES      8
 #define IPC_QUEUE_DEPTH     16
-#define IPC_MAX_SHM         8
+#define IPC_MAX_SHM         16
 
 void ipc_init(void);
 int64_t ipc_send(uint64_t queue_id, const neko_message_t* message, uint32_t sender_pid);

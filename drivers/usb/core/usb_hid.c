@@ -392,10 +392,28 @@ static uint32_t hid_usage_to_ascii(uint8_t usage, bool shift, bool caps) {
         case 0x4B: return INPUT_CODE_PAGE_UP;
         case 0x4E: return INPUT_CODE_PAGE_DOWN;
         case 0x4C: return INPUT_CODE_DELETE;
+        case 0x3A: return INPUT_CODE_F1;
         case 0x3B: return INPUT_CODE_F2;
+        case 0x3C: return INPUT_CODE_F3;
+        case 0x3D: return INPUT_CODE_F4;
         case 0x3E: return INPUT_CODE_F5;
-        case 0x44: return INPUT_CODE_F10;
-        case 0x45: return INPUT_CODE_F11;
+        case 0x3F: return INPUT_CODE_F6;
+        case 0x40: return INPUT_CODE_F7;
+        case 0x41: return INPUT_CODE_F8;
+        case 0x42: return INPUT_CODE_F9;
+        case 0x43: return INPUT_CODE_F10;
+        case 0x44: return INPUT_CODE_F11;
+        case 0x45: return INPUT_CODE_F12;
+        case 0x59: return INPUT_CODE_KP1;
+        case 0x5A: return INPUT_CODE_KP2;
+        case 0x5B: return INPUT_CODE_KP3;
+        case 0x5C: return INPUT_CODE_KP4;
+        case 0x5D: return INPUT_CODE_KP5;
+        case 0x5E: return INPUT_CODE_KP6;
+        case 0x5F: return INPUT_CODE_KP7;
+        case 0x60: return INPUT_CODE_KP8;
+        case 0x61: return INPUT_CODE_KP9;
+        case 0x62: return INPUT_CODE_KP0;
         default: return 0;
     }
 }

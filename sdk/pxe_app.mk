@@ -43,8 +43,10 @@ EXTRA_ASMFLAGS ?=
 PXE_RTTI ?= 1
 PXE_CXX_STD ?= gnu++20
 PXE_ALLOC ?= default
+PXE_USE_SDL ?= 0
 
 PXE_COMMON_CFLAGS := -m64 -march=core2 -mno-red-zone \
+                     -fno-omit-frame-pointer \
                      -fno-asynchronous-unwind-tables \
                      -fPIE -fno-plt -fvisibility=hidden \
                      -ffreestanding -nostdlib -nostartfiles \
@@ -101,6 +103,10 @@ ifeq ($(PXE_RUNTIME),posix)
   PXE_TARGET_CFLAGS := $(PXE_POSIX_BASE_CFLAGS) -std=gnu11
   PXE_CRT0          := $(SDK_DIR)/crt/crt0_r3_posix.o
   PXE_LIBS          := $(PXE_POSIX_LIBS)
+ifeq ($(PXE_USE_SDL),1)
+  PXE_TARGET_CFLAGS += -I$(SDK_DIR)/libsdl_pxe/include
+  PXE_LIBS          := $(SDK_DIR)/lib/libsdl_pxe.a $(PXE_LIBS)
+endif
   PXE_LDFLAGS       += -u _user_strerror
   # Pull picolibc's POSIX console objects so the weak stdin/stdout/stderr
   # references left by tinystdio are resolved (mkpxe rejects unresolved dynamic
@@ -153,6 +159,7 @@ PXE_FT_R3_OBJS := $(SDK_DIR)/lib/obj_r3/ft_base.o \
 PXE_R3_OBJS := $(SDK_DIR)/lib/obj_r3/runtime_r3.o \
                $(SDK_DIR)/lib/obj_r3/thread.o \
                $(SDK_DIR)/lib/obj_r3/gfx.o \
+               $(SDK_DIR)/lib/obj_r3/gfx_blit_sse2.o \
                $(SDK_DIR)/lib/obj_r3/gfx_ttf.o \
                $(SDK_DIR)/lib/obj_r3/file_dialog.o \
                $(SDK_DIR)/lib/obj_r3/theme.o \
@@ -193,7 +200,8 @@ $(SDK_DIR)/lib/libpxec.a: $(SDK_DIR)/libc/build.sh \
                           $(wildcard $(SDK_DIR)/libc/pxe/*.c $(SDK_DIR)/libc/pxe/*.h) \
                           $(SDK_DIR)/libpxe/pthread.c $(SDK_DIR)/libpxe/bsdsock.c \
                           $(SDK_DIR)/libpxe/runtime_r3.c $(SDK_DIR)/libpxe/thread.c \
-                          $(SDK_DIR)/libpxe/gfx.c $(SDK_DIR)/libpxe/gfx_ttf.c $(SDK_DIR)/libpxe/str.c \
+                          $(SDK_DIR)/libpxe/gfx.c $(SDK_DIR)/libpxe/gfx_blit_sse2.c $(SDK_DIR)/libpxe/gfx_ttf.c \
+                          $(SDK_DIR)/libpxe/file_dialog.c $(SDK_DIR)/libpxe/theme.c $(SDK_DIR)/libpxe/str.c \
                           $(SDK_DIR)/libc/picolibc/CMakeLists.txt
 	@mkdir -p $(SDK_DIR)/lib
 	CC="$(CC)" bash $(SDK_DIR)/libc/build.sh
@@ -216,6 +224,21 @@ $(SDK_DIR)/lib/libcxx.a $(SDK_DIR)/lib/libcxxabi.a &: $(SDK_DIR)/libcxx/build.sh
                           $(SDK_DIR)/lib/libpxec.a
 	@mkdir -p $(SDK_DIR)/lib
 	CXX="$(CXX)" bash $(SDK_DIR)/libcxx/build.sh
+
+SDL_PXE_SRCS := $(SDK_DIR)/libsdl_pxe/src/sdl_video.c \
+                $(SDK_DIR)/libsdl_pxe/src/sdl_events.c \
+                $(SDK_DIR)/libsdl_pxe/src/sdl_audio.c \
+                $(SDK_DIR)/libsdl_pxe/src/sdl_sys.c
+SDL_PXE_HDRS := $(wildcard $(SDK_DIR)/libsdl_pxe/include/SDL3/*.h $(SDK_DIR)/libsdl_pxe/src/*.h)
+SDL_PXE_OBJS := $(patsubst $(SDK_DIR)/libsdl_pxe/src/%.c,$(SDK_DIR)/lib/obj_sdl/%.o,$(SDL_PXE_SRCS))
+
+$(SDK_DIR)/lib/obj_sdl/%.o: $(SDK_DIR)/libsdl_pxe/src/%.c $(SDL_PXE_HDRS) $(PXE_HEADERS) | $(SDK_DIR)/lib/libpxec.a
+	@mkdir -p $(dir $@)
+	$(CC) $(PXE_POSIX_BASE_CFLAGS) -std=gnu11 -I$(SDK_DIR)/libsdl_pxe/include -c $< -o $@
+
+$(SDK_DIR)/lib/libsdl_pxe.a: $(SDL_PXE_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
 
 $(SDK_DIR)/crt/crt0_r3.o: $(SDK_DIR)/crt/crt0_r3.asm
 	@mkdir -p $(dir $@)

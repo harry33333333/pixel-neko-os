@@ -1,0 +1,4 @@
+[submodule "games/pvz"]
+	path = games/pvz
+	url = https://github.com/harry33333333/pixel-neko-pvz.git
+	branch = main

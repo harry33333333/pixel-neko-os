@@ -3,6 +3,10 @@
 
 #include "abi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int pxe_open(const char* path);
 int pxe_create(const char* path);
 int pxe_read(int fd, void* buf, size_t count);
@@ -23,6 +27,10 @@ int pxe_rename(const char* old_path, const char* new_path);
 
 int pxe_get_drives(pxe_drive_info_t* out_drives, int max_drives);
 int pxe_eject_drive(char drive_letter);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _PXE_FS_H */
 

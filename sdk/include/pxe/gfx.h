@@ -3,6 +3,10 @@
 
 #include "abi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Classic Pixel Neko 256-color palette -> 0x00RRGGBB lookup */
 uint32_t pxe_palette_to_rgb32(uint8_t color_idx);
 
@@ -86,6 +90,39 @@ void     pxe_draw_choice_btn(const pxe_win_surface_t* surf, int x, int y, int w,
 static inline int pxe_point_in_rect(int px, int py, int rx, int ry, int rw, int rh) {
     return px >= rx && px < rx + rw && py >= ry && py < ry + rh;
 }
+
+/* Phase P1: SSE2 32bpp 2D Blit & Affine Transform primitives (0xAARRGGBB) */
+#define PXE_BLEND_COPY       0
+#define PXE_BLEND_ALPHA      1
+#define PXE_BLEND_ADDITIVE   2
+
+void pxe_blit_copy(uint32_t* dst, int dst_pitch_bytes,
+                   const uint32_t* src, int src_pitch_bytes,
+                   int w, int h);
+void pxe_blit_fill_alpha(uint32_t* dst, int dst_pitch_bytes,
+                         int w, int h, uint32_t argb);
+void pxe_blit_alpha(uint32_t* dst, int dst_pitch_bytes,
+                    const uint32_t* src, int src_pitch_bytes,
+                    int w, int h, uint8_t global_alpha);
+void pxe_blit_tint_alpha(uint32_t* dst, int dst_pitch_bytes,
+                         const uint32_t* src, int src_pitch_bytes,
+                         int w, int h, uint32_t tint_argb);
+void pxe_blit_additive(uint32_t* dst, int dst_pitch_bytes,
+                       const uint32_t* src, int src_pitch_bytes,
+                       int w, int h, uint32_t tint_argb);
+/* Affine 2x3 transform from dst pixel (dx,dy) -> src 16.16 fixed-point (u,v):
+ *   u = m[0]*dx + m[1]*dy + m[2]
+ *   v = m[3]*dx + m[4]*dy + m[5]
+ * Supports copy, alpha, and additive blending with optional bilinear filtering. */
+void pxe_blit_transform(uint32_t* dst, int dst_x, int dst_y, int dst_w, int dst_h,
+                        int dst_stride_px, int dst_clip_w, int dst_clip_h,
+                        const uint32_t* src, int src_w, int src_h, int src_stride_px,
+                        const int32_t mat2x3_16_16[6], uint32_t tint_argb,
+                        int blend_mode, int bilinear);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _PXE_GFX_H */
 

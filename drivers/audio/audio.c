@@ -113,6 +113,97 @@ static volatile int g_audio_dma_servicing = 0;
 static volatile int g_audio_poll_active = 0;
 static spinlock_t g_audio_lock = SPINLOCK_INIT;
 
+/* Phase P1: Multi-channel software mixer (up to AUDIO_MIX_MAX_CHANNELS).
+ * Each channel owns a 64 KiB stereo 16-bit PCM ring buffer (16384 frames).
+ * All resampling & gain math uses pure integer 16.16 fixed-point arithmetic
+ * to comply with Ring 0 -mgeneral-regs-only. */
+#define AUDIO_MIX_RING_FRAMES  16384u
+#define AUDIO_MIX_RING_MASK    (AUDIO_MIX_RING_FRAMES - 1u)
+#define AUDIO_MIX_RING_SAMPLES (AUDIO_MIX_RING_FRAMES * 2u)
+
+typedef struct {
+    int          in_use;
+    uint32_t     owner_pid;
+    int          sample_rate;
+    int          channels;
+    int          bit_depth;
+    int          volume;       /* 0..100 */
+    int          muted;
+    uint32_t     read_frame;
+    uint32_t     write_frame;
+    uint32_t     avail_frames;
+    uint32_t     frac_16;      /* 16.16 sub-frame phase accumulator */
+    uint64_t     played_frames;
+    uint32_t     underrun_count;
+    short        pcm[AUDIO_MIX_RING_SAMPLES];
+} audio_mix_channel_t;
+
+static audio_mix_channel_t g_mix_channels[AUDIO_MIX_MAX_CHANNELS];
+static int g_mix_active_count = 0;
+
+static inline short audio_clamp_s16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (short)v;
+}
+
+static int audio_mix_active_channels_locked(short* out_buf, unsigned int out_frames, int hw_rate) {
+    if (g_mix_active_count <= 0 || hw_rate <= 0) return 0;
+    int mixed_any = 0;
+    for (int c = 0; c < AUDIO_MIX_MAX_CHANNELS; c++) {
+        audio_mix_channel_t* ch = &g_mix_channels[c];
+        if (!ch->in_use) continue;
+        if (ch->avail_frames == 0) {
+            ch->underrun_count++;
+            continue;
+        }
+        mixed_any = 1;
+        uint32_t step_16 = (uint32_t)(((uint64_t)(unsigned int)ch->sample_rate << 16) /
+                                      (uint64_t)(unsigned int)hw_rate);
+        if (step_16 == 0) step_16 = 65536u;
+        int vol = ch->muted ? 0 : ch->volume;
+        if (vol < 0) vol = 0;
+        if (vol > 100) vol = 100;
+
+        for (unsigned int i = 0; i < out_frames; i++) {
+            if (ch->avail_frames == 0) {
+                ch->underrun_count++;
+                break;
+            }
+            uint32_t r0 = ch->read_frame & AUDIO_MIX_RING_MASK;
+            uint32_t r1 = (ch->avail_frames > 1u) ? ((ch->read_frame + 1u) & AUDIO_MIX_RING_MASK) : r0;
+            int32_t frac = (int32_t)(ch->frac_16 & 0xFFFFu);
+
+            int32_t l0 = ch->pcm[r0 * 2u];
+            int32_t r0s = ch->pcm[r0 * 2u + 1u];
+            int32_t l1 = ch->pcm[r1 * 2u];
+            int32_t r1s = ch->pcm[r1 * 2u + 1u];
+
+            int32_t sl = l0 + (((l1 - l0) * frac) >> 16);
+            int32_t sr = r0s + (((r1s - r0s) * frac) >> 16);
+
+            if (vol != 100) {
+                sl = (sl * vol) / 100;
+                sr = (sr * vol) / 100;
+            }
+
+            out_buf[i * 2u]      = audio_clamp_s16((int32_t)out_buf[i * 2u] + sl);
+            out_buf[i * 2u + 1u] = audio_clamp_s16((int32_t)out_buf[i * 2u + 1u] + sr);
+
+            uint32_t next_frac = ch->frac_16 + step_16;
+            uint32_t adv = next_frac >> 16;
+            ch->frac_16 = next_frac & 0xFFFFu;
+            if (adv > 0) {
+                if (adv > ch->avail_frames) adv = ch->avail_frames;
+                ch->read_frame += adv;
+                ch->avail_frames -= adv;
+                ch->played_frames += adv;
+            }
+        }
+    }
+    return mixed_any;
+}
+
 static inline uint64_t audio_irq_save(void) {
     return spin_lock_irqsave(&g_audio_lock);
 }
@@ -146,20 +237,26 @@ static int audio_consume_queue_half(int half_idx, short* scratch_buf) {
     unsigned int avail_bytes = g_queue_bytes;
     int eof = g_eof_reached;
     int is_ext = (g_active_dec == DEC_EXT_STREAM);
+    int has_mix = (g_mix_active_count > 0);
+    int hw_rate = (g_audio_info.target_rate > 0) ? g_audio_info.target_rate : 44100;
+    unsigned int half_samples = AUDIO_DMA_HALF_BYTES / sizeof(short);
+    unsigned int half_frames = AUDIO_DMA_HALF_BYTES / 4u;
 
     if (avail_bytes >= AUDIO_DMA_HALF_BYTES) {
-        unsigned int samples_needed = AUDIO_DMA_HALF_BYTES / sizeof(short);
         unsigned int first_chunk = PCM_QUEUE_SAMPLES - g_queue_read_idx;
-        if (first_chunk > samples_needed) first_chunk = samples_needed;
+        if (first_chunk > half_samples) first_chunk = half_samples;
         memcpy(scratch_buf, &g_pcm_queue[g_queue_read_idx], first_chunk * sizeof(short));
-        if (samples_needed > first_chunk) {
+        if (half_samples > first_chunk) {
             memcpy(&scratch_buf[first_chunk], &g_pcm_queue[0],
-                   (samples_needed - first_chunk) * sizeof(short));
+                   (half_samples - first_chunk) * sizeof(short));
         }
-        g_queue_read_idx = (g_queue_read_idx + samples_needed) & (PCM_QUEUE_SAMPLES - 1);
+        g_queue_read_idx = (g_queue_read_idx + half_samples) & (PCM_QUEUE_SAMPLES - 1);
         g_queue_bytes -= AUDIO_DMA_HALF_BYTES;
-        g_total_frames_played += (AUDIO_DMA_HALF_BYTES / 4);
-        g_submitted_audio_frames += (AUDIO_DMA_HALF_BYTES / 4);
+        g_total_frames_played += half_frames;
+        g_submitted_audio_frames += half_frames;
+        if (has_mix) {
+            (void)audio_mix_active_channels_locked(scratch_buf, half_frames, hw_rate);
+        }
         audio_irq_restore(irq_flags);
 
         g_active_driver->write_half(half_idx, scratch_buf, AUDIO_DMA_HALF_BYTES);
@@ -175,19 +272,33 @@ static int audio_consume_queue_half(int half_idx, short* scratch_buf) {
             memcpy(&scratch_buf[first_chunk], &g_pcm_queue[0],
                    (avail_samples - first_chunk) * sizeof(short));
         }
-        for (unsigned int i = avail_samples;
-             i < AUDIO_DMA_HALF_BYTES / sizeof(short);
-             i++) {
+        for (unsigned int i = avail_samples; i < half_samples; i++) {
             scratch_buf[i] = 0;
         }
         g_queue_read_idx = (g_queue_read_idx + avail_samples) & (PCM_QUEUE_SAMPLES - 1);
         g_queue_bytes = 0;
         g_total_frames_played += (avail_samples / 2);
         g_submitted_audio_frames += (avail_samples / 2);
+        if (has_mix) {
+            (void)audio_mix_active_channels_locked(scratch_buf, half_frames, hw_rate);
+        }
         audio_irq_restore(irq_flags);
 
         g_active_driver->write_half(half_idx, scratch_buf, AUDIO_DMA_HALF_BYTES);
         return 1;
+    }
+
+    if (has_mix) {
+        memset(scratch_buf, 0, AUDIO_DMA_HALF_BYTES);
+        int mixed = audio_mix_active_channels_locked(scratch_buf, half_frames, hw_rate);
+        g_submitted_audio_frames += half_frames;
+        audio_irq_restore(irq_flags);
+        if (mixed) {
+            g_active_driver->write_half(half_idx, scratch_buf, AUDIO_DMA_HALF_BYTES);
+            return 1;
+        }
+        g_active_driver->silence_half(half_idx);
+        return 0;
     }
 
     if (is_ext) {
@@ -1190,5 +1301,202 @@ void audio_get_spectrum(unsigned char bands[10]) {
 void audio_get_vu(unsigned char* left_vu, unsigned char* right_vu) {
     if (left_vu) *left_vu = g_vu_l;
     if (right_vu) *right_vu = g_vu_r;
+}
+
+/* =========================================================================
+ * Phase P1: Multi-channel Software Mixer API
+ * ========================================================================= */
+int audio_ch_open(uint32_t owner_pid, int sample_rate, int channels,
+                  int bit_depth, int low_latency) {
+    (void)low_latency;
+    if (!audio_has_hardware() || !g_active_driver) return -2;
+    if (sample_rate < 8000 || sample_rate > 192000) sample_rate = 44100;
+    if (channels < 1 || channels > 2) channels = 2;
+    if (bit_depth != 8 && bit_depth != 16) bit_depth = 16;
+
+    uint64_t flags = audio_irq_save();
+    int slot = -1;
+    for (int i = 0; i < AUDIO_MIX_MAX_CHANNELS; i++) {
+        if (!g_mix_channels[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        audio_irq_restore(flags);
+        return -1;
+    }
+    audio_mix_channel_t* ch = &g_mix_channels[slot];
+    memset(ch, 0, sizeof(*ch));
+    ch->in_use = 1;
+    ch->owner_pid = owner_pid;
+    ch->sample_rate = sample_rate;
+    ch->channels = channels;
+    ch->bit_depth = bit_depth;
+    ch->volume = 100;
+    ch->muted = 0;
+    g_mix_active_count++;
+
+    int need_start_dma = (g_audio_state != AUDIO_STATE_PLAYING);
+    if (need_start_dma) {
+        int target_rate = (sample_rate % 44100 == 0 || sample_rate == 22050) ? 44100 : 48000;
+        if (g_audio_info.target_rate <= 0) g_audio_info.target_rate = target_rate;
+        g_active_dec = DEC_EXT_STREAM;
+        g_audio_state = AUDIO_STATE_PLAYING;
+        g_eof_reached = 0;
+        g_eof_stop_pending = 0;
+    }
+    audio_irq_restore(flags);
+
+    if (need_start_dma) {
+        g_active_driver->set_format(g_audio_info.target_rate, 16, 1);
+        g_active_driver->silence_half(0);
+        g_active_driver->silence_half(1);
+        int vol = audio_requested_volume();
+        g_active_driver->set_volume(vol, vol);
+        g_active_driver->start_dma();
+        flags = audio_irq_save();
+        g_last_dma_frame_pos = g_active_driver->get_dma_frame_pos() % AUDIO_DMA_TOTAL_FRAMES;
+        audio_irq_restore(flags);
+    }
+
+    log_printf("[AUD ] Mixer channel %d opened (pid=%u %dHz %dch %dbit -> HW %dHz)\n",
+               slot, owner_pid, sample_rate, channels, bit_depth, g_audio_info.target_rate);
+    return slot;
+}
+
+int audio_ch_write(uint32_t owner_pid, int ch_id, const void* samples,
+                   unsigned int frame_count) {
+    if (!samples || frame_count == 0 || ch_id < 0 || ch_id >= AUDIO_MIX_MAX_CHANNELS) {
+        return -1;
+    }
+    uint64_t flags = audio_irq_save();
+    audio_mix_channel_t* ch = &g_mix_channels[ch_id];
+    if (!ch->in_use || (owner_pid != 0 && ch->owner_pid != owner_pid)) {
+        audio_irq_restore(flags);
+        return -1;
+    }
+    uint32_t space = AUDIO_MIX_RING_FRAMES - ch->avail_frames;
+    uint32_t n = (frame_count < space) ? frame_count : space;
+
+    if (ch->bit_depth == 16 && ch->channels == 2) {
+        const short* src = (const short*)samples;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t w = (ch->write_frame + i) & AUDIO_MIX_RING_MASK;
+            ch->pcm[w * 2u]      = src[i * 2u];
+            ch->pcm[w * 2u + 1u] = src[i * 2u + 1u];
+        }
+    } else if (ch->bit_depth == 16 && ch->channels == 1) {
+        const short* src = (const short*)samples;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t w = (ch->write_frame + i) & AUDIO_MIX_RING_MASK;
+            ch->pcm[w * 2u]      = src[i];
+            ch->pcm[w * 2u + 1u] = src[i];
+        }
+    } else if (ch->bit_depth == 8) {
+        const uint8_t* src = (const uint8_t*)samples;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t w = (ch->write_frame + i) & AUDIO_MIX_RING_MASK;
+            short l = (short)(((int)src[i * (uint32_t)ch->channels] - 128) << 8);
+            short r = (ch->channels > 1)
+                          ? (short)(((int)src[i * 2u + 1u] - 128) << 8)
+                          : l;
+            ch->pcm[w * 2u]      = l;
+            ch->pcm[w * 2u + 1u] = r;
+        }
+    }
+    ch->write_frame += n;
+    ch->avail_frames += n;
+    audio_irq_restore(flags);
+
+    if (n > 0) {
+        audio_service_dma_irq();
+    }
+    return (int)n;
+}
+
+int audio_ch_close(uint32_t owner_pid, int ch_id) {
+    if (ch_id < 0 || ch_id >= AUDIO_MIX_MAX_CHANNELS) return -1;
+    uint64_t flags = audio_irq_save();
+    audio_mix_channel_t* ch = &g_mix_channels[ch_id];
+    if (!ch->in_use || (owner_pid != 0 && ch->owner_pid != owner_pid)) {
+        audio_irq_restore(flags);
+        return -1;
+    }
+    ch->in_use = 0;
+    ch->avail_frames = 0;
+    if (g_mix_active_count > 0) g_mix_active_count--;
+    int should_stop = (g_mix_active_count == 0 && g_queue_bytes == 0 && g_active_dec == DEC_EXT_STREAM);
+    audio_irq_restore(flags);
+
+    if (should_stop) {
+        audio_stop();
+    }
+    return 0;
+}
+
+int audio_ch_set_volume(uint32_t owner_pid, int ch_id, int volume, int muted) {
+    if (ch_id < 0 || ch_id >= AUDIO_MIX_MAX_CHANNELS) return -1;
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    uint64_t flags = audio_irq_save();
+    audio_mix_channel_t* ch = &g_mix_channels[ch_id];
+    if (!ch->in_use || (owner_pid != 0 && ch->owner_pid != owner_pid)) {
+        audio_irq_restore(flags);
+        return -1;
+    }
+    ch->volume = volume;
+    ch->muted = muted ? 1 : 0;
+    audio_irq_restore(flags);
+    return 0;
+}
+
+int audio_ch_get_timing(uint32_t owner_pid, int ch_id, audio_timing_t* out) {
+    if (!out || ch_id < 0 || ch_id >= AUDIO_MIX_MAX_CHANNELS) return -1;
+    memset(out, 0, sizeof(*out));
+    uint64_t flags = audio_irq_save();
+    audio_mix_channel_t* ch = &g_mix_channels[ch_id];
+    if (!ch->in_use || (owner_pid != 0 && ch->owner_pid != owner_pid)) {
+        audio_irq_restore(flags);
+        return -1;
+    }
+    uint32_t rate = (ch->sample_rate > 0) ? (uint32_t)ch->sample_rate : 44100u;
+    uint64_t played = ch->played_frames;
+    uint32_t avail = ch->avail_frames;
+    uint32_t underruns = ch->underrun_count;
+    uint32_t state = (uint32_t)g_audio_state;
+    uint64_t now_ns = cpu_monotonic_ns();
+    audio_irq_restore(flags);
+
+    out->played_frames = played;
+    out->played_us = (played * 1000000ULL) / (uint64_t)rate;
+    out->monotonic_ns = now_ns;
+    out->sample_rate = rate;
+    out->queued_bytes = avail * 4u;
+    out->queued_us = (uint32_t)(((uint64_t)avail * 1000000ULL) / (uint64_t)rate);
+    out->dma_latency_us = (uint32_t)(((uint64_t)(AUDIO_DMA_HALF_BYTES / 4u) * 1000000ULL) / (uint64_t)rate);
+    out->queue_capacity = AUDIO_MIX_RING_FRAMES * 4u;
+    out->underrun_count = underruns;
+    out->state = state;
+    return 0;
+}
+
+void audio_ch_close_for_pid(uint32_t owner_pid) {
+    if (owner_pid == 0) return;
+    int closed = 0;
+    uint64_t flags = audio_irq_save();
+    for (int i = 0; i < AUDIO_MIX_MAX_CHANNELS; i++) {
+        if (g_mix_channels[i].in_use && g_mix_channels[i].owner_pid == owner_pid) {
+            g_mix_channels[i].in_use = 0;
+            g_mix_channels[i].avail_frames = 0;
+            if (g_mix_active_count > 0) g_mix_active_count--;
+            closed++;
+        }
+    }
+    int should_stop = (closed > 0 && g_mix_active_count == 0 && g_queue_bytes == 0 && g_active_dec == DEC_EXT_STREAM);
+    audio_irq_restore(flags);
+    if (should_stop) {
+        audio_stop();
+    }
 }
 

@@ -3,6 +3,10 @@
 
 #include "abi.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define PXE_FDLG_OPEN 0
 #define PXE_FDLG_SAVE 1
 
@@ -21,5 +25,9 @@ typedef struct {
  * Returns 1 on selection (path written to out_path), 0 if cancelled, <0 on error. */
 int pxe_file_dialog_run(const pxe_file_dialog_opts_t* opts,
                         char* out_path, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _PXE_FILE_DIALOG_H */

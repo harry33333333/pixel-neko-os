@@ -27,3 +27,5 @@ apps/browser/compat/*.o
 *.pyc
 .build-tmp/
 /tests/browser/js/.build/
+pvz_pack/
+*.pak

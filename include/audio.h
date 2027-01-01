@@ -88,6 +88,15 @@ int  audio_stream_open(int sample_rate, int channels, int bit_depth, int low_lat
 void audio_stream_flush(void);
 int  audio_get_timing(audio_timing_t* out);
 
+/* Phase P1: Multi-channel software mixer (up to 8 independent PCM streams) */
+#define AUDIO_MIX_MAX_CHANNELS 8
+int  audio_ch_open(uint32_t owner_pid, int sample_rate, int channels, int bit_depth, int low_latency);
+int  audio_ch_write(uint32_t owner_pid, int ch_id, const void* samples, unsigned int frame_count);
+int  audio_ch_close(uint32_t owner_pid, int ch_id);
+int  audio_ch_set_volume(uint32_t owner_pid, int ch_id, int volume, int muted);
+int  audio_ch_get_timing(uint32_t owner_pid, int ch_id, audio_timing_t* out);
+void audio_ch_close_for_pid(uint32_t owner_pid);
+
 // Audio-Visual Spectrum (10 bands, values 0..15) & VU Meter (values 0..255)
 void audio_get_spectrum(unsigned char bands[10]);
 void audio_get_vu(unsigned char* left_vu, unsigned char* right_vu);

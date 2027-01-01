@@ -173,18 +173,28 @@ void keyboard_handle_byte(uint8_t scancode) {
                 if (!release) g_caps = !g_caps;
                 keyboard_update_ime_chord(true);
                 return;
-            case 0x3C:
-                translated = INPUT_CODE_F2;
-                break;
-            case 0x3F:
-                translated = INPUT_CODE_F5;
-                break;
-            case 0x44:
-                translated = INPUT_CODE_F10;
-                break;
-            case 0x57:
-                translated = INPUT_CODE_F11;
-                break;
+            case 0x3B: translated = INPUT_CODE_F1; break;
+            case 0x3C: translated = INPUT_CODE_F2; break;
+            case 0x3D: translated = INPUT_CODE_F3; break;
+            case 0x3E: translated = INPUT_CODE_F4; break;
+            case 0x3F: translated = INPUT_CODE_F5; break;
+            case 0x40: translated = INPUT_CODE_F6; break;
+            case 0x41: translated = INPUT_CODE_F7; break;
+            case 0x42: translated = INPUT_CODE_F8; break;
+            case 0x43: translated = INPUT_CODE_F9; break;
+            case 0x44: translated = INPUT_CODE_F10; break;
+            case 0x57: translated = INPUT_CODE_F11; break;
+            case 0x58: translated = INPUT_CODE_F12; break;
+            case 0x52: translated = INPUT_CODE_KP0; break;
+            case 0x4F: translated = INPUT_CODE_KP1; break;
+            case 0x50: translated = INPUT_CODE_KP2; break;
+            case 0x51: translated = INPUT_CODE_KP3; break;
+            case 0x4B: translated = INPUT_CODE_KP4; break;
+            case 0x4C: translated = INPUT_CODE_KP5; break;
+            case 0x4D: translated = INPUT_CODE_KP6; break;
+            case 0x47: translated = INPUT_CODE_KP7; break;
+            case 0x48: translated = INPUT_CODE_KP8; break;
+            case 0x49: translated = INPUT_CODE_KP9; break;
             default:
                 translated = translate(code);
                 break;

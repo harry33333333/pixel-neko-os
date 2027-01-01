@@ -68,6 +68,9 @@ typedef struct {
     unsigned int   first_cluster;
 } file_info_t;
 
+#define FAT_SEEK_CACHE_SLOTS  256
+#define FAT_SEEK_CACHE_STRIDE 64
+
 typedef struct {
     char           name[128];
     uint64_t       size;
@@ -81,6 +84,8 @@ typedef struct {
     unsigned char  volume_idx;
     unsigned char  write_mode;
     unsigned char  is_open;
+    unsigned int   cluster_cache[FAT_SEEK_CACHE_SLOTS];
+    unsigned int   cluster_cache_count;
 } file_handle_t;
 
 int fat_init(void);

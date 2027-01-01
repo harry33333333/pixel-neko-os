@@ -1159,3 +1159,21 @@ const pdv_module_info_t* pdv_get_loaded_info(int index) {
     if (index < 0 || index >= g_loaded_pdv_count) return NULL;
     return &g_loaded_pdvs[index];
 }
+
+bool pdv_find_by_addr_lockless(uint64_t addr, char* out_name, size_t cap, uint64_t* out_base) {
+    int count = g_loaded_pdv_count;
+    if (count > PDV_MAX_LOADED) count = PDV_MAX_LOADED;
+    for (int i = 0; i < count; i++) {
+        const pdv_module_info_t* m = &g_loaded_pdvs[i];
+        uint64_t total_bytes = (uint64_t)(m->rx_pages + m->ro_pages + m->rw_pages) * PAGE_SIZE;
+        if (total_bytes == 0) continue;
+        if (addr >= m->base_virt && addr < m->base_virt + total_bytes) {
+            if (out_name && cap > 0) {
+                pdv_safe_str(out_name, cap, m->filename, sizeof(m->filename));
+            }
+            if (out_base) *out_base = m->base_virt;
+            return true;
+        }
+    }
+    return false;
+}

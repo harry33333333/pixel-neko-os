@@ -17,6 +17,7 @@
 #include "apic.h"
 #include "dma.h"
 #include "panic.h"
+#include "symtab.h"
 #include "fpu.h"
 #include "scheduler.h"
 #include "process.h"
@@ -101,6 +102,12 @@ volatile struct limine_kernel_address_request kernel_address_request = {
 __attribute__((used, section(".limine_requests")))
 volatile struct limine_kernel_file_request kernel_file_request = {
     .id = LIMINE_KERNEL_FILE_REQUEST,
+    .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+volatile struct limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST,
     .revision = 0
 };
 
@@ -589,6 +596,21 @@ void kmain(void) {
     // 9. P2.2: Initialize 64-bit Virtual Memory Manager (4-Level Paging, PAT Write-Combining)
     vmm_init();
 
+    // 9b. Phase D: Load KERNEL.SYM from Limine boot modules so even early panics are symbolic
+    if (module_request.response) {
+        for (uint64_t mi = 0; mi < module_request.response->module_count; mi++) {
+            struct limine_file* mf = module_request.response->modules[mi];
+            if (!mf || !mf->address || mf->size < sizeof(neko_symtab_hdr_t)) continue;
+            if (symtab_init_from_buffer(mf->address, (size_t)mf->size)) {
+                log_printf("[SYM ] Loaded %u kernel symbols from boot module '%s' (%llu bytes)\n",
+                           symtab_get_count(),
+                           mf->path ? mf->path : "KERNEL.SYM",
+                           (unsigned long long)mf->size);
+                break;
+            }
+        }
+    }
+
     // 10. Initialize Boot Framebuffer early so any fatal error/panic is immediately visible on screen!
     if (framebuffer_request.response && framebuffer_request.response->framebuffer_count > 0) {
         struct limine_framebuffer* fb = framebuffer_request.response->framebuffers[0];
@@ -684,6 +706,7 @@ void kmain(void) {
     boot_screen_tick();
     vfs_init();
     boot_screen_tick();
+    (void)symtab_init_from_vfs();
     (void)p5_run_storage_self_test();
     boot_screen_tick();
     log_printf("[P5 ] Storage block devices=%d partitions=%d\n",

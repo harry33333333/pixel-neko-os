@@ -1,8 +1,8 @@
-# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A454b`）
+# Pixel Neko OS 原生可执行程序开发指南（PXE SDK v1.1 / `v26A475a`）
 
-本指南对应当前 **`v26A454b`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、音频引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、POSIX 运行时及特权系统管理。
+本指南对应当前 **`v26A475a`** 的 `sdk/`（头文件、libpxe 运行时、crt0、`pxe_app.mk` 与 `mkpxe.py`）。Pixel Neko OS 的应用程序与系统工具统一采用**双特权环原生可执行文件体系（`*.pxe`, Pixel Executable v1.0）**，全面支持 UTF-8 简体中文显示、Rime 拼音输入法（`PXE_KEY_UTF8`）、动态界面语言切换、Ring 3 SMP 多线程与 Futex（`<pxe/thread.h>`）、图形窗口合成（Compositor）、VFS 文件系统、8 通道整数软件混音引擎、动态显示能力查询、Neko 主题体系、ClearType TrueType 字体、文件对话框、SSE2 2D 混合库、`libsdl_pxe` 轻量 SDL3 适配层、POSIX 运行时及特权系统管理。
 
-> ⚠️ **先读：应用二进制兼容性（v26A454b）**
+> ⚠️ **先读：应用二进制兼容性（v26A475a）**
 >
 > **当前内核不再保证能启动旧版 SDK 构建的 `*.pxe` 二进制**（特别是 Neko Browse v3
 > / POSIX 运行时那一次大更新之前发布的应用）。这不是缺陷，本版本**不提供旧二进制兼容层**，
@@ -64,6 +64,7 @@
 | `PXE_ALLOC` | `default` / `mimalloc` | 仅 `PXE_RUNTIME=posix` 可设 `mimalloc`（链接 `libmimalloc_pxe.a`，头文件 `<pxe/mimalloc.h>`） |
 | `PXE_CXX_STD` | 默认 `gnu++20` | posix C++ 应用 |
 | `PXE_RTTI` | `1`（默认）/ `0` | posix C++：`-frtti` / `-fno-rtti` |
+| `PXE_USE_SDL` | `0`（默认）/ `1` | 仅 `PXE_RUNTIME=posix`：链接 MIT 许可轻量 SDL3 适配层 `sdk/lib/libsdl_pxe.a`（头文件 `<SDL3/SDL.h>`，示例见 `sdk/examples/sdl_demo/`） |
 
 POSIX 模式的头文件只在该模式下加入：`sdk/posix/include`（`<pxe/posix_*.h>` 胶水）、`sdk/libc/include`（picolibc）、
 `sdk/libcxx/include`；classic 模式保留应用自己的 `compat/` 头文件。可参考完整示例
@@ -378,3 +379,14 @@ if (ev.type == PXE_EV_KEY_DOWN) {
    - `pxe_menu_item_t.label[24]`（菜单项标签，最多 **7 个汉字**）
    - `*.pxi` 清单中的静态窗口标题同样受编译期打包检查约束，建议在程序 `main()` 内根据 `pxe_is_zh()` 动态设置窗口标题以支持双语热切换。
 3. **第三方词库声明**：拼音词库转换与引擎构建规范见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 六、 `v26A475a` 游戏级 SDK 扩展与 `libsdl_pxe`
+
+- **8 通道多路音频混音（`<pxe/audio.h>`）**：新增 `pxe_audio_ch_open()`、`pxe_audio_ch_write()`、`pxe_audio_ch_set_vol()`、`pxe_audio_ch_set_mute()`、`pxe_audio_ch_close()`，支持独立 BGM 与多路音效并行混音，进程退出由内核自动回收。
+- **游戏级窗口事件与光标隐藏（`<pxe/abi.h>` / `<pxe/gui.h>`）**：新增 `PXE_EV_KEY_UP (12)`、`PXE_EV_FOCUS_GAINED (13)`、`PXE_EV_FOCUS_LOST (14)`、功能键 `PXE_KEY_F1..F12` 与小键盘 `PXE_KEY_KP0..KP9`、`pxe_win_set_cursor_visible(win, visible)`（同步控制 GPU 合成器、硬件光标与软件光标显隐）以及单调毫秒时钟 `pxe_get_ticks_ms()`。
+- **SSE2 2D Blit 与仿射变换库（`<pxe/gfx.h>`）**：内置 `pxe_blit_copy`、`pxe_blit_fill_alpha`、`pxe_blit_alpha`、`pxe_blit_tint_alpha`、`pxe_blit_additive` 与 16.16 定点仿射变换 `pxe_blit_transform`，适用于高频 2D 精灵与动画合成。
+- **按 Key 动态共享内存 IPC（`<pxe/sys.h>`）**：`pxe_shm_attach(uint64_t shm_key)` 对 `key >= 0x100` 按需分配 4 KiB 共享页供多进程实时协同（例如游戏与独立辅助工具）。
+- **C++ 原生头文件兼容**：`<pxe/fs.h>`、`<pxe/gui.h>`、`<pxe/gfx.h>`、`<pxe/sys.h>`、`<pxe/file_dialog.h>` 已内置 `extern "C"` 保护，POSIX C++20 应用可直接 `#include`。
+- **轻量 SDL3 适配层（`sdk/libsdl_pxe/`）**：在应用 `Makefile` 中设置 `PXE_RUNTIME := posix` 与 `PXE_USE_SDL := 1` 即可使用 `<SDL3/SDL.h>`（窗口、SSE2 渲染器/纹理、键盘/鼠标/焦点事件、`SDL_AudioStream`、定时器与路径接口），并可参考 `sdk/examples/sdl_demo/`。

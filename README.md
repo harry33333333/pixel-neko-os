@@ -2,14 +2,21 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A454b - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A475a - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A454b**：**修复 GeForce 6600 LE（NV43）开启 3D 加速（Neko Crystal）后卡顿与 `vplayer.pxe` 播放视频 `#PF` 崩溃**——（1）3D 流畅度优化：`kernel/process/scheduler.c` 修复 Tier 2 GPU 合成等待硬件 VBlank 后再额外休眠一整帧导致帧率腰斩（30/37 FPS）的双重节拍问题；`drivers/pdv/nvg7x/nv43_3d.inc` 为顶点槽池与动态表面缓存持久 BAR1 WC 映射（消除每帧数十次 `mmio_map_wc` 关中断改页表/`invlpg` 开销）、`surf_upload_rect` 改用 64 位 WC 批量写入，且 `nv43_3d_wait_vblank_latch()` 在同一有界循环同时监测 `PCRTC_INTR_0` 与 VGA `0x3DA` 上升沿避免 100ms+ 轮询卡顿；`wm/compositor_gpu.c` 对顶栏与各窗口标题栏增加签名缓存避免拖拽窗口时重复 ClearType TTF 光栅化，并将 2px 细边框改为半透明着色四边形减少每窗口 75% 的 4-pass 模糊管线切换。（2）视频播放器 `#PF` 崩溃修复：定位到 `vplayer` 在多核 OpenH264 解码下 `vp_h264_decode()` 将栈局部数组 `dst[3]` 传给异步 `DecodeFrameNoDelay()` 后提前返回，工作线程在 `CloseDecoderThreads() -> SemWait()` 期间向已悬空的栈槽写入 Y/U/V 平面指针覆盖保存的 `%r15` 导致 `movl $0x1, 0x50(%rax,%r15,1)` 触发 `#PF`；修复 OpenH264 `ConstructAccessUnit`/`ParseAccessUnit` 使用线程局部输出指针并将 `vplayer_h264.cpp` 的 `dst[3]` 迁至堆结构，同时修复 `wels_decoder_thread.cpp` 非 Apple 分支 `SemWait`/`SemRelease` 无锁竞态与 `scheduler_block_on_join()` 线程退出唤醒竞态。
+**最新版本 v26A475a**：**图形化内核崩溃诊断屏、游戏级 OS 基础设施、`libsdl_pxe` 轻量 SDL3 适配层与可选 64 位原生《植物大战僵尸》移植（私有子模块 `games/pvz`）**——
+（1）**崩溃诊断与符号回溯（Phase D）**：构建期通过 `scripts/gen_symtab.py` 自动从 `bin/kernel.elf` 生成二进制符号表 `boot/KERNEL.SYM`（`NKSY` v1）并经 Limine `module_path` 随内核加载；内核及全部 `.pdv`/`.pxe` 启用 `-fno-omit-frame-pointer` 与安全页表校验 RBP 栈回溯（Ring 0 & Ring 3）；`pdv_display_driver_t` 尾部追加锁无关 `panic_restore_scanout`（NV43 恢复 VRAM `0x0` 扫描输出、VMware SVGA 恢复 LFB），确保 3D 加速开启时触发 Kernel Panic 也能强制点亮 840×560 Classic Mac Platinum 双框红底崩溃诊断屏（含 `#PF` 标志解码、符号化 `RIP`/12 帧回溯、`OP @RIP` 字节、死锁安全自动写入 `C:\log\crash-*.dmp` 与 Ring 3 `C:\log\crash-r3-<app>-*.dmp`，按 `R`/`Enter` 重启）。
+（2）**游戏级 OS 基础设施（Phase P1）**：内核音频引擎新增 **8 通道纯整数软件混音器**（每通道独立 64 KiB 环形缓冲、16.16 定点重采样、音量/静音与 `int32` 饱和限幅，进程退出自动回收）；窗口管理器补齐 `PXE_EV_KEY_UP`、`PXE_EV_FOCUS_GAINED/LOST`、F1–F12 / KP0–KP9 键码、多键捕获安全与 `pxe_win_set_cursor_visible()`（GPU/硬件/软件光标三路同步隐藏）；`libpxe` / `libpxec` 新增 SSE2 加速 2D 混合与仿射变换库（`pxe_blit_*`）、`pxe_get_ticks_ms()` 及按 key 动态分配的共享内存 IPC（`pxe_shm_attach()`）；FAT32 新增 256 槽稀疏簇检查点缓存消除大文件随机 `seek` 的 $O(N)$ 链遍历。
+（3）**轻量 SDL3 适配层（Phase P2）**：新增 MIT 许可的 `sdk/libsdl_pxe/`（`PXE_USE_SDL=1`）及示例 `sdk/examples/sdl_demo/`，覆盖窗口/渲染器/纹理/SSE2 呈现、键盘鼠标与焦点事件、`SDL_AudioStream`、定时器及路径 API。
+（4）**可选 64 位原生《植物大战僵尸》移植（私有子模块 `games/pvz`，默认 `BUILD_PVZ=0`）**：保持主仓库 100% 宽松许可隔离；启用 `BUILD_PVZ=1` 可编译 64 位原生 `pvz.pxe`（首次启动自动检测并在缺少 `main.pak` 时弹出双语引导窗 + 原生文件选择器保存路径至 `pvz.ini`；SSE2 渲染、`stb_image`、`stb_vorbis`、`.au`/`.wav`/`.mp3` 与自定义 MO3→IT 解包 + `libxmp` 30 通道动态 BGM；Options 原生开关解锁全部 13 个隐藏小游戏与 4 个隐藏无尽生存；内置 `Ctrl+F1..F12` / `Ctrl+NUM0..9` GOTY 修改器与 HUD 提示）以及独立 5 标签页原生 64 位修改器 `pvz_trainer.pxe`（含离线 PopCap `main.pak` 解包/封包工具）。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A454b 更新速览
+### 🆕 v26A452a → v26A475a 更新速览
+
+- **v26A475a**：图形化崩溃诊断屏与 `boot/KERNEL.SYM` 符号回溯 + 死锁安全 `.dmp` 转储 + NV43/VMware `panic_restore_scanout`；8 通道纯整数软件混音器、游戏级 WM 输入（`KEY_UP`/`FOCUS`/F1–F12/KP0–9/光标隐藏）、SSE2 2D Blit 库、FAT32 稀疏簇缓存与按 key SHM IPC；MIT `sdk/libsdl_pxe` + `sdl_demo.pxe`；可选私有子模块 `games/pvz`（`BUILD_PVZ=1`）。
+- **v26A454b**：修复 GeForce 6600 LE（NV43）开启 3D 加速后卡顿与 `vplayer.pxe` 播放视频 `#PF` 崩溃。
 
 - **v26A452a**：VMware SVGA3D 采用整数像素中心（修复实时模糊自检）、最低 3D 硬件版本对齐 WS8_B1；
   网络驱动全部移到 `PDV_CLASS_NETWORK`（`e1000` / `rtl8139` / `rtl8168` / `ar9280`），新增

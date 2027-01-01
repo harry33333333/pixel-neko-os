@@ -41,4 +41,14 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iscripts/host_stubs_vm -Iinclude \
     scripts/test_vm_logic.c kernel/mm/vm.c -o "$OUT/test_vm_logic.exe" &&
     "$OUT/test_vm_logic.exe" || RC=1
 
+echo "== test_symtab =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DNEKO_SYMTAB_HOST_TEST -Iinclude \
+    scripts/test_symtab.c kernel/core/symtab.c -o "$OUT/test_symtab.exe" &&
+    "$OUT/test_symtab.exe" || RC=1
+
+echo "== test_blit_sse2 =="
+gcc -std=gnu11 -O2 -msse2 -Wall -Wextra -Werror -Isdk/include \
+    scripts/test_blit_sse2.c sdk/libpxe/gfx_blit_sse2.c -o "$OUT/test_blit_sse2.exe" &&
+    "$OUT/test_blit_sse2.exe" || RC=1
+
 exit $RC

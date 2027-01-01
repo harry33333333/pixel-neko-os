@@ -865,6 +865,16 @@ int fat_read(file_handle_t* handle, unsigned char* buf, unsigned int size) {
             if (next >= 0x0FFFFFF8 || next < 2) break;
             handle->current_cluster = next;
             handle->cluster_offset = 0;
+            uint64_t cidx = handle->current_offset / bytes_per_cluster;
+            if ((cidx % FAT_SEEK_CACHE_STRIDE) == 0) {
+                uint64_t slot = cidx / FAT_SEEK_CACHE_STRIDE;
+                if (slot < FAT_SEEK_CACHE_SLOTS) {
+                    handle->cluster_cache[slot] = next;
+                    if (slot + 1 > handle->cluster_cache_count) {
+                        handle->cluster_cache_count = (unsigned int)(slot + 1);
+                    }
+                }
+            }
         }
 
         unsigned int sec_in_cluster = handle->cluster_offset / 512;
@@ -1011,17 +1021,52 @@ int fat_seek(file_handle_t* handle, uint64_t offset) {
         cur_cluster_idx--;
     }
     uint64_t target_cluster_idx = offset / bytes_per_cluster;
-    unsigned int cur_cluster = handle->first_cluster;
-    uint64_t steps = target_cluster_idx;
-    if (offset >= handle->current_offset && handle->current_cluster >= 2 &&
-        target_cluster_idx >= cur_cluster_idx) {
-        cur_cluster = handle->current_cluster;
-        steps = target_cluster_idx - cur_cluster_idx;
+
+    /* Ensure slot 0 holds first_cluster */
+    if (handle->first_cluster >= 2 && handle->cluster_cache_count == 0) {
+        handle->cluster_cache[0] = handle->first_cluster;
+        handle->cluster_cache_count = 1;
     }
-    for (uint64_t i = 0; i < steps; i++) {
+
+    /* Pick the closest known cluster checkpoint <= target_cluster_idx. */
+    uint64_t start_idx = 0;
+    unsigned int cur_cluster = handle->first_cluster;
+
+    if (handle->cluster_cache_count > 0) {
+        uint64_t want_slot = target_cluster_idx / FAT_SEEK_CACHE_STRIDE;
+        if (want_slot >= handle->cluster_cache_count) {
+            want_slot = handle->cluster_cache_count - 1;
+        }
+        while (want_slot > 0 && handle->cluster_cache[want_slot] < 2) {
+            want_slot--;
+        }
+        if (handle->cluster_cache[want_slot] >= 2) {
+            start_idx = want_slot * FAT_SEEK_CACHE_STRIDE;
+            cur_cluster = handle->cluster_cache[want_slot];
+        }
+    }
+
+    if (handle->current_cluster >= 2 &&
+        target_cluster_idx >= cur_cluster_idx &&
+        cur_cluster_idx >= start_idx) {
+        start_idx = cur_cluster_idx;
+        cur_cluster = handle->current_cluster;
+    }
+
+    for (uint64_t idx = start_idx; idx < target_cluster_idx; idx++) {
         unsigned int next = fat_read_entry(vol, cur_cluster);
         if (next >= 0x0FFFFFF8 || next < 2) break;
         cur_cluster = next;
+        uint64_t next_idx = idx + 1;
+        if ((next_idx % FAT_SEEK_CACHE_STRIDE) == 0) {
+            uint64_t slot = next_idx / FAT_SEEK_CACHE_STRIDE;
+            if (slot < FAT_SEEK_CACHE_SLOTS) {
+                handle->cluster_cache[slot] = cur_cluster;
+                if (slot + 1 > handle->cluster_cache_count) {
+                    handle->cluster_cache_count = (unsigned int)(slot + 1);
+                }
+            }
+        }
     }
     handle->current_cluster = cur_cluster;
     handle->cluster_offset = (unsigned int)(offset % bytes_per_cluster);

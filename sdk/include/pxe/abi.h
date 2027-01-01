@@ -46,6 +46,24 @@
 #define PXE_KEY_F5           0x10A
 #define PXE_KEY_F10          0x10B
 #define PXE_KEY_F11          0x10C
+#define PXE_KEY_F1           0x10D
+#define PXE_KEY_F3           0x10E
+#define PXE_KEY_F4           0x10F
+#define PXE_KEY_F6           0x110
+#define PXE_KEY_F7           0x111
+#define PXE_KEY_F8           0x112
+#define PXE_KEY_F9           0x113
+#define PXE_KEY_F12          0x114
+#define PXE_KEY_KP0          0x115
+#define PXE_KEY_KP1          0x116
+#define PXE_KEY_KP2          0x117
+#define PXE_KEY_KP3          0x118
+#define PXE_KEY_KP4          0x119
+#define PXE_KEY_KP5          0x11A
+#define PXE_KEY_KP6          0x11B
+#define PXE_KEY_KP7          0x11C
+#define PXE_KEY_KP8          0x11D
+#define PXE_KEY_KP9          0x11E
 #define PXE_KEY_UTF8         0x1020
 
 /* UI language IDs (pxe_basic_sysinfo_t.ui_lang) */
@@ -71,6 +89,8 @@
 #define PXE_WIN_STATE_MAXIMIZED  1
 #define PXE_WIN_STATE_FULLSCREEN 2
 #define PXE_WIN_STATE_QUERY      0xFFu
+#define PXE_WIN_STATE_CURSOR_HIDE 0x100
+#define PXE_WIN_STATE_CURSOR_SHOW 0x101
 
 /* Window event types */
 #define PXE_EV_NONE          0u
@@ -85,6 +105,9 @@
 #define PXE_EV_MENU          9u
 #define PXE_EV_MOUSE_WHEEL   10u
 #define PXE_EV_STATE_CHANGE  11u
+#define PXE_EV_KEY_UP        12u
+#define PXE_EV_FOCUS_GAINED  13u
+#define PXE_EV_FOCUS_LOST    14u
 
 /* Mouse button masks */
 #define PXE_BTN_LEFT         (1u << 0)
@@ -397,6 +420,11 @@ typedef struct {
 #define PXE_AUD_STREAM_OPEN      10
 #define PXE_AUD_STREAM_FLUSH     11
 #define PXE_AUD_GET_TIMING       12
+#define PXE_AUD_CH_OPEN          13
+#define PXE_AUD_CH_WRITE         14
+#define PXE_AUD_CH_CLOSE         15
+#define PXE_AUD_CH_SET_VOLUME    16
+#define PXE_AUD_CH_GET_TIMING    17
 
 typedef struct {
     int32_t  has_hardware;

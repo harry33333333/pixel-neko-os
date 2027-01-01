@@ -14,6 +14,8 @@ void wm_installer_activate(void);
 void wm_on_resolution_change(int w, int h);
 void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_release);
 void wm_mouse_wheel(int mx, int my, int wheel);
+void wm_handle_key_up(int key);
+int  wm_should_hide_cursor(int mx, int my);
 void wm_draw(unsigned char* v);
 int wm_is_dragging(void);
 int wm_get_drag_box(int* x, int* y, int* w, int* h);

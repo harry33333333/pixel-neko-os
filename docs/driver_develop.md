@@ -1,6 +1,6 @@
-# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A454b`）
+# Pixel Neko OS 显卡 / 声卡 / 网卡 `*.pdv` 驱动开发指南（PDV v1.0 / `v26A475a`）
 
-在当前 `main` 主干（**`v26A454b`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
+在当前 `beta` / `main` 分支（**`v26A475a`**）中，Pixel Neko OS 采用**原生自包含可加载驱动体系（`*.pdv`, Pixel Driver v1.0）**。所有可插拔硬件驱动（显卡、音频、磁盘控制器、网络等）均以独立模块封装，并在内核启动阶段或运行时按硬件匹配表动态重定位加载。
 
 本文档重点说明 Pixel Neko OS 的 PDV 驱动架构，包括：
 1. **显卡 `*.pdv` 规范**：EDID/GOP/VBE 动态分辨率、色深（`8/16/24/32-bit`）、真实显存（VRAM）精确探测（含 `16–32 MB` 显存支持 `1920x1080@32-bit` 的单缓冲计算说明、VMware SVGA II `SVGA_REG_MEMORY_SIZE` / SVGA3D Screen Target `STDU` 与 2D `BAR1` 阈值修正）与软件 LFB 的 `8/16-bit` 回退规范；
@@ -10,7 +10,7 @@
 
 ---
 
-## 一、 核心架构与规范（`v26A454b`）
+## 一、 核心架构与规范（`v26A475a`）
 
 ### 1.1 `*.pdv` 打包与按需自动加载（`PDEVICE\`）
 
@@ -25,7 +25,7 @@
 
 ### 1.2 DDK 隔离原则（`pdv_kernel_api_t`）
 
-- `.pdv` 模块编译为 freestanding ELF64 可重定位对象（`-mcmodel=kernel -mno-red-zone -mgeneral-regs-only -fno-pie -fno-pic`），**严禁直接引用或链接内核私有全局变量与未导出符号**。
+- `.pdv` 模块编译为 freestanding ELF64 可重定位对象（`-mcmodel=kernel -mno-red-zone -mgeneral-regs-only -fno-omit-frame-pointer -fno-pie -fno-pic`），**严禁直接引用或链接内核私有全局变量与未导出符号**。自 `v26A475a` 起强制保留帧指针（`-fno-omit-frame-pointer`），以便内核崩溃诊断屏可安全回溯 `.pdv` 内部调用栈；显卡驱动还可在 `pdv_display_driver_t` 表尾实现可选无锁回调 `void (*panic_restore_scanout)(void)`，用于在 3D 加速开启时触发 Kernel Panic 后紧急恢复线性帧缓冲扫描输出（参考 `nvg7x` 与 `vmwgfx` 实现）。
 - 与内核的全部交互必须通过入口函数收到的 `const pdv_kernel_api_t* kapi`（定义于 [sdk/ddk/include/pdv/ddk.h](../sdk/ddk/include/pdv/ddk.h)，内核装配表位于 [kernel/pdv.c](../kernel/pdv.c)）完成：
   - **日志与内存**：`log_printf`、`kzalloc`、`kfree`、`dma_alloc`、`dma_free`、`dma_sync_for_cpu`、`dma_sync_for_device`、`isadma_*`
   - **MMIO 与端口 I/O**：`mmio_map_uc`、`mmio_map_wc`、`inb`/`outb`、`inw`/`outw`、`inl`/`outl`（以及 DDK 内联函数 `pdv_mmio_read8/16/32`、`pdv_mmio_write8/16/32`、`pdv_outb/inb/outw/inw/outl/inl`）

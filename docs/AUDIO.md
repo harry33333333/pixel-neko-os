@@ -48,3 +48,11 @@ The audio engine computes real-time 128-band frequency spectrum and stereo peak 
 
 For external decoders and video playback (`vplayer.pxe`), the kernel exposes a low-latency PCM streaming interface (`audio_stream_open`, `audio_stream_flush`) and a microsecond-precision audio master clock reporting `dma_latency_us` for A/V synchronization.
 
+## 8-Channel Integer Software Mixer (v26A475a)
+
+To support concurrent background music and overlapping sound effects (such as `libsdl_pxe` games and multi-app audio), the kernel provides an 8-channel pure-integer software mixer (`audio_mixer_open_channel`, `audio_mixer_write`, `audio_mixer_set_volume`, `audio_mixer_set_mute`, `audio_mixer_close_channel`), exposed to Ring 3 via `pxe_audio_ch_*` (`<pxe/audio.h>`):
+
+- **Per-Channel Ring Buffer**: Up to 8 independent channels, each with a 64 KiB stereo 16-bit PCM ring buffer and per-channel volume/mute controls.
+- **Ring 0 Safe Pure-Integer DSP**: 16.16 fixed-point linear resampling to the hardware DMA output rate (strictly compliant with `-mgeneral-regs-only`, zero FPU/SSE in kernel space) and `int32_t` saturation clamping to prevent clipping distortion.
+- **Automatic Cleanup**: All channels owned by a process are automatically reclaimed by `pxe_audio_on_process_exit(pid)` when the process exits or crashes, while keeping the legacy single-stream `player.pxe`/`vplayer.pxe` APIs 100% backward compatible.
+

@@ -507,7 +507,8 @@ static void ui_select_cursor_mode(void) {
 
 static bool ui_update_hardware_cursor(void) {
     if (!g_hw_cursor_active) return false;
-    if (gfx_accel_set_cursor(g_mouse_x, g_mouse_y, 1)) return true;
+    int vis = wm_should_hide_cursor(g_mouse_x, g_mouse_y) ? 0 : 1;
+    if (gfx_accel_set_cursor(g_mouse_x, g_mouse_y, vis)) return true;
     (void)gfx_accel_set_cursor(0, 0, 0);
     g_hw_cursor_active = false;
     return false;
@@ -802,6 +803,12 @@ void ui_desktop_poll(void) {
                 key_tick = event.timestamp;
                 break;
             case INPUT_KEY_UP:
+                if (keys_pending) {
+                    ui_dispatch_wm(key_tick, g_mouse_buttons);
+                    keys_pending = false;
+                    updated = true;
+                }
+                wm_handle_key_up((int)event.code);
                 break;
             case INPUT_MOUSE_MOVE: /* Motion and button edge in the same report. */
                 ui_update_pointer(&event);
@@ -858,7 +865,8 @@ void ui_desktop_poll(void) {
     /* Crystal/Tier 2: the GPU compositor renders the cursor into the surface
      * the monitor actually scans out, so do not also draw it into the CPU
      * backbuffer (invisible at best, a stale ghost after a fallback). */
-    bool sw_cursor = !use_hw_cursor && !wm_gpu_compositor_is_active();
+    bool sw_cursor = !use_hw_cursor && !wm_gpu_compositor_is_active() &&
+                     !wm_should_hide_cursor(g_mouse_x, g_mouse_y);
     bool moved = sw_cursor && ((!had_cursor) || (g_mouse_x != prev_mx) || (g_mouse_y != prev_my));
 
     if (!full_sync) {

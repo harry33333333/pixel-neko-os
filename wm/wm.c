@@ -161,6 +161,7 @@ typedef struct {
     uint32_t        open_anim_create_tick; /* tick at window creation (timeout guard) */
     uint8_t         open_anim_pending;     /* waiting for first frame present */
     uint8_t         hover_anim[3];   /* 0..4 smooth bead hover progress */
+    uint8_t         hide_cursor;     /* 1 = hide OS pointer over client area */
     uint32_t        create_seq;      /* unique per window instance (GPU token) */
     pxe_event_t     ev_queue[WM_EV_QUEUE_CAP];
     int             ev_head;
@@ -4513,10 +4514,77 @@ static void wm_push_ime_commit(wm_dyn_win_t* dw, const char* utf8) {
     }
 }
 
+static int wm_translate_input_key(int key) {
+    if (key == INPUT_CODE_ENTER) return PXE_KEY_ENTER;
+    if (key >= INPUT_CODE_UP && key <= INPUT_CODE_DELETE) {
+        return PXE_KEY_UP + (key - INPUT_CODE_UP);
+    }
+    switch (key) {
+        case INPUT_CODE_F1:  return PXE_KEY_F1;
+        case INPUT_CODE_F2:  return PXE_KEY_F2;
+        case INPUT_CODE_F3:  return PXE_KEY_F3;
+        case INPUT_CODE_F4:  return PXE_KEY_F4;
+        case INPUT_CODE_F5:  return PXE_KEY_F5;
+        case INPUT_CODE_F6:  return PXE_KEY_F6;
+        case INPUT_CODE_F7:  return PXE_KEY_F7;
+        case INPUT_CODE_F8:  return PXE_KEY_F8;
+        case INPUT_CODE_F9:  return PXE_KEY_F9;
+        case INPUT_CODE_F10: return PXE_KEY_F10;
+        case INPUT_CODE_F11: return PXE_KEY_F11;
+        case INPUT_CODE_F12: return PXE_KEY_F12;
+        case INPUT_CODE_KP0: return PXE_KEY_KP0;
+        case INPUT_CODE_KP1: return PXE_KEY_KP1;
+        case INPUT_CODE_KP2: return PXE_KEY_KP2;
+        case INPUT_CODE_KP3: return PXE_KEY_KP3;
+        case INPUT_CODE_KP4: return PXE_KEY_KP4;
+        case INPUT_CODE_KP5: return PXE_KEY_KP5;
+        case INPUT_CODE_KP6: return PXE_KEY_KP6;
+        case INPUT_CODE_KP7: return PXE_KEY_KP7;
+        case INPUT_CODE_KP8: return PXE_KEY_KP8;
+        case INPUT_CODE_KP9: return PXE_KEY_KP9;
+        default: return key;
+    }
+}
+
+void wm_handle_key_up(int key) {
+    if (desktop_focused) return;
+    int active_win = top_visible_win_id();
+    if (active_win < WM_DYN_BASE || active_win >= WM_DYN_BASE + WM_DYN_MAX) return;
+    wm_dyn_win_t* dw = &g_dyn_wins[active_win - WM_DYN_BASE];
+    if (!dw->used || dw->shaded) return;
+    int pxe_key = wm_translate_input_key(key);
+    int mods = (keyboard_get_ctrl() ? PXE_MOD_CTRL : 0) |
+               (keyboard_get_shift() ? PXE_MOD_SHIFT : 0) |
+               (keyboard_get_alt() ? PXE_MOD_ALT : 0);
+    pxe_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = PXE_EV_KEY_UP;
+    ev.win_id = dw->win_id;
+    ev.key = pxe_key;
+    ev.modifiers = (uint32_t)mods;
+    wm_dyn_push_event(dw, &ev);
+}
+
+int wm_should_hide_cursor(int mx, int my) {
+    if (desktop_focused || menu_open || wm_is_dragging()) return 0;
+    int active_win = top_visible_win_id();
+    if (active_win < WM_DYN_BASE || active_win >= WM_DYN_BASE + WM_DYN_MAX) return 0;
+    wm_dyn_win_t* dw = &g_dyn_wins[active_win - WM_DYN_BASE];
+    if (!dw->used || dw->shaded || !dw->hide_cursor) return 0;
+    int ocx = 0, ocy = 0;
+    win_client_origin(dw, &ocx, &ocy);
+    if (mx >= ocx && mx < ocx + dw->client_w &&
+        my >= ocy && my < ocy + dw->client_h) {
+        return 1;
+    }
+    return 0;
+}
+
 void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_release)
 {
     static int last_processed_tick = 0;
     static int last_status_tick = -1;
+    static int last_focus_dyn = -1;
     static net_info_t net_state;
     /* First LFB push has already happened when the main loop calls us. */
     if (g_first_frame_drawn && !g_first_frame_notified) {
@@ -4529,9 +4597,41 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
     g_mouse_x = mx;
     g_mouse_y = my;
     if (mb_press || mb_release) g_click_full_refresh_pending = 1;
+
+    /* Deliver focus gained / lost transitions to dynamic PXE windows. */
+    {
+        int cur_focus = desktop_focused ? -1 : top_visible_win_id();
+        if (cur_focus < WM_DYN_BASE || cur_focus >= WM_DYN_BASE + WM_DYN_MAX) {
+            cur_focus = -1;
+        }
+        if (cur_focus != last_focus_dyn) {
+            if (last_focus_dyn >= WM_DYN_BASE && last_focus_dyn < WM_DYN_BASE + WM_DYN_MAX) {
+                wm_dyn_win_t* old_dw = &g_dyn_wins[last_focus_dyn - WM_DYN_BASE];
+                if (old_dw->used) {
+                    pxe_event_t fev;
+                    memset(&fev, 0, sizeof(fev));
+                    fev.type = PXE_EV_FOCUS_LOST;
+                    fev.win_id = old_dw->win_id;
+                    wm_dyn_push_event(old_dw, &fev);
+                }
+            }
+            if (cur_focus >= WM_DYN_BASE && cur_focus < WM_DYN_BASE + WM_DYN_MAX) {
+                wm_dyn_win_t* new_dw = &g_dyn_wins[cur_focus - WM_DYN_BASE];
+                if (new_dw->used) {
+                    pxe_event_t fev;
+                    memset(&fev, 0, sizeof(fev));
+                    fev.type = PXE_EV_FOCUS_GAINED;
+                    fev.win_id = new_dw->win_id;
+                    wm_dyn_push_event(new_dw, &fev);
+                }
+            }
+            last_focus_dyn = cur_focus;
+        }
+    }
+
     /* Tier 2 owns the only visible scanout, so its GPU frame draws the
      * software cursor.  Schedule a new GPU frame whenever the pointer moves. */
-    if (wm_gpu_compositor_set_cursor(mx, my, 1) &&
+    if (wm_gpu_compositor_set_cursor(mx, my, !wm_should_hide_cursor(mx, my)) &&
         wm_gpu_compositor_is_active()) {
         g_gpu_client_dirty = 1;
     }
@@ -5248,7 +5348,9 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
                 ev.buttons = (uint32_t)mb_release;
                 wm_dyn_push_event(dw, &ev);
             }
-            g_pxe_capture_win = -1;
+            if (mb == 0) {
+                g_pxe_capture_win = -1;
+            }
         }
     }
 
@@ -5496,20 +5598,7 @@ void wm_update(unsigned char* v, int mx, int my, int mb, int mb_press, int mb_re
         if (active_win >= WM_DYN_BASE && active_win < WM_DYN_BASE + WM_DYN_MAX) {
             wm_dyn_win_t* dw = &g_dyn_wins[active_win - WM_DYN_BASE];
             if (dw->used && !dw->shaded) {
-                int pxe_key = key;
-                if (pxe_key == INPUT_CODE_ENTER) {
-                    pxe_key = PXE_KEY_ENTER;
-                } else if (pxe_key == INPUT_CODE_F2) {
-                    pxe_key = PXE_KEY_F2;
-                } else if (pxe_key == INPUT_CODE_F5) {
-                    pxe_key = PXE_KEY_F5;
-                } else if (pxe_key == INPUT_CODE_F10) {
-                    pxe_key = PXE_KEY_F10;
-                } else if (pxe_key == INPUT_CODE_F11) {
-                    pxe_key = PXE_KEY_F11;
-                } else if (pxe_key >= INPUT_CODE_UP && pxe_key <= INPUT_CODE_DELETE) {
-                    pxe_key = PXE_KEY_UP + (pxe_key - INPUT_CODE_UP);
-                }
+                int pxe_key = wm_translate_input_key(key);
                 int mods = (keyboard_get_ctrl() ? PXE_MOD_CTRL : 0) |
                            (keyboard_get_shift() ? PXE_MOD_SHIFT : 0) |
                            (keyboard_get_alt() ? PXE_MOD_ALT : 0);
@@ -6467,6 +6556,12 @@ int wm_pxe_win_set_state(uint32_t owner_pid, int win_id, int state) {
         int cur = (int)dw->win_state;
         wm_irq_restore(flags);
         return cur;
+    }
+    if (state == PXE_WIN_STATE_CURSOR_HIDE || state == PXE_WIN_STATE_CURSOR_SHOW) {
+        dw->hide_cursor = (state == PXE_WIN_STATE_CURSOR_HIDE) ? 1u : 0u;
+        g_pxe_present_dirty = 1;
+        wm_irq_restore(flags);
+        return 0;
     }
     if (state != PXE_WIN_STATE_NORMAL && state != PXE_WIN_STATE_MAXIMIZED &&
         state != PXE_WIN_STATE_FULLSCREEN) {

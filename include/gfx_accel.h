@@ -63,5 +63,7 @@ const pdv_dwm_ops_t* gfx_accel_get_dwm_ops(void);
 uint32_t     gfx_accel_get_dwm_caps(void);
 int          gfx_accel_has_dwm_blur(void);
 int          gfx_accel_dwm_has_faulted(void);
+void         gfx_accel_panic_restore(void);
+void         gfx_accel_panic_flush(void);
 
 #endif

@@ -19,6 +19,7 @@ bool log_is_full_mode(void);
 int log_get_count(void);
 const char* log_get_line(int index);
 void log_dump_recent(int count);
+int log_ring_peek_tail_lines(char out[][160], int max_lines);
 
 uint32_t log_ring_pending(void);
 uint32_t log_ring_peek(uint8_t* dst, uint32_t max_bytes,
@@ -30,6 +31,7 @@ void log_disk_poll(void);
 void log_disk_flush(void);
 void log_disk_notify_urgent(void);
 void log_disk_shutdown(void);
+bool log_disk_is_flushing(void);
 bool log_disk_is_protected_path(const char* path, bool include_dir);
 
 #ifndef klog_info

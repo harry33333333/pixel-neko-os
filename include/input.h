@@ -24,6 +24,24 @@
 #define INPUT_CODE_F5          0x100A
 #define INPUT_CODE_F10         0x100B
 #define INPUT_CODE_F11         0x100C
+#define INPUT_CODE_F1          0x100D
+#define INPUT_CODE_F3          0x100E
+#define INPUT_CODE_F4          0x100F
+#define INPUT_CODE_F6          0x1010
+#define INPUT_CODE_F7          0x1011
+#define INPUT_CODE_F8          0x1012
+#define INPUT_CODE_F9          0x1013
+#define INPUT_CODE_F12         0x1014
+#define INPUT_CODE_KP0         0x1015
+#define INPUT_CODE_KP1         0x1016
+#define INPUT_CODE_KP2         0x1017
+#define INPUT_CODE_KP3         0x1018
+#define INPUT_CODE_KP4         0x1019
+#define INPUT_CODE_KP5         0x101A
+#define INPUT_CODE_KP6         0x101B
+#define INPUT_CODE_KP7         0x101C
+#define INPUT_CODE_KP8         0x101D
+#define INPUT_CODE_KP9         0x101E
 
 #define INPUT_MOUSE_LEFT      0x01
 #define INPUT_MOUSE_RIGHT     0x02

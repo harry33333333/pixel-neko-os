@@ -210,6 +210,9 @@ compile_c "$SDK/libpxe/runtime_r3.c" runtime_r3_posix.o \
     -Dcalloc=__pxe_rt_calloc -Drealloc=__pxe_rt_realloc
 compile_c "$SDK/libpxe/thread.c" thread_posix.o
 compile_c "$SDK/libpxe/gfx.c" gfx_posix.o
+compile_c "$SDK/libpxe/gfx_blit_sse2.c" gfx_blit_sse2_posix.o
+compile_c "$SDK/libpxe/file_dialog.c" file_dialog_posix.o
+compile_c "$SDK/libpxe/theme.c" theme_posix.o
 
 FT_DIR="$SDK/../third_party/freetype"
 FT_FLAGS=(
@@ -263,7 +266,7 @@ rm -f "$LIBDIR/libpxec.a" "$OBJ/libpxec_out.a"
 MRI="$OBJ/libpxec.mri"
 {
     echo "CREATE libpxec_out.a"
-    for o in pxe_posix.o compiler_rt.o pthread.o bsdsock.o runtime_r3_posix.o thread_posix.o gfx_posix.o gfx_ttf_posix.o ft_base_posix.o ft_init_posix.o ft_bitmap_posix.o ft_truetype_posix.o ft_sfnt_posix.o ft_smooth_posix.o ft_autofit_posix.o ft_system_posix.o ft_setjmp_posix.o str_posix.o; do
+    for o in pxe_posix.o compiler_rt.o pthread.o bsdsock.o runtime_r3_posix.o thread_posix.o gfx_posix.o gfx_blit_sse2_posix.o file_dialog_posix.o theme_posix.o gfx_ttf_posix.o ft_base_posix.o ft_init_posix.o ft_bitmap_posix.o ft_truetype_posix.o ft_sfnt_posix.o ft_smooth_posix.o ft_autofit_posix.o ft_system_posix.o ft_setjmp_posix.o str_posix.o; do
         echo "ADDMOD $o"
     done
     echo "ADDLIB picolibc_pxe.a"

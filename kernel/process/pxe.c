@@ -1029,6 +1029,9 @@ int pxe_kern_audio_get_status(pxe_audio_status_t* out) {
 static uint32_t g_audio_owner_pid = 0;
 
 void pxe_audio_on_process_exit(uint32_t pid) {
+    if (pid != 0) {
+        audio_ch_close_for_pid(pid);
+    }
     if (pid != 0 && g_audio_owner_pid == pid) {
         g_audio_owner_pid = 0;
         audio_stop();
@@ -1096,6 +1099,44 @@ int pxe_kern_audio_cmd(int cmd, int arg, const char* path, void* io_buf) {
             if (!out) return -1;
             audio_timing_t kt;
             int rc = audio_get_timing(&kt);
+            if (rc < 0) return rc;
+            memset(out, 0, sizeof(*out));
+            out->played_frames  = kt.played_frames;
+            out->played_us      = kt.played_us;
+            out->monotonic_ns   = kt.monotonic_ns;
+            out->sample_rate    = kt.sample_rate;
+            out->queued_bytes   = kt.queued_bytes;
+            out->queued_us      = kt.queued_us;
+            out->dma_latency_us = kt.dma_latency_us;
+            out->queue_capacity = kt.queue_capacity;
+            out->underrun_count = kt.underrun_count;
+            out->state          = kt.state;
+            return 0;
+        }
+        case PXE_AUD_CH_OPEN: {
+            const pxe_audio_stream_cfg_t* cfg = (const pxe_audio_stream_cfg_t*)io_buf;
+            if (!cfg) return -1;
+            return audio_ch_open(process_current_pid(), cfg->sample_rate,
+                                 cfg->channels, cfg->bit_depth, cfg->low_latency);
+        }
+        case PXE_AUD_CH_WRITE: {
+            const pxe_pcm_chunk_t* ch = (const pxe_pcm_chunk_t*)io_buf;
+            if (!ch || !ch->samples || ch->sample_count == 0) return -1;
+            return audio_ch_write(process_current_pid(), arg, ch->samples, ch->sample_count);
+        }
+        case PXE_AUD_CH_CLOSE:
+            return audio_ch_close(process_current_pid(), arg);
+        case PXE_AUD_CH_SET_VOLUME: {
+            int ch_id = (arg >> 16) & 0xFFFF;
+            int vol   = arg & 0xFF;
+            int muted = (arg >> 8) & 0x1;
+            return audio_ch_set_volume(process_current_pid(), ch_id, vol, muted);
+        }
+        case PXE_AUD_CH_GET_TIMING: {
+            pxe_audio_timing_t* out = (pxe_audio_timing_t*)io_buf;
+            if (!out) return -1;
+            audio_timing_t kt;
+            int rc = audio_ch_get_timing(process_current_pid(), arg, &kt);
             if (rc < 0) return rc;
             memset(out, 0, sizeof(*out));
             out->played_frames  = kt.played_frames;

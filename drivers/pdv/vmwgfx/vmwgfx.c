@@ -1891,6 +1891,16 @@ static int vmware_svga_get_current_refresh_hz(void) {
     return g_refresh_hz > 0 ? g_refresh_hz : 60;
 }
 
+static void vmware_svga_panic_restore_scanout(void) {
+    if (!g_active) return;
+    /* Ensure SVGA output is unblanked and flush the primary LFB view. */
+    svga_write_reg(SVGA_REG_ENABLE, SVGA_REG_ENABLE_ENABLE);
+    svga_write_reg(SVGA_REG_CURSOR_ON, SVGA_CURSOR_HIDE);
+    if (g_width > 0 && g_height > 0) {
+        vmware_svga_present_rect(0, 0, g_width, g_height);
+    }
+}
+
 static const pdv_display_driver_t g_vmwgfx_drv = {
     .name                   = "VMware SVGA II",
     .priority               = 100,
@@ -1923,6 +1933,7 @@ static const pdv_display_driver_t g_vmwgfx_drv = {
     .enable_vblank_irq      = 0,
     .flip_scanout           = 0,
     .get_dwm_ops            = vmware_svga_get_dwm_ops,
+    .panic_restore_scanout  = vmware_svga_panic_restore_scanout,
 };
 
 int pdv_driver_entry(const pdv_kernel_api_t* kapi) {

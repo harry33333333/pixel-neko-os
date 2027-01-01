@@ -216,17 +216,34 @@ uint64_t ipc_shm_size(uint64_t shm_id) {
 
 int64_t ipc_shm_attach(process_t* process, uint64_t shm_id) {
     if (!process) return -NEKO_EINVAL;
-    ipc_shm_t* shm = find_shm(shm_id);
-    if (!shm) return -NEKO_ENOENT;
 
-    uint64_t virt = NEKO_SHM_BASE + shm_id * NEKO_SHM_STRIDE;
+    uint64_t flags = spin_lock_irqsave(&g_ipc_lock);
+    ipc_shm_t* shm = find_shm(shm_id);
+    if (!shm && shm_id >= 0x100ULL) {
+        /* Dynamic user-space keyed shared memory (1 page = 4 KiB) for
+         * inter-process tools such as pvz.pxe <-> pvz_trainer.pxe. */
+        if (create_shm(shm_id, PAGE_SIZE)) {
+            shm = find_shm(shm_id);
+        }
+    }
+    if (!shm) {
+        spin_unlock_irqrestore(&g_ipc_lock, flags);
+        return -NEKO_ENOENT;
+    }
+    uint32_t slot = (uint32_t)(shm - g_shm_regions);
+    phys_addr_t phys = shm->phys;
+    uint64_t size = shm->size;
+    spin_unlock_irqrestore(&g_ipc_lock, flags);
+
+    uint64_t va_index = (shm_id < 0x100ULL) ? shm_id : (16ULL + (uint64_t)slot);
+    uint64_t virt = NEKO_SHM_BASE + va_index * NEKO_SHM_STRIDE;
     if (virt >= NEKO_USER_LIMIT ||
-        shm->size > NEKO_USER_LIMIT - virt) {
+        size > NEKO_USER_LIMIT - virt) {
         return -NEKO_EINVAL;
     }
 
     if (!process_user_phys(process, virt)) {
-        if (!process_map_shared(process, shm->phys, virt, shm->size)) {
+        if (!process_map_shared(process, phys, virt, size)) {
             return -NEKO_ENOMEM;
         }
     }

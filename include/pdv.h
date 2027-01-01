@@ -25,6 +25,7 @@ int pdv_load_file(const char* vfs_path, bool safe_mode, bool check_hw_match);
 int pdv_autoload_boot_drivers(bool safe_mode, bool skip_all);
 int pdv_get_loaded_count(void);
 const pdv_module_info_t* pdv_get_loaded_info(int index);
+bool pdv_find_by_addr_lockless(uint64_t addr, char* out_name, size_t cap, uint64_t* out_base);
 
 /* Subsystem registration hooks implemented in gfx_accel.c and audio.c */
 int  gfx_accel_register_pdv_driver(const pdv_display_driver_t* drv);

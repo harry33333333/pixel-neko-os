@@ -774,3 +774,26 @@ int gfx_accel_dwm_has_faulted(void) {
     }
     return 0;
 }
+
+void gfx_accel_panic_restore(void) {
+    if (!g_initialized || !g_active_drv) return;
+    if (g_active_drv->panic_restore_scanout) {
+        g_active_drv->panic_restore_scanout();
+    } else if (g_active_drv->flip_scanout) {
+        (void)g_active_drv->flip_scanout(0ULL);
+    }
+    if (g_active_drv->set_cursor) {
+        (void)g_active_drv->set_cursor(0, 0, 0);
+    }
+}
+
+void gfx_accel_panic_flush(void) {
+    boot_framebuffer_flush();
+    if (g_initialized && g_active_drv && g_active_drv->present_rect) {
+        int w = (int)g_main_surface.width;
+        int h = (int)g_main_surface.height;
+        if (w > 0 && h > 0) {
+            g_active_drv->present_rect(0, 0, w, h);
+        }
+    }
+}

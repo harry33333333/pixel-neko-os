@@ -1848,6 +1848,19 @@ static const char* nvidia_g7x_get_status(void) { return g_status; }
 static unsigned int nvidia_g7x_get_vram_size(void) { return g_vram_size; }
 static const pdv_dwm_ops_t* nvidia_g7x_get_dwm_ops(void) { return nv43_3d_get_ops(); }
 
+static void nvidia_g7x_panic_restore_scanout(void) {
+    if (!g_active || !g_regs || g_is_pascal_nvdisplay) return;
+    /* Lockless direct MMIO restore to VRAM offset 0 so boot_framebuffer
+     * writes are immediately scanned out even if Tier 2 3D flipped pages. */
+    if (g_nv43.eligible) {
+        nv43_3d_restore_scanout();
+        g_nv43_3d.front_off = NV43_3D_FRONT_OFF;
+    } else {
+        nvidia_pcrtc_write(NV_CRTC_START_REG, 0U);
+        (void)nvidia_pcrtc_read(NV_CRTC_START_REG);
+    }
+}
+
 static void nvidia_g7x_present_rect(int x, int y, int width, int height) {
     (void)x;
     (void)y;
@@ -2035,6 +2048,7 @@ static pdv_display_driver_t g_nvg7x_drv = {
     .enable_vblank_irq      = nvidia_g7x_enable_vblank_irq,
     .flip_scanout           = nvidia_g7x_flip_scanout,
     .get_dwm_ops            = nvidia_g7x_get_dwm_ops,
+    .panic_restore_scanout  = nvidia_g7x_panic_restore_scanout,
 };
 
 int pdv_driver_entry(const pdv_kernel_api_t* kapi) {

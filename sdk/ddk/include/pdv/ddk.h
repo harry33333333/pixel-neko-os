@@ -360,6 +360,8 @@ typedef struct {
     int          (*flip_scanout)(uint64_t fb_offset_bytes);
     /* Optional GPU DWM compositor ops (tail-appended, NULL when absent) */
     const pdv_dwm_ops_t* (*get_dwm_ops)(void);
+    /* Optional lockless emergency scanout restore for panic screen (tail-appended) */
+    void (*panic_restore_scanout)(void);
 } pdv_display_driver_t;
 
 typedef struct {

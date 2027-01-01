@@ -380,6 +380,29 @@ void log_dump_recent(int count) {
     }
 }
 
+/* Lock-free read-only tail peek for crash dumps (safe under cli/panic). */
+int log_ring_peek_tail_lines(char out[][160], int max_lines) {
+    if (!out || max_lines <= 0) return 0;
+    int total = g_history_count;
+    if (total < 0) total = 0;
+    if (total > LOG_HISTORY_LINES) total = LOG_HISTORY_LINES;
+    int want = total < max_lines ? total : max_lines;
+    int start = total - want;
+    int next = g_history_next;
+    if (next < 0 || next >= LOG_HISTORY_LINES) next = 0;
+    int first = (next - total + LOG_HISTORY_LINES) % LOG_HISTORY_LINES;
+    for (int i = 0; i < want; i++) {
+        const char* src = g_history[(first + start + i) % LOG_HISTORY_LINES];
+        int j = 0;
+        while (src[j] && j < 159) {
+            out[i][j] = src[j];
+            j++;
+        }
+        out[i][j] = '\0';
+    }
+    return want;
+}
+
 uint32_t log_ring_pending(void) {
     uint64_t flags = log_irq_save();
     uint32_t pending = g_disk_tail - g_disk_head;

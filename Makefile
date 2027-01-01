@@ -6,12 +6,12 @@ LD ?= ld
 NASM ?= nasm
 USER_CC ?= gcc
 PYTHON3 ?= python3
-PIXEL_NEKO_BUILD_NUMBER ?= 454
-PIXEL_NEKO_BUILD_SUFFIX ?= b
+PIXEL_NEKO_BUILD_NUMBER ?= 475
+PIXEL_NEKO_BUILD_SUFFIX ?= a
 
 # Compiler Flags adhering to Plan Section 9.1
 CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
-          -mgeneral-regs-only -fno-asynchronous-unwind-tables \
+          -mgeneral-regs-only -fno-omit-frame-pointer -fno-asynchronous-unwind-tables \
           -ffreestanding -nostdlib -nostartfiles \
           -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
           -std=gnu11 -O2 -Wall -Wextra \
@@ -67,6 +67,8 @@ C_SRCS   = kernel/core/main.c \
            kernel/core/string.c \
            kernel/core/utf8.c \
            kernel/core/panic.c \
+           kernel/core/symtab.c \
+           kernel/core/crash_dump.c \
            kernel/core/spinlock.c \
            kernel/core/random.c \
            arch/x86_64/cpu.c \
@@ -177,7 +179,7 @@ USER_OBJS = $(USER_OBJ_DIR)/start.o \
 
 # Standalone Loadable Drivers (*.pdv in PDEVICE\)
 PDV_CFLAGS ?= -m64 -march=core2 -mcmodel=kernel -mno-red-zone \
-              -mgeneral-regs-only -fno-asynchronous-unwind-tables \
+              -mgeneral-regs-only -fno-omit-frame-pointer -fno-asynchronous-unwind-tables \
               -ffreestanding -nostdlib -nostartfiles \
               -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
               -std=gnu11 -O2 -Wall -Wextra -Isdk/ddk/include
@@ -189,7 +191,7 @@ PDV_TARGETS = $(patsubst %,$(PDV_OUT_DIR)/%.pdv,$(PDV_DRIVERS))
 
 # Native PXE SDK and optional developer examples
 PXE_OUT_DIR = build/pxe_examples
-PXE_EXAMPLES = $(PXE_OUT_DIR)/hello.pxe
+PXE_EXAMPLES = $(PXE_OUT_DIR)/hello.pxe $(PXE_OUT_DIR)/sdl_demo.pxe
 PXE_SDK_STAMP = build/pxe_sdk.stamp
 PXE_SDK_DEPS = sdk/pxe_app.mk \
                include/neko_abi.h \
@@ -197,8 +199,9 @@ PXE_SDK_DEPS = sdk/pxe_app.mk \
                sdk/crt/pxe_pie.ld \
                sdk/libpxe/runtime_r3.c sdk/libpxe/runtime_r0.c \
                sdk/libpxe/thread.c sdk/libpxe/pthread.c sdk/libpxe/bsdsock.c \
-               sdk/libpxe/gfx.c sdk/libpxe/gfx_ttf.c sdk/libpxe/file_dialog.c sdk/libpxe/str.c \
+               sdk/libpxe/gfx.c sdk/libpxe/gfx_blit_sse2.c sdk/libpxe/gfx_ttf.c sdk/libpxe/file_dialog.c sdk/libpxe/str.c \
                sdk/libpxe/theme.c sdk/include/pxe/theme.h sdk/include/pxe/file_dialog.h \
+               $(wildcard sdk/libsdl_pxe/include/SDL3/*.h sdk/libsdl_pxe/src/*.[ch]) \
                include/font_ttf_engine.h include/font_gamma_lut.h \
                third_party/freetype/neko/ftsystem_neko.c \
                third_party/freetype/neko/ft_setjmp_x64.asm \
@@ -219,6 +222,15 @@ GAMES_OUT_DIR = build/games
 GAME_PXE_NAMES = puzzle solitaire gomoku aerochess 2048 minesweeper othello
 GAME_PXE_TARGETS = $(patsubst %,$(GAMES_OUT_DIR)/%.pxe,$(GAME_PXE_NAMES))
 
+# Optional Plants vs. Zombies 64-bit port (private Git Submodule games/pvz).
+# Default BUILD_PVZ=0 keeps public/open-source builds clean without submodule access.
+BUILD_PVZ ?= 0
+ifeq ($(BUILD_PVZ),1)
+  ifneq ($(wildcard games/pvz/Makefile),)
+    GAME_PXE_TARGETS += $(GAMES_OUT_DIR)/pvz.pxe $(GAMES_OUT_DIR)/pvz_trainer.pxe
+  endif
+endif
+
 # Object Files
 ASM_OBJS = $(ASM_SRCS:.asm=.o)
 C_OBJS   = $(C_SRCS:.c=.o) $(UACPI_SRCS:.c=.o) $(FREETYPE_SRCS:.c=.o)
@@ -226,10 +238,11 @@ USER_EMBED_OBJ = bin/userland/init_elf.o
 OBJS     = $(ASM_OBJS) $(C_OBJS) $(USER_EMBED_OBJ)
 
 TARGET   = bin/kernel.elf
+SYMTAB_TARGET = bin/KERNEL.SYM
 
 .PHONY: all pdv pxe-sdk pxe-examples apps games iso clean version
 
-all: version $(TARGET) $(PDV_TARGETS) $(APPS_PXE_TARGETS) $(GAME_PXE_TARGETS)
+all: version $(TARGET) $(SYMTAB_TARGET) $(PDV_TARGETS) $(APPS_PXE_TARGETS) $(GAME_PXE_TARGETS)
 
 pdv: $(PDV_TARGETS)
 
@@ -252,6 +265,14 @@ $(PXE_OUT_DIR)/hello.pxe: $(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
                           sdk/examples/hello_gui/Makefile
 	$(MAKE) -C sdk/examples/hello_gui \
 		OBJ_DIR="$(abspath $(PXE_OUT_DIR)/obj_hello)" \
+		OUT_DIR="$(abspath $(PXE_OUT_DIR))"
+
+$(PXE_OUT_DIR)/sdl_demo.pxe: $(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
+                             sdk/examples/sdl_demo/sdl_demo.c \
+                             sdk/examples/sdl_demo/sdl_demo.pxi \
+                             sdk/examples/sdl_demo/Makefile
+	$(MAKE) -C sdk/examples/sdl_demo \
+		OBJ_DIR="$(abspath $(PXE_OUT_DIR)/obj_sdl_demo)" \
 		OUT_DIR="$(abspath $(PXE_OUT_DIR))"
 
 define BUILD_BUILTIN_APP
@@ -298,11 +319,25 @@ endef
 
 $(foreach game,solitaire gomoku aerochess 2048 minesweeper othello,$(eval $(call BUILD_GAME_APP,$(game))))
 
+ifeq ($(BUILD_PVZ),1)
+ifneq ($(wildcard games/pvz/Makefile),)
+$(GAMES_OUT_DIR)/pvz.pxe $(GAMES_OUT_DIR)/pvz_trainer.pxe &: $(PXE_SDK_STAMP) sdk/tools/mkpxe.py \
+                                                             $(wildcard games/pvz/Makefile games/pvz/*.pxi \
+                                                             games/pvz/platform/pixel_neko/* \
+                                                             games/pvz/trainer/*)
+	@mkdir -p $(GAMES_OUT_DIR)
+	$(MAKE) -C games/pvz \
+		OBJ_DIR="$(abspath $(GAMES_OUT_DIR)/obj_pvz)" \
+		OUT_DIR="$(abspath $(GAMES_OUT_DIR))" \
+		SDK_DIR="$(abspath sdk)"
+endif
+endif
+
 # Generate the version header before objects that consume it, also under make -j.
 include/version.h: version
 	@test -f $@
 
-kernel/core/main.o kernel/process/pxe.o kernel/splash.o wm/wm.o: include/version.h
+kernel/core/main.o kernel/core/panic.o kernel/core/crash_dump.o kernel/process/pxe.o kernel/splash.o wm/wm.o: include/version.h
 wm/theme.o wm/wm.o wm/wallpaper.o kernel/ui_settings.o kernel/process/pxe.o: include/wm_theme.h include/settings.h
 wm/theme.o wm/theme_assets.o wm/theme_neko.o wm/wm.o wm/compositor_gpu.o: include/wm_theme_assets.h include/compositor_cpu.h include/compositor_gpu.h include/wm_theme_neko.h include/wallpaper.h
 
@@ -378,6 +413,9 @@ $(TARGET): $(OBJS) link64.ld
 	@mkdir -p bin
 	$(LD) $(LDFLAGS) -o $(TARGET) $(OBJS)
 	@echo "Kernel successfully linked: $(TARGET)"
+
+$(SYMTAB_TARGET): $(TARGET) scripts/gen_symtab.py
+	$(PYTHON3) scripts/gen_symtab.py $(TARGET) $(SYMTAB_TARGET)
 
 iso: all
 	@bash scripts/make_iso.sh

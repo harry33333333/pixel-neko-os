@@ -112,6 +112,16 @@ uint64_t pxe_get_time_ns(void) {
     return (uint64_t)_pxe_syscall0(NEKO_SYSCALL_GET_TIME_NS);
 }
 
+uint64_t pxe_get_ticks_ms(void) {
+    return pxe_get_time_ns() / 1000000ULL;
+}
+
+void* pxe_shm_attach(uint64_t shm_id) {
+    long rc = _pxe_syscall1(NEKO_SYSCALL_SHM_ATTACH, (long)shm_id);
+    if (rc < 0) return NULL;
+    return (void*)(uintptr_t)rc;
+}
+
 int pxe_spawn(const char* path, int argc, const char* const* argv) {
     return (int)_pxe_syscall3(NEKO_SYSCALL_SPAWN, (long)path, (long)argc, (long)argv);
 }
@@ -570,6 +580,11 @@ int pxe_win_get_state(int win_id) {
     return (int)_pxe_syscall2(NEKO_SYSCALL_WIN_SET_STATE, (long)win_id, (long)PXE_WIN_STATE_QUERY);
 }
 
+int pxe_win_set_cursor_visible(int win_id, int visible) {
+    int op = visible ? PXE_WIN_STATE_CURSOR_SHOW : PXE_WIN_STATE_CURSOR_HIDE;
+    return (int)_pxe_syscall2(NEKO_SYSCALL_WIN_SET_STATE, (long)win_id, (long)op);
+}
+
 /* =========================================================================
  * Phase 2: full-duplex socket and network control API
  * ========================================================================= */
@@ -900,6 +915,41 @@ void pxe_audio_stream_flush(void) {
 
 int pxe_audio_get_timing(pxe_audio_timing_t* out_timing) {
     return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_GET_TIMING, 0, 0, (long)out_timing);
+}
+
+int pxe_audio_ch_open(int sample_rate, int channels, int bit_depth, int low_latency) {
+    pxe_audio_stream_cfg_t cfg;
+    cfg.sample_rate = sample_rate;
+    cfg.channels    = channels;
+    cfg.bit_depth   = bit_depth;
+    cfg.low_latency = low_latency;
+    return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_CH_OPEN, 0, 0, (long)&cfg);
+}
+
+int pxe_audio_ch_write(int ch_id, const void* samples, uint32_t frame_count) {
+    pxe_pcm_chunk_t chunk;
+    chunk.samples      = samples;
+    chunk.sample_count = frame_count;
+    chunk.src_rate     = 44100;
+    chunk.src_channels = 2;
+    chunk.src_bits     = 16;
+    chunk.src_float    = 0;
+    return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_CH_WRITE, (long)ch_id, 0, (long)&chunk);
+}
+
+int pxe_audio_ch_close(int ch_id) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_CH_CLOSE, (long)ch_id, 0, 0);
+}
+
+int pxe_audio_ch_set_volume(int ch_id, int volume, int muted) {
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    long packed = ((long)(ch_id & 0xFFFF) << 16) | ((long)(muted ? 1 : 0) << 8) | (long)(volume & 0xFF);
+    return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_CH_SET_VOLUME, packed, 0, 0);
+}
+
+int pxe_audio_ch_get_timing(int ch_id, pxe_audio_timing_t* out_timing) {
+    return (int)_pxe_syscall4(NEKO_SYSCALL_AUDIO_CMD, PXE_AUD_CH_GET_TIMING, (long)ch_id, 0, (long)out_timing);
 }
 
 /* =========================================================================

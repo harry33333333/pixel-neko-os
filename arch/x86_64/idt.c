@@ -1,6 +1,8 @@
 #include "idt.h"
 #include "gdt.h"
 #include "panic.h"
+#include "crash_dump.h"
+#include "symtab.h"
 #include "log.h"
 #include "string.h"
 #include "syscall.h"
@@ -245,7 +247,9 @@ trap_frame_t* c_exception_handler(trap_frame_t* frame) {
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
         }
         process_t* proc = process_current();
+        thread_t* thr = process_current_thread();
         uint32_t pid = proc ? proc->pid : 0;
+        uint64_t tid = thr ? thr->tid : 0;
         char app_name[32];
         memset(app_name, 0, sizeof(app_name));
         if (proc && proc->name[0]) {
@@ -253,13 +257,44 @@ trap_frame_t* c_exception_handler(trap_frame_t* frame) {
         } else {
             strcpy(app_name, "user");
         }
-        log_printf("[TRAP ] Ring 3 fault in PID %u (%s): %s (#%llu err=0x%llx RIP=0x%016llx RSP=0x%016llx CR2=0x%016llx)\n",
-                   pid, app_name, name,
+        char pf_dec[64];
+        pf_dec[0] = '\0';
+        if (frame->int_no == 14) {
+            crash_decode_pf_error(frame->err_code, pf_dec, sizeof(pf_dec));
+        }
+        log_printf("[TRAP ] Ring 3 fault in PID %u TID %llu (%s): %s (#%llu err=0x%llx %s RIP=0x%016llx RSP=0x%016llx RBP=0x%016llx CR2=0x%016llx)\n",
+                   pid, (unsigned long long)tid, app_name, name,
                    (unsigned long long)frame->int_no,
                    (unsigned long long)frame->err_code,
+                   pf_dec,
                    (unsigned long long)frame->rip,
                    (unsigned long long)frame->rsp,
+                   (unsigned long long)frame->rbp,
                    (unsigned long long)cr2);
+
+        uint64_t bt_addrs[NEKO_SYMTAB_MAX_BACKTRACE];
+        int bt_count = 0;
+        if (proc && proc->pml4) {
+            bt_count = panic_unwind_frames(frame->rip, frame->rbp, frame->rsp,
+                                           proc->pml4, true,
+                                           bt_addrs, NEKO_SYMTAB_MAX_BACKTRACE);
+            for (int i = 0; i < bt_count; i++) {
+                sym_result_t sr;
+                char sbuf[128];
+                symtab_resolve(bt_addrs[i], app_name, &sr);
+                symtab_format(&sr, sbuf, sizeof(sbuf));
+                log_printf("[TRAP ]   #%02d  0x%016llx  %s\n",
+                           i, (unsigned long long)bt_addrs[i], sbuf);
+            }
+        }
+        char dump_path[112];
+        if (crash_dump_write_user_fault(frame, name, pid, tid, app_name,
+                                        proc ? proc->exe_path : "",
+                                        cr2, bt_addrs, bt_count,
+                                        dump_path, sizeof(dump_path))) {
+            log_printf("[TRAP ] Ring 3 crash dump saved: %s\n", dump_path);
+        }
+
         process_exit_current(-128 - (int)frame->int_no);
         wm_notify_app_crash(pid, app_name, name, frame->rip, cr2);
         return scheduler_reschedule_from_syscall(frame);

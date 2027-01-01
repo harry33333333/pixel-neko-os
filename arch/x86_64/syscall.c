@@ -311,7 +311,7 @@ static int64_t syscall_audio_cmd(process_t* process, trap_frame_t* frame) {
         return rc;
     }
 
-    if (cmd == PXE_AUD_FEED_PCM) {
+    if (cmd == PXE_AUD_FEED_PCM || cmd == PXE_AUD_CH_WRITE) {
         if (!user_io) return -NEKO_EINVAL;
         pxe_pcm_chunk_t uc;
         if (!process_copy_from_user(process, &uc, user_io, sizeof(uc))) {
@@ -335,15 +335,15 @@ static int64_t syscall_audio_cmd(process_t* process, trap_frame_t* frame) {
         }
         pxe_pcm_chunk_t kc = uc;
         kc.samples = ksamples;
-        int rc = pxe_kern_audio_cmd(PXE_AUD_FEED_PCM, arg, NULL, &kc);
+        int rc = pxe_kern_audio_cmd(cmd, arg, NULL, &kc);
         kfree(ksamples);
         return rc;
     }
 
-    if (cmd == PXE_AUD_GET_TIMING) {
+    if (cmd == PXE_AUD_GET_TIMING || cmd == PXE_AUD_CH_GET_TIMING) {
         if (!user_io) return -NEKO_EINVAL;
         pxe_audio_timing_t tm;
-        int rc = pxe_kern_audio_cmd(PXE_AUD_GET_TIMING, 0, NULL, &tm);
+        int rc = pxe_kern_audio_cmd(cmd, arg, NULL, &tm);
         if (rc < 0) return rc;
         if (!process_copy_to_user(process, user_io, &tm, sizeof(tm))) {
             return -NEKO_EFAULT;
@@ -351,13 +351,13 @@ static int64_t syscall_audio_cmd(process_t* process, trap_frame_t* frame) {
         return rc;
     }
 
-    if (cmd == PXE_AUD_STREAM_OPEN) {
+    if (cmd == PXE_AUD_STREAM_OPEN || cmd == PXE_AUD_CH_OPEN) {
         if (!user_io) return -NEKO_EINVAL;
         pxe_audio_stream_cfg_t cfg;
         if (!process_copy_from_user(process, &cfg, user_io, sizeof(cfg))) {
             return -NEKO_EFAULT;
         }
-        return pxe_kern_audio_cmd(PXE_AUD_STREAM_OPEN, arg, NULL, &cfg);
+        return pxe_kern_audio_cmd(cmd, arg, NULL, &cfg);
     }
 
     if (cmd == PXE_AUD_PLAY_FILE) {

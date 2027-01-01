@@ -441,6 +441,10 @@ void log_disk_shutdown(void) {
     g_log_disk_enabled = false;
 }
 
+bool log_disk_is_flushing(void) {
+    return g_log_flushing;
+}
+
 bool log_disk_is_protected_path(const char* path, bool include_dir) {
     if (!g_log_disk_enabled || !g_log_drive || !g_log_path[0] || !path) {
         return false;
@@ -473,5 +477,16 @@ bool log_disk_is_protected_path(const char* path, bool include_dir) {
     norm[pos] = '\0';
 
     if (include_dir && ascii_ieq(norm, "log")) return true;
+    /* Protect crash dumps in <sys>:\log\crash-*.dmp as well as active .log */
+    if (pos >= 14 &&
+        ascii_lower(norm[0]) == 'l' && ascii_lower(norm[1]) == 'o' &&
+        ascii_lower(norm[2]) == 'g' && norm[3] == '\\' &&
+        ascii_lower(norm[4]) == 'c' && ascii_lower(norm[5]) == 'r' &&
+        ascii_lower(norm[6]) == 'a' && ascii_lower(norm[7]) == 's' &&
+        ascii_lower(norm[8]) == 'h' && norm[9] == '-' &&
+        norm[pos - 4] == '.' && ascii_lower(norm[pos - 3]) == 'd' &&
+        ascii_lower(norm[pos - 2]) == 'm' && ascii_lower(norm[pos - 1]) == 'p') {
+        return true;
+    }
     return ascii_ieq(norm, g_log_path + 3);
 }
