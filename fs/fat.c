@@ -1361,63 +1361,64 @@ static int plain_short_name(const char* name) {
 static void make_short_alias(fat_fs_t* vol, unsigned int dir_cluster,
                              const char* long_name, unsigned char* name,
                              unsigned char* ext) {
-    char base[9];
+    char raw_base[9];
     int base_length = str_len((char*)long_name);
-    int dot = -1;
+    int first_dot = -1;
+    int last_dot = -1;
     for (int index = 0; index < base_length; index++) {
         if (long_name[index] == '.') {
-            dot = index;
-            break;
+            if (first_dot < 0) first_dot = index;
+            last_dot = index;
         }
     }
-    if (dot >= 0) base_length = dot;
+    if (first_dot >= 0) base_length = first_dot;
     int out = 0;
     for (int index = 0; index < base_length && out < 6; index++) {
         char c = long_name[index];
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
             (c >= '0' && c <= '9') || c == '-') {
             if (c >= 'a' && c <= 'z') c -= 32;
-            base[out++] = c;
+            raw_base[out++] = c;
         }
     }
-    if (out == 0) base[out++] = 'P';
+    if (out == 0) raw_base[out++] = 'P';
+
+    char ext_buf[4];
+    int ext_out = 0;
+    if (last_dot >= 0) {
+        for (int index = last_dot + 1; long_name[index] && ext_out < 3; index++) {
+            unsigned char uc = (unsigned char)long_name[index];
+            if ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                (uc >= '0' && uc <= '9') || uc == '-' || uc == '_') {
+                if (uc >= 'a' && uc <= 'z') uc -= 32;
+                ext_buf[ext_out++] = (char)uc;
+            }
+        }
+    }
 
     char candidate[13];
     file_info_t existing;
-    for (int number = 1; number < 1000; number++) {
-        int stop = out;
-        base[stop++] = '~';
-        char digits[4];
+    for (int number = 1; number < 10000; number++) {
+        char digits[6];
         int digit_count = 0;
         int value = number;
         while (value > 0) {
             digits[digit_count++] = (char)('0' + value % 10);
             value /= 10;
         }
-        while (digit_count > 0 && stop < 8) {
-            base[stop++] = digits[--digit_count];
-        }
-        while (digit_count > 0) digit_count--;
-        base[stop] = '\0';
-
+        int max_base = 8 - 1 - digit_count;
+        if (max_base < 1) max_base = 1;
+        int stop = (out < max_base) ? out : max_base;
         int position = 0;
-        for (int index = 0; base[index]; index++) candidate[position++] = base[index];
-        if (dot >= 0) {
-            int ext_out = 0;
-            char ext_buf[4];
-            for (int index = dot + 1; long_name[index] && ext_out < 3; index++) {
-                unsigned char uc = (unsigned char)long_name[index];
-                if ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
-                    (uc >= '0' && uc <= '9') || uc == '-' || uc == '_') {
-                    if (uc >= 'a' && uc <= 'z') uc -= 32;
-                    ext_buf[ext_out++] = (char)uc;
-                }
-            }
-            if (ext_out > 0) {
-                candidate[position++] = '.';
-                for (int k = 0; k < ext_out && position < 12; k++) {
-                    candidate[position++] = ext_buf[k];
-                }
+        for (int k = 0; k < stop; k++) candidate[position++] = raw_base[k];
+        candidate[position++] = '~';
+        while (digit_count > 0 && position < 8) {
+            candidate[position++] = digits[--digit_count];
+        }
+        if (ext_out > 0) {
+            candidate[position++] = '.';
+            for (int k = 0; k < ext_out && position < 12; k++) {
+                candidate[position++] = ext_buf[k];
             }
         }
         candidate[position] = '\0';
@@ -1443,11 +1444,63 @@ static unsigned int directory_last_cluster(fat_fs_t* vol,
     return cluster;
 }
 
+/* FAT spec forbids 0x00 (end-of-directory) entries before any allocated
+ * entry in a later slot/cluster.  Convert any 0x00 slots strictly preceding
+ * (stop_sector, stop_offset) (or across the whole chain if stop_sector == 0)
+ * into 0xE5 (deleted/unused) so directory scans never terminate prematurely. */
+static int clear_leading_eod_markers(fat_fs_t* vol, unsigned int dir_cluster,
+                                     unsigned int stop_sector, int stop_offset) {
+    int fixed_root = (dir_cluster == 0 && (vol->type == 12 || vol->type == 16));
+    unsigned int cluster = dir_cluster;
+    unsigned int first_sector;
+    unsigned int sector_count;
+    if (fixed_root) {
+        first_sector = vol->reserved_sectors + vol->num_fats * vol->sectors_per_fat;
+        sector_count = vol->root_dir_sectors;
+    } else {
+        if (cluster == 0 && vol->type == 32) cluster = vol->root_cluster;
+        if (cluster < 2 || cluster >= 0x0FFFFFF8) return 0;
+        first_sector = cluster_to_sector(vol, cluster);
+        sector_count = vol->sectors_per_cluster;
+    }
+
+    unsigned int end_mark = (vol->type == 12) ? 0x0FF8 :
+                            ((vol->type == 16) ? 0xFFF8 : 0x0FFFFFF8);
+
+    while (sector_count > 0) {
+        for (unsigned int si = 0; si < sector_count; si++) {
+            unsigned int sec = first_sector + si;
+            unsigned char buf[512];
+            if (vol_read_sec(vol, sec, buf) != 0) return -1;
+            int dirty = 0;
+            for (int ei = 0; ei < 16; ei++) {
+                int off = ei * 32;
+                if (stop_sector != 0 && sec == stop_sector && off == stop_offset) {
+                    if (dirty && vol_write_sec(vol, sec, buf) != 0) return -1;
+                    return 0;
+                }
+                if (buf[off] == 0x00) {
+                    buf[off] = 0xE5;
+                    dirty = 1;
+                }
+            }
+            if (dirty && vol_write_sec(vol, sec, buf) != 0) return -1;
+        }
+        if (fixed_root) break;
+        unsigned int next = fat_read_entry(vol, cluster);
+        if (next < 2 || next >= end_mark) break;
+        cluster = next;
+        first_sector = cluster_to_sector(vol, cluster);
+    }
+    return 0;
+}
+
 static int extend_directory(fat_fs_t* vol, unsigned int dir_cluster,
                             unsigned int* new_cluster) {
     if (dir_cluster == 0 && vol->type != 32) return -1;
     unsigned int last = directory_last_cluster(vol, dir_cluster);
     if (last < 2 || last >= 0x0FFFFFF8) return -1;
+    if (clear_leading_eod_markers(vol, dir_cluster, 0, 0) != 0) return -1;
     unsigned int allocated = allocate_cluster(vol);
     if (allocated == 0) return -1;
     if (fat_write_entry(vol, last, allocated) != 0) return -1;
@@ -1477,9 +1530,10 @@ static int write_lfn_component(fat_fs_t* vol, unsigned int dir_cluster,
 
     struct lfn_slot slots[21];
     int found = 0;
+    unsigned int scan_cluster = dir_cluster;
     for (int pass = 0; pass < 2 && !found; pass++) {
         int run = 0;
-        unsigned int cluster = dir_cluster;
+        unsigned int cluster = scan_cluster;
         int fixed_root = dir_cluster == 0 &&
                          (vol->type == 12 || vol->type == 16);
         unsigned int first_sector;
@@ -1535,12 +1589,15 @@ static int write_lfn_component(fat_fs_t* vol, unsigned int dir_cluster,
         if (!found && !fixed_root) {
             unsigned int extension = 0;
             if (extend_directory(vol, dir_cluster, &extension) != 0) return -1;
-            dir_cluster = extension;
+            scan_cluster = extension;
         } else if (!found && fixed_root) {
             return -1;
         }
     }
     if (!found) return -1;
+    if (clear_leading_eod_markers(vol, dir_cluster, slots[0].sector, slots[0].offset) != 0) {
+        return -1;
+    }
     unsigned char short_name_11[11];
     memcpy(short_name_11, short_name, 8);
     memcpy(short_name_11 + 8, short_ext, 3);

@@ -51,4 +51,9 @@ gcc -std=gnu11 -O2 -msse2 -Wall -Wextra -Werror -Isdk/include \
     scripts/test_blit_sse2.c sdk/libpxe/gfx_blit_sse2.c -o "$OUT/test_blit_sse2.exe" &&
     "$OUT/test_blit_sse2.exe" || RC=1
 
+echo "== test_fat32_lfn =="
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinclude \
+    scripts/test_fat32_lfn.c fs/fat.c -o "$OUT/test_fat32_lfn.exe" &&
+    "$OUT/test_fat32_lfn.exe" || RC=1
+
 exit $RC

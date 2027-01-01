@@ -2,21 +2,22 @@
 
 [![Build and Release OS ISO](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml/badge.svg)](https://github.com/harry33333333/pixel-neko-os/actions/workflows/build.yml)
 
-> **Pixel Neko OS (Version Darwin 26A475b - Codename Snow Neko)**
+> **Pixel Neko OS (Version Darwin 26A475c - Codename Snow Neko)**
 >
 > 现代化 64 位模块化宏内核与复古像素桌面操作系统（完整支持简体中文 / English 双语与拼音输入法）
 
-**最新版本 v26A475b**：**`pvz.pxe` 单 `main.pak` 启动修复、Live 模式动态内存存档、音频线程安全与 `pthread` 512 KiB 默认栈**——
-修复了仅提供 `main.pak`（缺少外部可选 `properties/partner_logo`）时 `pvz.pxe` 报 `FATAL ERROR` 无法启动的问题（存在 `properties/` 时仍优先加载原图）；Live 模式下自动切换至虚拟路径 `/mem/pvz/`，将游戏存档（`users.dat`、`user*.dat`、`game*.v4/.dat`）、注册表（`RegEmu`）与配置完全动态驻留进程内存，重启游戏自动清空重置；本地安装模式自动识别实际系统盘符（如 `E:/GAME/pvz/`）并修复 `IsPathRooted` 盘符路径识别；同步补齐 `libsdl_pxe` 与 PvZ 音频后端的跨线程互斥锁保护，并将 `libpxe` `pthread` 默认栈扩容至 512 KiB。
-（以下延续 v26A475a 核心能力：**图形化内核崩溃诊断屏、游戏级 OS 基础设施、`libsdl_pxe` 轻量 SDL3 适配层与可选 64 位原生《植物大战僵尸》移植**）：
+**最新版本 v26A475c**：**FAT32 多簇长文件名（LFN）目录扩展与 8.3 短名冲突修复 + PvZ Live 模式全内存编译缓存**——
+修复了内核 `fs/fat.c` 中两处高危目录写入缺陷：（1）长文件名目录扩展新簇时未将旧簇尾端残留的 `0x00`（目录结束标记）改为 `0xE5`，导致第 70+ 个长名文件写入第 2 簇后被 `fat_find()` 提前截断而报找不到（并补齐扩展簇时新建子目录 `..` 簇号保护及对旧盘残留 `0x00` 的自动自愈）；（2）`make_short_alias()` 在同前缀第 10+ 个文件（如 `Zombie*.xml.compiled`）生成 8.3 别名时未随数字位数缩短前缀，导致 999 次目录空转（~70 ms/文件）并退化为重名 `PIXEL~1`。同步将 PvZ `FileSystem.cpp` / `Definition.cpp` 的 `.compiled` 编译缓存完整接入 Live 模式 `/mem/pvz/` 内存存储，彻底解决 Live 光盘启动时 `LoadBar_sprout.reanim.compiled` 缺失报错。
+（以下延续 v26A475b / v26A475a 核心能力）：
 （1）**崩溃诊断与符号回溯（Phase D）**：构建期通过 `scripts/gen_symtab.py` 自动从 `bin/kernel.elf` 生成二进制符号表 `boot/KERNEL.SYM`（`NKSY` v1）并经 Limine `module_path` 随内核加载；内核及全部 `.pdv`/`.pxe` 启用 `-fno-omit-frame-pointer` 与安全页表校验 RBP 栈回溯（Ring 0 & Ring 3）；`pdv_display_driver_t` 尾部追加锁无关 `panic_restore_scanout`（NV43 恢复 VRAM `0x0` 扫描输出、VMware SVGA 恢复 LFB），确保 3D 加速开启时触发 Kernel Panic 也能强制点亮 840×560 Classic Mac Platinum 双框红底崩溃诊断屏（含 `#PF` 标志解码、符号化 `RIP`/12 帧回溯、`OP @RIP` 字节、死锁安全自动写入 `C:\log\crash-*.dmp` 与 Ring 3 `C:\log\crash-r3-<app>-*.dmp`，按 `R`/`Enter` 重启）。
 （2）**游戏级 OS 基础设施（Phase P1）**：内核音频引擎新增 **8 通道纯整数软件混音器**（每通道独立 64 KiB 环形缓冲、16.16 定点重采样、音量/静音与 `int32` 饱和限幅，进程退出自动回收）；窗口管理器补齐 `PXE_EV_KEY_UP`、`PXE_EV_FOCUS_GAINED/LOST`、F1–F12 / KP0–KP9 键码、多键捕获安全与 `pxe_win_set_cursor_visible()`（GPU/硬件/软件光标三路同步隐藏）；`libpxe` / `libpxec` 新增 SSE2 加速 2D 混合与仿射变换库（`pxe_blit_*`）、`pxe_get_ticks_ms()` 及按 key 动态分配的共享内存 IPC（`pxe_shm_attach()`）；FAT32 新增 256 槽稀疏簇检查点缓存消除大文件随机 `seek` 的 $O(N)$ 链遍历。
 （3）**轻量 SDL3 适配层（Phase P2）**：新增 MIT 许可的 `sdk/libsdl_pxe/`（`PXE_USE_SDL=1`）及示例 `sdk/examples/sdl_demo/`，覆盖窗口/渲染器/纹理/SSE2 呈现、键盘鼠标与焦点事件、`SDL_AudioStream`、定时器及路径 API。
 （4）**可选 64 位原生《植物大战僵尸》移植（私有子模块 `games/pvz`，默认 `BUILD_PVZ=0`）**：保持主仓库 100% 宽松许可隔离；启用 `BUILD_PVZ=1` 可编译 64 位原生 `pvz.pxe`（首次启动自动检测并在缺少 `main.pak` 时弹出双语引导窗 + 原生文件选择器保存路径至 `pvz.ini`；SSE2 渲染、`stb_image`、`stb_vorbis`、`.au`/`.wav`/`.mp3` 与自定义 MO3→IT 解包 + `libxmp` 30 通道动态 BGM；Options 原生开关解锁全部 13 个隐藏小游戏与 4 个隐藏无尽生存；内置 `Ctrl+F1..F12` / `Ctrl+NUM0..9` GOTY 修改器与 HUD 提示）以及独立 5 标签页原生 64 位修改器 `pvz_trainer.pxe`（含离线 PopCap `main.pak` 解包/封包工具）。
 网络与 Wi-Fi 说明见 [docs/NETWORK.md](docs/NETWORK.md)，历史发布见 [GitHub Releases](https://github.com/harry33333333/pixel-neko-os/releases)。
 
-### 🆕 v26A452a → v26A475b 更新速览
+### 🆕 v26A452a → v26A475c 更新速览
 
+- **v26A475c**：修复内核 FAT32 长文件名跨簇扩展残留 `0x00` 截断后续文件（本地第 70 个 `.compiled` 文件报错）与 `make_short_alias()` 同前缀第 10+ 文件 8.3 短名冲突/70ms 停顿，新增 FAT32 多簇 LFN 宿主回归测试；PvZ `Definition.cpp` / `FileSystem.cpp` 编译缓存全量接入 Live 模式 `/mem/pvz/` 内存存储，修复 Live 启动 `LoadBar_sprout.reanim.compiled` 报错。
 - **v26A475b**：修复 `pvz.pxe` 在仅有 `main.pak`（缺少外部可选 `properties/partner_logo`）时无法启动的问题；新增 Live 模式纯内存动态存档（`/mem/pvz/`，重启游戏失效）与本地安装模式动态系统盘符识别；修复 `libsdl_pxe` 音频泵线程与 PvZ 混音/libxmp 并发锁竞争，并将 `libpxe` `pthread` 默认栈扩容至 512 KiB。
 - **v26A475a**：图形化崩溃诊断屏与 `boot/KERNEL.SYM` 符号回溯 + 死锁安全 `.dmp` 转储 + NV43/VMware `panic_restore_scanout`；8 通道纯整数软件混音器、游戏级 WM 输入（`KEY_UP`/`FOCUS`/F1–F12/KP0–9/光标隐藏）、SSE2 2D Blit 库、FAT32 稀疏簇缓存与按 key SHM IPC；MIT `sdk/libsdl_pxe` + `sdl_demo.pxe`；可选私有子模块 `games/pvz`（`BUILD_PVZ=1`）。
 - **v26A454b**：修复 GeForce 6600 LE（NV43）开启 3D 加速后卡顿与 `vplayer.pxe` 播放视频 `#PF` 崩溃。
