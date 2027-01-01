@@ -126,12 +126,20 @@ static void* sdl_audio_pump_thread(void* arg) {
             continue;
         }
 
-        /* Pace against kernel mixer ring so we stay ~40-60 ms buffered */
+        /* Pace against kernel mixer ring: keep ~1.5x DMA-half (~300 ms for
+         * 32 KiB / 185.76 ms HDA halves) queued in the kernel ring so every
+         * DMA-half refill consumes a complete contiguous half without ever
+         * underrunning into silence ("choppy / thumping" audio). */
         if (dev->pxe_ch >= 0) {
             pxe_audio_timing_t tm;
-            if (pxe_audio_ch_get_timing(dev->pxe_ch, &tm) == 0 && tm.queued_us > 55000u) {
-                pxe_sleep_us(8000);
-                continue;
+            if (pxe_audio_ch_get_timing(dev->pxe_ch, &tm) == 0) {
+                uint32_t target_us = tm.dma_latency_us + (tm.dma_latency_us >> 1) + 20000u;
+                if (target_us < 260000u) target_us = 260000u;
+                if (target_us > 420000u) target_us = 420000u;
+                if (tm.queued_us >= target_us) {
+                    pxe_sleep_us(6000);
+                    continue;
+                }
             }
         }
 

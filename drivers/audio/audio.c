@@ -114,15 +114,18 @@ static volatile int g_audio_poll_active = 0;
 static spinlock_t g_audio_lock = SPINLOCK_INIT;
 
 /* Phase P1: Multi-channel software mixer (up to AUDIO_MIX_MAX_CHANNELS).
- * Each channel owns a 64 KiB stereo 16-bit PCM ring buffer (16384 frames).
+ * Each channel owns a 128 KiB stereo 16-bit PCM ring buffer (32768 frames,
+ * ~743 ms @ 44.1 kHz = 4x HDA DMA halves) to prevent DMA-half underruns.
  * All resampling & gain math uses pure integer 16.16 fixed-point arithmetic
  * to comply with Ring 0 -mgeneral-regs-only. */
-#define AUDIO_MIX_RING_FRAMES  16384u
+#define AUDIO_MIX_RING_FRAMES  32768u
 #define AUDIO_MIX_RING_MASK    (AUDIO_MIX_RING_FRAMES - 1u)
 #define AUDIO_MIX_RING_SAMPLES (AUDIO_MIX_RING_FRAMES * 2u)
 
 typedef struct {
     int          in_use;
+    int          primed;
+    int          prebuf_waits;
     uint32_t     owner_pid;
     int          sample_rate;
     int          channels;
@@ -154,8 +157,15 @@ static int audio_mix_active_channels_locked(short* out_buf, unsigned int out_fra
         audio_mix_channel_t* ch = &g_mix_channels[c];
         if (!ch->in_use) continue;
         if (ch->avail_frames == 0) {
-            ch->underrun_count++;
+            if (ch->primed) ch->underrun_count++;
             continue;
+        }
+        if (!ch->primed) {
+            if (ch->avail_frames < out_frames && ch->prebuf_waits < 2) {
+                ch->prebuf_waits++;
+                continue;
+            }
+            ch->primed = 1;
         }
         mixed_any = 1;
         uint32_t step_16 = (uint32_t)(((uint64_t)(unsigned int)ch->sample_rate << 16) /
@@ -1407,9 +1417,11 @@ int audio_ch_write(uint32_t owner_pid, int ch_id, const void* samples,
     }
     ch->write_frame += n;
     ch->avail_frames += n;
+    int ready_to_service = (n > 0) &&
+                           (ch->primed || ch->avail_frames >= (AUDIO_DMA_HALF_BYTES / 4u));
     audio_irq_restore(flags);
 
-    if (n > 0) {
+    if (ready_to_service) {
         audio_service_dma_irq();
     }
     return (int)n;
