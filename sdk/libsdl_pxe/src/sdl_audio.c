@@ -115,10 +115,10 @@ static int stream_pull_frames_s16_stereo(SDL_AudioStream* s, int16_t* dst_s16, i
 
 static void* sdl_audio_pump_thread(void* arg) {
     sdl_audio_dev_t* dev = (sdl_audio_dev_t*)arg;
-    const int chunk_frames = 1024;
-    int32_t mix_acc[1024 * 2];
-    int16_t tmp_s16[1024 * 2];
-    int16_t out_s16[1024 * 2];
+    const int chunk_frames = 512;
+    int32_t mix_acc[512 * 2];
+    int16_t tmp_s16[512 * 2];
+    int16_t out_s16[512 * 2];
 
     while (!dev->stop_thread) {
         if (dev->paused) {
@@ -126,18 +126,17 @@ static void* sdl_audio_pump_thread(void* arg) {
             continue;
         }
 
-        /* Pace against kernel mixer ring: keep ~1.5x DMA-half (~300 ms for
-         * 32 KiB / 185.76 ms HDA halves) queued in the kernel ring so every
-         * DMA-half refill consumes a complete contiguous half without ever
-         * underrunning into silence ("choppy / thumping" audio). */
+        /* Pace against kernel mixer ring: keep ~1.5x DMA-half + 15 ms queued
+         * (~85 ms for 8 KiB / 46.4 ms HDA halves) so every DMA-half refill
+         * consumes a complete contiguous half with low (~95 ms) total latency. */
         if (dev->pxe_ch >= 0) {
             pxe_audio_timing_t tm;
             if (pxe_audio_ch_get_timing(dev->pxe_ch, &tm) == 0) {
-                uint32_t target_us = tm.dma_latency_us + (tm.dma_latency_us >> 1) + 20000u;
-                if (target_us < 260000u) target_us = 260000u;
-                if (target_us > 420000u) target_us = 420000u;
+                uint32_t target_us = tm.dma_latency_us + (tm.dma_latency_us >> 1) + 15000u;
+                if (target_us < 75000u) target_us = 75000u;
+                if (target_us > 320000u) target_us = 320000u;
                 if (tm.queued_us >= target_us) {
-                    pxe_sleep_us(6000);
+                    pxe_sleep_us(4000);
                     continue;
                 }
             }

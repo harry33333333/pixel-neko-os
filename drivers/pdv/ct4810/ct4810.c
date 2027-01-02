@@ -95,10 +95,10 @@ static const pdv_kernel_api_t* g_kapi = 0;
 #define CT_AC97_VENDOR_ID1           0x7C
 #define CT_AC97_VENDOR_ID2           0x7E
 
-#define CT_DMA_BUFFER_BYTES     65536
-#define CT_DMA_HALF_BYTES       32768
-#define CT_DMA_TOTAL_FRAMES     16384
-#define CT_DMA_HALF_FRAMES      8192
+#define CT_DMA_BUFFER_BYTES     16384
+#define CT_DMA_HALF_BYTES       8192
+#define CT_DMA_TOTAL_FRAMES     4096
+#define CT_DMA_HALF_FRAMES      2048
 
 #define CT_SRC_STATE_MASK \
     (CT_SRC_DISABLE | CT_SRC_DAC1_DISABLE | CT_SRC_DAC2_DISABLE | CT_SRC_ADC_DISABLE)

@@ -43,8 +43,8 @@ static const pdv_kernel_api_t* g_kapi = 0;
 #define AC97_SR_FIFOE             0x0010U
 #define AC97_SR_W1C_MASK          0x001CU
 
-#define AC97_DMA_BUFFER_BYTES     65536U
-#define AC97_DMA_HALF_BYTES       32768U
+#define AC97_DMA_BUFFER_BYTES     16384U
+#define AC97_DMA_HALF_BYTES       8192U
 #define AC97_DMA_TOTAL_FRAMES     (AC97_DMA_BUFFER_BYTES / 4U)
 
 #define AC97_BDL_ENTRIES          32

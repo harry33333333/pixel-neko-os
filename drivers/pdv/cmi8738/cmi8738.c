@@ -62,10 +62,10 @@ static const pdv_kernel_api_t* g_kapi = 0;
 #define CMI_MIXER1_FMMUTE      0x80
 #define CMI_MIXER1_WSMUTE      0x40
 
-#define CMI_DMA_BUFFER_BYTES   65536
-#define CMI_DMA_HALF_BYTES     32768
-#define CMI_DMA_TOTAL_FRAMES   16384
-#define CMI_DMA_HALF_FRAMES    8192
+#define CMI_DMA_BUFFER_BYTES   16384
+#define CMI_DMA_HALF_BYTES     8192
+#define CMI_DMA_TOTAL_FRAMES   4096
+#define CMI_DMA_HALF_FRAMES    2048
 
 static int g_cmi_present = 0;
 static unsigned short g_cmi_io_base = 0;
@@ -474,7 +474,7 @@ static int cmi8738_poll_half_needed(void) {
     }
 
     if (g_last_toggle_tick == 0) g_last_toggle_tick = global_tick;
-    if ((global_tick - g_last_toggle_tick) >= 19) {
+    if ((global_tick - g_last_toggle_tick) >= 5) {
         g_last_toggle_tick = global_tick;
         int needed = g_last_half_playing;
         g_last_half_playing = 1 - g_last_half_playing;
